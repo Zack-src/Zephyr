@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4 and A8; ARM64 AES not done; see "Phase 1 progress" and "Phase 1 progress, A8"). **Phase 1, workstream E applied on Linux** (E1, E3, E5 done; E2 done differently; E4 done on Linux, not on Windows; see "Phase 1 progress, workstream E, completed"). Later phases are proposed, not applied.
+Status: **Phase 2, workstream B applied** (B1–B4 and H2, protocol 5; B5 not done; see "Phase 2 progress, workstream B and H2"). **Phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4 and A8; ARM64 AES not done; see "Phase 1 progress" and "Phase 1 progress, A8"). **Phase 1, workstream E applied on Linux** (E1, E3, E5 done; E2 done differently; E4 done on Linux, not on Windows; see "Phase 1 progress, workstream E, completed"). Later phases are proposed, not applied.
 
 Sources:
 
@@ -86,18 +86,18 @@ Expected gain: the 1,200 B round trip goes from 34 to about 22 µs, and sealing 
 
 ### B. Pack several messages into each datagram
 
-- [ ] **B1. New packet format.**
+- [x] **B1. New packet format.** (done, protocol 5; see "Phase 2 progress, workstream B and H2" for the wire format)
   - A packet is the header followed by one AEAD over a list of frames.
   - A frame is `type, channel, flags, varint length, [rseq/cseq], payload`.
   - ACK becomes a frame type too.
-- [ ] **B2. Reliability per packet number** instead of per datagram.
+- [x] **B2. Reliability per packet number** instead of per datagram. (done; the packet number is the header sequence)
   - A ring of sent packets records which frames each packet carried.
   - Lost frames go back into the queue and are sent again inside new packets. Old datagrams are never resent as-is.
-- [~] **B3. One open packet per peer.** (A restricted form is done, see "Phase 2 progress".)
+- [x] **B3. One open packet per peer.** (done, without an `end_frame()` call: there is no such API)
   - It closes when it reaches the MTU, on `flush()` or on a new `end_frame()`, or at the end of `send()`.
   - Closing at the end of `send()` keeps today's latency as the default. `Deferred` keeps the packet open.
-- [ ] **B4. Fragments fill the MTU.** Fragments of a large message share packets with small messages.
-- [ ] **B5. PMTU discovery.** Start at 1,200 B and probe up to the path MTU, with 1,472 B the maximum on IPv4 Ethernet.
+- [x] **B4. Fragments fill the MTU.** Fragments of a large message share packets with small messages. (done)
+- [ ] **B5. PMTU discovery.** Start at 1,200 B and probe up to the path MTU, with 1,472 B the maximum on IPv4 Ethernet. (not done)
 
 Expected gain: 40 B reliable throughput from 208 K to over 2 M msg/s, and the receiver decrypts once for about 25 messages.
 
@@ -176,7 +176,7 @@ Expected gain: 2–3× unreliable throughput, with little effect on round trip.
 Today reliable payloads are copied twice, into `Datagram.inner` and then into the batch buffer. Delivery adds a third copy in `deliver`.
 
 - [ ] **H1. `Node::acquire_buffer()`** so the application writes directly into a send buffer.
-- [ ] **H2. Keep plaintext frames for retransmission** (works with B2) instead of copies of whole `Datagram`s.
+- [x] **H2. Keep plaintext frames for retransmission** (works with B2) instead of copies of whole `Datagram`s. (done with B2: one copy of each reliable message, pieces point into it)
 - [ ] **H3. Deliver views straight into the receive buffer** in callback mode. In manual mode, hand over refcounted receive buffers.
 
 Expected gain: 2–5 µs per 32 KiB frame.
@@ -492,7 +492,7 @@ Tests: 64 (58 + 6), in `tests/test_features.cpp`, through a relay on 127.0.0.1 t
 
 All 64 pass 10 times in a row in Release, 3 times in Debug with ASan + UBSan (no report), and 10 times with ThreadSanitizer (`setarch -R`), which reports nothing.
 
-**Phase 2 progress, B-lite: packing queued small reliable messages** (Linux, loopback)
+**Phase 2 progress, B-lite: packing queued small reliable messages** (Linux, loopback; superseded by protocol 5, see "Phase 2 progress, workstream B and H2" below: the `kPacked` flag no longer exists)
 
 A restricted form of B that keeps per-datagram reliability, so the ack and retransmission code is unchanged:
 
@@ -502,6 +502,93 @@ A restricted form of B that keeps per-datagram reliability, so the ack and retra
 - Test: `small_reliable_messages_are_packed_and_stay_ordered_under_loss` (6,000 messages of 8 to 200 B on two channels, 50% loss on the sender, 10% on the receiver, order and content checked per channel, `messages_packed > 0`). Tests: 52, all passing in Release and in Debug with ASan + UBSan.
 
 Measured (`zephyr_bench --quick --filter throughput`, two runs): reliable 40 B flood 223 K → 236–238 K msg/s (+6%), and the 18 K backpressure refusals of the flood are gone. The gain is small because the flood is now limited by the cost of the `send()` call on the caller (lock, copy, queue), not by datagrams; that cost belongs to C and D. The 2 M msg/s target of B needs C and D first, or a packet open at the sender (B1 to B3 in full).
+
+**Check before phase 2: are small messages from an application thread slower since rekeying and E?** Earlier runs suggested `udp/app/40` and `udp-rel/app/40` (`--filter rtt`) 4–20% slower on 8327f8a (rekeying) and d16a9ab (E) than on 7335549, but they were taken in the machine's slow state. Re-measured on a quiet machine (load average about 1): 7335549, 8327f8a, d16a9ab and a3239e3 built from `git archive`, 16 passes of `--quick --filter rtt` with the order rotated each pass, plus 5 full-length passes. p50 in the fast state (raw UDP round trip under 8 µs, 9 runs each), and p50 divided by the raw UDP p50 of the same run (median and quartiles over 16 runs):
+
+| Case | 7335549 | 8327f8a | d16a9ab | a3239e3 |
+|---|---|---|---|---|
+| udp/app/40, fast state | 9.44 µs | 9.72 µs | 9.76 µs | 9.75 µs |
+| udp/app/40, ratio to raw | 1.38 [1.35–1.46] | 1.44 [1.37–1.72] | 1.38 [1.32–1.49] | 1.43 [1.39–1.50] |
+| udp-rel/app/40, fast state | 10.77 µs | 10.74 µs | 10.63 µs | 10.24 µs |
+| udp-rel/app/40, ratio to raw | 1.58 [1.45–1.73] | 1.57 [1.49–1.75] | 1.48 [1.43–1.65] | 1.51 [1.46–1.62] |
+| udp/loop/40, fast state | 9.22 µs | 9.05 µs | 9.07 µs | 9.25 µs |
+
+In the full-length passes the machine switched to its slow state after the first pass (raw UDP 6.8 → 10.6 µs for every binary), and the four binaries were then level (udp/app/40 14–18 µs, udp-rel/app/40 16–19 µs each). Conclusion: no regression is measurable. `udp/app/40` may be up to 3% (0.3 µs) slower since 8327f8a, well inside the spread between runs; `udp-rel/app/40` is not slower (a3239e3 is the fastest). The reported 4–20% came from the two machine states. The candidate causes (the `shared_ptr` capture of the key per batch, `timerfd_settime` per burst, the atomic counters) cost tens of nanoseconds per send at most; nothing was changed for this.
+
+**Phase 2 progress, workstream B and H2: packets of frames, reliability per packet number** (Linux, i7-11390H, loopback only; protocol version 5)
+
+Done: B1, B2, B3, B4 and H2. Not done: B5 (PMTU discovery). The wire changed once, for all of them.
+
+*Wire format (UDP).* The 18-byte header is unchanged: `magic(2) version(1) kind(1) flags(1) channel(1) length(4) sequence(8)`, then the sealed body and the 16-byte tag; the header is the associated data. The body of a `Data` or `Ack` packet is a list of frames read until its end (`include/zephyr/pipeline/frames.hpp`, `src/pipeline/frames.cpp`):
+
+| Frame | Encoding |
+|---|---|
+| ACK | `0x40`, largest acknowledged (varint), ack delay in µs (varint), extra range count (varint), first range (varint), then per extra range `gap (varint), range (varint)`: QUIC's encoding (RFC 9000, 19.3). At most 16 ranges. |
+| MESSAGE | `0x80 \| flags`, channel (u8), `[id u32]`, `[index u16, count u16, offset u32]`, length (varint), payload. Flags: `Reliable 0x01`, `Unordered 0x02` (reliable only), `Sequenced 0x04` (unreliable only), `Compressed 0x08`, `Fragment 0x10`; `0x20` is reserved and refused. The id is present when the message is reliable, sequenced or a fragment: the channel counter of a reliable message (ordered and unordered counters are separate, 32 bits on the wire), the message number of an unreliable one. Index, count (1 to 128) and byte offset are present for a fragment; pieces may have any size, and the piece of index count − 1 ends the message. |
+
+Varints are QUIC's (1, 2, 4 or 8 bytes, the two high bits give the length); fixed integers are little endian. A compressed message is `original size (u32)` then the LZ4 data, as before. On UDP the header flags only summarize the packet: `kReliable` when it carries reliable frames (it is ack-eliciting), `kAckIncluded` when it carries an ACK frame; the header channel is 0. `Ping`, `Close` and `HandshakeDone` packets have an empty body, TCP frames are unchanged (one message per `Data` frame, `kCompressed` only). A packet with a malformed frame is dropped whole, before any frame is used or its number acknowledged. Protocol 4 peers are refused by the header check. Constants: packets of at most 1,400 B (1,366 B of frames), a full fragment piece of 1,350 B.
+
+*Packet number and A8.* The packet number is the header sequence: reserved under the node lock when the packet is closed, unique per direction, never reused (a retransmission is a new packet). So nothing changes for the AEAD nonce, the replay window (512 packet numbers), or the key epoch, which is still derived from the sequence (2^22 packets per key on UDP, one unit per datagram): the frames of a lost packet are framed again into a new packet, sealed with whatever key the new number falls in. A packet that is lost at the end of an epoch has its frames resent under the next key (tested). The receiver dedups by message, never by packet, so a replayed packet is still refused by the window before any key is tried and a resent frame is delivered once.
+
+*Sending side.*
+
+- **B3, staging.** Each UDP peer has a `Staging` (`src/node_impl.hpp`): the packets closed since the last flush, plus at most one open packet written in place, under `mutex_`. Frames go into the open packet until the next one does not fit; then it is closed. It is also closed at the end of `send_to()` (the lock scope ends: one packet per isolated message, the latency of before), at the end of a group of up to 64 `Queued` entries drained by the network thread or `flush()` (consecutive UDP entries without compression share one lock scope), by the loop and `flush()` for `Deferred` sends (the open packet stays open between `Deferred` calls; during a flood the loop keeps a packet less than half full open for up to 50 µs after its previous drain of that peer, `kDeferredCoalesce`, otherwise it closed a small packet at every pass: about 14 messages per packet instead of 26 in the 40 B `Deferred` flood), and before a control packet (`Ping`, `Close`). Closing adds the ack owed to the peer when it fits, reserves the packet number, and stages the packet for sealing outside the lock as before. A batch of packets goes out as runs of equal size (the last of a run may be shorter), one segmentation-offload call per run.
+- **B2/H2, pieces.** A reliable message is copied once into a per-peer store, and cut into pieces (`OutChunk`): the whole message, or its fragments. Pieces are framed into packets in order, while the window has room: 256 ack-eliciting packets in flight for new pieces, up to 511 for retransmissions and probes. A packet in flight (`SentPacket`, in a ring indexed by send index) records the ids of the pieces it carries. When it is acknowledged its pieces are; when it is declared lost it leaves the ring and its pieces that no newer packet carries go back to a resend queue, framed again before any new piece. A piece is retired, and its memory released from the front of the store, once acknowledged; pieces live in a ring indexed by id (`ChunkRing`), so nothing is allocated per message. At most 65,536 pieces and 16 MiB of reliable messages per peer (waiting, in flight, or acknowledged behind an older one), beyond which `send_to` returns `WouldBlock` (the old backlog limit was 8,192 datagrams; a first limit of 16,384 pieces throttled the 40 B floods, whose acks take a few milliseconds under load).
+- **B4.** A message too large for a packet of its own starts in the room left in the open packet (when at least 256 B are left, and, for a reliable one, when nothing waits before it), then fills whole packets (1,350 B pieces); the last piece leaves its room to the next messages. A message that fits in a packet but not in the open one closes it and starts the next one (not split). The size limit is unchanged: 64 full pieces.
+- **E, unchanged guarantees.** Loss detection compares send indices (consecutive over the ack-eliciting packets, in send order): a packet is lost when 3 packets sent after it were acknowledged, or when one was and it is older than 9/8 RTT (loss timer). Every transmission has its own packet number, so an ack names the transmission that arrived: the RTT sample is never ambiguous and the "first transmission" rule (Karn) of workstream E is no longer needed. Probes: the tail probe frames again the pieces of the newest packet in flight that still has unacknowledged ones; later probes also those of the oldest. Probed packets stay in flight (an ack for them still counts).
+
+*Receiving side.* Every sealed packet number goes into a list of up to 16 received ranges (acks cover non-eliciting packets too, so a lost unreliable packet is just a gap). Before the oldest range is dropped, the receiver sends an ack that still carries it: without this, a receive batch with more gaps than an ack has ranges made the sender declare 48 packets lost that had arrived (test below). Ranges more than 4,096 packet numbers behind the largest are dropped too. Acks are still delayed (250 µs, or every 16 ack-eliciting packets), immediate on a gap or a duplicate piece, once per receive batch, and piggybacked when they fit. A packet's frames are read in one pass into a scratch list (a malformed one drops the packet), then acks are handled, then messages; per-channel receive state is an array indexed by channel, not a hash map (a first version parsed every packet twice, validation then handling, and looked the channel up in a hash map per message: in a `perf` profile of the 40 B `Deferred` flood these were the main new costs of the receive side). Reliable messages are deduplicated per message: ordered ones by channel counter (behind the next expected, or a piece already held), unordered ones by a floor and the set of counters delivered above it. Fragment pieces are placed by offset; a message is delivered only if its pieces tile it exactly.
+
+*Statistics.* `messages_packed` now counts the messages or pieces that shared a packet with an earlier one; `retransmissions` and `fast_retransmissions` count packets whose reliable frames were framed again (probes, losses).
+
+Measured (*measured*, interleaved passes against a3239e3 built with the same benchmark source, loopback, single runs of `--quick`; the machine alternates between a fast and a slow state, so ranges are given):
+
+`--filter throughput`, 5 interleaved pairs, msg/s, median [range]. The `+queued` and `+deferred` cases are new in the benchmark (same source for both binaries):
+
+| Case | a3239e3 | Protocol 5 | Change |
+|---|---|---|---|
+| udp+queued/40 | 232 K [217–240 K] | 1.72 M [1.49–1.83 M] | ×7.4 |
+| udp-rel+queued/40 | 657 K [603–670 K] | 1.57 M [1.38–1.58 M] | ×2.4 |
+| udp+queued/1200 | 188 K [170–201 K] | 399 K [387–412 K] | ×2.1 |
+| udp-rel+queued/1200 | 284 K [210–302 K] | 391 K [376–394 K] | ×1.4 |
+| udp-rel+deferred/40 | 4.41 M [3.56–4.72 M] | 3.27 M [3.25–3.75 M] | ×0.74 |
+| udp-rel+deferred/1200 | 392 K [273–404 K] | 418 K [398–435 K] | ×1.07 |
+| udp/40, udp-rel/40 (inline) | 300 K, 255 K | 299 K, 373 K | unchanged (both bimodal: a full window makes the inline reliable flood pack, up to 4.4 M in 2 of 5 runs) |
+| udp/1200, udp-rel/1200 (inline) | 240 K, 325 K | 238 K, 209 K | unchanged (bimodal) |
+
+The 40 B `Queued` floods, which B-lite could not pack (its packing needed a full window, and each queued entry closed its datagram), now put about 27 messages in each packet. The `Deferred` reliable 40 B flood is the one regression: B-lite reached it through its backlog (a full window, then datagrams of about 28 messages appended to in place, no work for the loop until an ack), while protocol 5 frames each piece once into the open packet, and keeps per-piece state (store, ring, ack, retirement). A first version reached only 0.27× of a3239e3; three fixes found by `perf` brought it to about 0.75–0.9× (a scratch flood driver, 1 s runs alternated: 3.0–4.0 M against 3.7–5.7 M msg/s, one run each above 6.9 M): the receive side parses each packet once (it parsed twice) and indexes channels by array (hash map before), pieces live in a ring (a `std::deque` allocated and freed every 10 pieces), the limit of 16,384 pieces became 65,536 pieces and 16 MiB (the flood was throttled waiting for acks), and the loop keeps a half-empty `Deferred` packet open up to 50 µs during a flood (it closed one at every pass, 14 messages per packet instead of 26). What remains is CPU per message on all three threads, with no single hot spot.
+
+`--quick --filter rtt`, 10 interleaved pairs, all in the machine's slow state (raw UDP 40 B about 10 µs): p50 divided by the raw UDP p50 of the same run, median [quartiles]. No regression on the application-thread cases (geometric mean of the 24 `app` medians: ×0.99); the `loop` cases are 0–5% higher. An earlier series of 12 pairs, partly in the fast state, gave minima 0.4–3% higher on the `loop` cases (0.05–0.3 µs) and the same on `app`.
+
+| Case | a3239e3 | Protocol 5 |
+|---|---|---|
+| udp/app/40 | 1.49 [1.43–1.59] | 1.41 [1.31–1.50] |
+| udp-rel/app/40 | 1.58 [1.51–1.75] | 1.58 [1.46–1.59] |
+| udp/loop/40 | 1.36 [1.31–1.45] | 1.40 [1.13–1.45] |
+| udp-rel/loop/40 | 1.42 [1.39–1.53] | 1.49 [1.28–1.53] |
+| udp/app/1200 | 1.82 [1.67–1.88] | 1.71 [1.53–1.79] |
+| udp-rel/app/1200 | 1.90 [1.76–2.07] | 1.81 [1.73–2.09] |
+| udp-rel/loop/1200 | 1.70 [1.62–1.88] | 1.72 [1.68–2.14] |
+
+`--filter scene-loss` (full length, 3 interleaved pairs, twice): p99 unchanged (udp-rel at 1% loss 171–294 µs before, 210–273 µs after; at 5% loss 475–570 µs before, 518–561 µs after; plain and fragmented unreliable within ±10%). **p50 of `udp-rel` under loss is higher**: at 5% loss 35.4–36.5 µs before, 42.5–45.5 µs after in this series, 36.2–39.7 µs before and 39.9–47.2 µs after in the first one; at 1% loss level in this series (35.1–39.8 against 35.1–36.1 µs), +10% in the first. Not diagnosed: each of the 3 messages of a frame (about 1.1 KB) still takes a packet of its own, so packing is not involved; the candidates are the ack and loss paths (ranges instead of a bitmap, a retransmission framed again rather than resent). `--quick --filter scene` (3 pairs) was too noisy to compare: cases whose code did not change, such as TCP, moved by up to ×2 between the two binaries.
+
+Tests: 83 (76 + 7). New ones:
+
+- `tests/test_core.cpp`: `frame_varints_round_trip_at_every_length_boundary`, `message_and_ack_frames_round_trip_in_one_packet` (every flag combination, then an ACK of 4 ranges, in one body), `malformed_frames_are_refused` (truncations at every byte, unknown types and flags, unordered without reliable, sequenced with reliable, bad piece counts and indices, acks below zero or with too many ranges, nothing read after a bad frame).
+- `tests/test_rekey.cpp`: the protocol-version test now also refuses protocol 4.
+- `tests/test_features.cpp`, through the deterministic relay on 127.0.0.1 (now also reporting packet numbers and sizes). The client's network thread is held inside a callback while the application stages messages, and `flush()` sends them from the application thread, so the packing is exact:
+  - `udp_deferred_messages_and_fragments_share_packets_and_survive_loss`: 3 small messages, one of 5,000 B, 3 small ones, `Deferred`: exactly 5 packets (10 datagrams before), 5 packed frames; then the same burst with the first and third packets dropped, both multi-frame and carrying pieces of the large message: everything arrives once, in order.
+  - `udp_queued_messages_of_all_kinds_share_packets_and_keep_their_semantics`: 800 `Queued` messages, ordered and unordered reliable, sequenced and plain unreliable, small and fragmented, in at most a few dozen packets; every kind arrives whole, in order but for unordered, with the right `MessageInfo::reliable`.
+  - `udp_lost_unreliable_packets_leave_gaps_that_resend_no_reliable_packet`: every unreliable packet dropped, a stalled receiver reads a burst with 64 gaps behind a hole; at most the one lost packet is declared lost (48 spurious losses without the range rule above).
+  - `udp_pieces_lost_at_the_end_of_an_epoch_are_resent_under_the_next_key`: epochs of 512 packets, the relay drops the reliable packet that ends each epoch; 8,000 queued messages arrive in order, at least 3 key updates, no failed decryption.
+
+All 83 pass 10 times in a row in Release, 3 times with ASan + UBSan (no report) and 3 times with ThreadSanitizer (`setarch -R`, no warning), on the final code. The 4 network tests were also checked against the code they protect: without the "send the oldest range before dropping it" rule, `udp_lost_unreliable_packets_leave_gaps_that_resend_no_reliable_packet` fails in every run (48 spurious losses); the packing counts of `udp_deferred_messages_and_fragments_share_packets_and_survive_loss` are exact (5 packets, 5 packed frames).
+
+Not done:
+
+- **B5, PMTU discovery.** Packets stay at 1,400 B. The packet size is a constant (`kMaxDatagram`), so B5 means making it per peer, probing with padded packets (a PADDING frame type would be needed) and falling back on loss.
+- **Inline floods are not packed.** Each `send_to()` closes its packet, so a flood of `Inline` small messages still costs one syscall per message, unless the window is full (pieces then wait and are packed when acks free it). Packing such a flood needs `Queued` or `Deferred`, or a future explicit `end_frame()`.
+- **Not measured:** `zephyr_compare` (not in this checkout), Windows (none of the new code was built there; the relay tests are POSIX only).
 
 **Phase 3 progress, workstream C: hand sends off to the network thread** (Linux, loopback)
 
@@ -581,7 +668,7 @@ Locking model after D (also in `src/node_impl.hpp`): as after phase 0, plus `pee
 
 **Where to resume**
 
-0. Next: the rest of D if a profile asks for it (D1 for connect/disconnect/inline sends, decompression out of `mutex_`, then D3), then the 40 B flood with `Queued`. The `Queued` send cost is now mostly the kernel wake-up of the sleeping loop, so a lighter wake-up (or a measured `spin_before_sleep`) matters more than further lock work for that metric. Also phase 1: E is finished on Linux (see "workstream E, completed"); what remains of it is the Windows timer (high-resolution waitable timer or IOCP, E4) and an unverified Windows build of the new code. Then rekeying (rest of A8, in progress on another branch), A5, A7, and ARM64 AES (A3).
+0. Phase 2 (B1–B4, H2) is done, protocol 5; see "Phase 2 progress, workstream B and H2". Next for B: B5 (PMTU discovery: per-peer packet size, padded probes, a PADDING frame), packing `Inline` floods (an explicit `end_frame()`, or keeping the packet open while the window is full), `sendmmsg` for runs of packets of different sizes, the remaining per-message cost of the `Deferred` reliable 40 B flood (0.74× the B-lite figure of a3239e3 in `zephyr_bench`, see the measurements), and the higher p50 of `udp-rel` in `scene-loss` (+10–20%, not diagnosed). Then: the rest of D if a profile asks for it (D1 for connect/disconnect/inline sends, decompression out of `mutex_`, then D3), then the 40 B flood with `Queued`. The `Queued` send cost is now mostly the kernel wake-up of the sleeping loop, so a lighter wake-up (or a measured `spin_before_sleep`) matters more than further lock work for that metric. Also phase 1: E is finished on Linux (see "workstream E, completed"); what remains of it is the Windows timer (high-resolution waitable timer or IOCP, E4) and an unverified Windows build of the new code. Then A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
 2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send; the lock is now taken once per received datagram, see D).
 3. Optional: K6 for UDP (see above).
@@ -608,7 +695,7 @@ Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitig
 
 After each phase:
 
-- run all tests (58 since phase 3 / D) in Release, in Debug with ASan + UBSan, and with TSan in Release and Debug;
+- run all tests (83 since phase 2 / B) in Release, in Debug with ASan + UBSan, and with TSan in Release and Debug;
 - run `zephyr_bench --repeat 3` against the previous phase;
 - run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
 
