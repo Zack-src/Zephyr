@@ -119,7 +119,7 @@ NodeImpl::Scope::Scope(NodeImpl& node, Outbox& box) noexcept : node_(node), prev
 }
 
 NodeImpl::Scope::~Scope() {
-    node_.batch_flush();
+    node_.flush_staged();
     node_.outbox_ = previous_;
 }
 
@@ -323,9 +323,10 @@ void NodeImpl::advance_wakeup(Clock::time_point deadline) {
 }
 
 int NodeImpl::poll_timeout(Clock::time_point now) const {
-    if (!deferred_.empty() || queued_entries_.load(std::memory_order_relaxed) != 0) return 0;
+    if (queued_entries_.load(std::memory_order_relaxed) != 0) return 0;
     Clock::time_point next = now + 1s;
     const auto consider = [&](Clock::time_point at) { next = std::min(next, at); };
+    if (!deferred_peers_.empty()) consider(deferred_deadline());
 
     for (const auto& [id, peer] : peers_) {
         if (peer->phase == Peer::Phase::Closing) continue;
@@ -493,7 +494,7 @@ void NodeImpl::run() {
         {
             std::lock_guard lock(mutex_);
             Scope scope(*this, loop_outbox_);
-            drain_deferred();
+            drain_deferred(true);
             if (fds[1].revents & POLLIN) accept_tcp();
         }
         execute(loop_outbox_);
@@ -540,7 +541,8 @@ void NodeImpl::shutdown() {
     std::unique_lock io(io_mutex_);
     std::lock_guard lock(mutex_);
     ++io_generation_;
-    reset_batch();
+    staged_.clear();
+    deferred_peers_.clear();
     std::unordered_map<PeerId, std::shared_ptr<Peer>> closed;
     {
         std::unique_lock directory(peers_mutex_);
@@ -549,7 +551,6 @@ void NodeImpl::shutdown() {
     }
     closed.clear();
     dead_.clear();
-    deferred_.clear();
     {
         std::lock_guard queue_lock(queue_mutex_);
         queue_.clear();
@@ -619,10 +620,11 @@ std::size_t NodeImpl::pending_handshakes() const {
 
 void NodeImpl::close_peer(Peer& peer, Error reason) {
     if (peer.phase == Peer::Phase::Closing) return;
-    if (batch_.peer == &peer) batch_flush();
-    if (peer.transport == Transport::Udp && peer.phase == Peer::Phase::Established && reason != Error::Timeout) {
-        send_sealed(peer, PacketKind::Close, 0, nullptr, 0);
-        batch_flush();
+    if (peer.transport == Transport::Udp) {
+        if (peer.phase == Peer::Phase::Established && reason != Error::Timeout) {
+            send_sealed(peer, PacketKind::Close, 0, nullptr, 0);
+        }
+        flush_peer(peer);
     }
     if (peer.transport == Transport::Tcp && peer.phase == Peer::Phase::Established) {
         peer.final_flush = true;
@@ -651,7 +653,6 @@ void NodeImpl::reap() {
     for (const PeerId id : dead_) {
         const auto it = peers_.find(id);
         if (it == peers_.end()) continue;
-        if (batch_.peer == it->second.get()) reset_batch();
         std::shared_ptr<Peer> doomed;
         {
             std::unique_lock directory(peers_mutex_);
@@ -863,32 +864,79 @@ Result<void> NodeImpl::enqueue(PeerHandle handle, std::span<const BufferView> pa
     return {};
 }
 
-// Runs on the network thread, and on a thread calling flush(). The messages go through the same path as a direct send.
+// Runs on the network thread, and on a thread calling flush(). The messages go through the same path as a direct
+// send, a group at a time.
 void NodeImpl::drain_queue() {
     if (queued_entries_.load(std::memory_order_acquire) == 0) return;
     std::lock_guard drain(drain_mutex_);
-    for (std::size_t budget = 0; budget < 512; ++budget) {
-        QueuedSend item;
+    constexpr std::size_t kGroup = 64;
+    for (std::size_t budget = 512; budget > 0;) {
+        drain_group_.clear();
         {
             std::lock_guard lock(queue_mutex_);
-            if (queue_.empty()) return;
-            item = std::move(queue_.front());
-            queue_.pop_front();
+            while (!queue_.empty() && drain_group_.size() < std::min(kGroup, budget)) {
+                drain_group_.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
         }
-        const BufferView part(item.data.data(), item.size);
-        const auto result = send_now(PeerHandle{item.peer}, std::span<const BufferView>(&part, 1), item.flags,
-                                     item.channel);
-        queued_bytes_.fetch_sub(item.size, std::memory_order_relaxed);
-        queued_entries_.fetch_sub(1, std::memory_order_release);
-        if (!result) {
-            Event event;
-            event.kind = Event::Kind::Failed;
-            event.peer = PeerHandle{item.peer};
-            event.error = result.error();
-            event.endpoint = read_peer(item.peer, [](const Peer* peer) { return peer ? peer->remote : Endpoint{}; });
-            emit(std::move(event));
-        }
+        if (drain_group_.empty()) return;
+        budget -= drain_group_.size();
+        send_queued(drain_group_);
     }
+}
+
+// Consecutive entries for UDP peers without compression are staged under one lock scope, so their messages share
+// packets (B3): the packets close at the end of the group, not of each entry. Compressed entries (compressed outside
+// the lock) and TCP entries go through send_now one by one. Entries are only accounted for once their packets went
+// out, so a direct send of the same thread, which waits for an empty queue, cannot overtake them.
+void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
+    std::vector<Result<void>> results(group.size());
+    std::size_t i = 0;
+    while (i < group.size()) {
+        const std::size_t start = i;
+        if (!has_flag(group[i].flags, SendFlags::Compress)) {
+            Outbox& box = local_outbox();
+            {
+                std::lock_guard lock(mutex_);
+                Scope scope(*this, box);
+                for (; i < group.size() && !has_flag(group[i].flags, SendFlags::Compress); ++i) {
+                    QueuedSend& item = group[i];
+                    Peer* peer = find_peer(item.peer);
+                    if (peer != nullptr && peer->transport == Transport::Tcp && peer->phase == Peer::Phase::Established) {
+                        break;
+                    }
+                    if (peer == nullptr || peer->phase == Peer::Phase::Closing) {
+                        results[i] = Error::PeerNotFound;
+                    } else if (peer->phase != Peer::Phase::Established) {
+                        results[i] = Error::PeerNotReady;
+                    } else {
+                        const MessageSource source(BufferView(item.data.data(), item.size));
+                        results[i] = send_udp(*peer, source, item.size, false, item.flags, item.channel);
+                    }
+                }
+            }
+            execute(box);
+        }
+        if (i == start) {
+            const BufferView part(group[i].data.data(), group[i].size);
+            results[i] = send_now(PeerHandle{group[i].peer}, std::span<const BufferView>(&part, 1), group[i].flags,
+                                  group[i].channel);
+            ++i;
+        }
+        for (std::size_t k = start; k < i; ++k) finish_queued(group[k], results[k]);
+    }
+}
+
+void NodeImpl::finish_queued(QueuedSend& item, const Result<void>& result) {
+    queued_bytes_.fetch_sub(item.size, std::memory_order_relaxed);
+    queued_entries_.fetch_sub(1, std::memory_order_release);
+    if (result) return;
+    Event event;
+    event.kind = Event::Kind::Failed;
+    event.peer = PeerHandle{item.peer};
+    event.error = result.error();
+    event.endpoint = read_peer(item.peer, [](const Peer* peer) { return peer ? peer->remote : Endpoint{}; });
+    emit(std::move(event));
 }
 
 Result<void> NodeImpl::send_now(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags,

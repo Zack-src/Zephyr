@@ -491,13 +491,17 @@ ZTEST(integrity_limit_follows_the_suite_and_old_protocol_versions_are_refused) {
         ZCHECK_EQ(rekey_shift(), kMinRekeyShift);
     }
 
-    // A peer of protocol 3 (no key update) is refused instead of failing at the first epoch boundary.
+    // A peer of protocol 3 (no key update) is refused instead of failing at the first epoch boundary, and one of
+    // protocol 4 (one message per datagram, no frames) instead of misreading the packets.
     std::array<Byte, kHeaderSize> header{};
     PacketHeader fields;
     encode_header(fields, header.data());
     ZCHECK(decode_header(header).has_value());
-    header[2] = 3;
-    ZCHECK(!decode_header(header).has_value());
+    ZCHECK_EQ(header[2], 5);
+    for (const Byte old : {Byte{3}, Byte{4}}) {
+        header[2] = old;
+        ZCHECK(!decode_header(header).has_value());
+    }
 }
 
 // --- Over the network (loopback only) -------------------------------------------------------------------------------

@@ -9,7 +9,7 @@
 namespace zephyr {
 
 inline constexpr std::uint16_t kMagic = 0x5A50;
-inline constexpr std::uint8_t kProtocolVersion = 4;
+inline constexpr std::uint8_t kProtocolVersion = 5;
 inline constexpr std::size_t kHeaderSize = 18;
 
 enum class PacketKind : std::uint8_t {
@@ -23,16 +23,14 @@ enum class PacketKind : std::uint8_t {
     Close,
 };
 
+// Header flags. On TCP a Data frame is one message and only kCompressed is used. On UDP a Data or Ack packet is a list
+// of frames (zephyr/pipeline/frames.hpp) that carry their own flags; the header only summarizes the packet, under the
+// authentication: kReliable when it carries reliable frames (it is ack-eliciting), kAckIncluded when it carries an
+// ACK frame. The channel byte is 0 on UDP.
 namespace header_flags {
 inline constexpr std::uint8_t kCompressed = 1 << 0;
 inline constexpr std::uint8_t kReliable = 1 << 1;
 inline constexpr std::uint8_t kAckIncluded = 1 << 2;
-inline constexpr std::uint8_t kFragment = 1 << 3;
-inline constexpr std::uint8_t kSequenced = 1 << 4;
-inline constexpr std::uint8_t kUnordered = 1 << 5;
-// Reliable ordered datagram carrying several small messages of one channel: after the 6-byte reliable prefix (whose
-// channel counter belongs to the first message) come repeated (length16, payload); message k has counter + k.
-inline constexpr std::uint8_t kPacked = 1 << 6;
 }  // namespace header_flags
 
 struct PacketHeader {

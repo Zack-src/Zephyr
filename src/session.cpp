@@ -141,17 +141,20 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
 
     switch (header.kind) {
         case PacketKind::Data:
-            on_data(peer, header, body, size, owned);
+            if (stream) return on_data(peer, header, body, size, owned);
+            on_packet(peer, header, body, size);
             return;
         case PacketKind::Ack:
-            if (stream || size != kAckBlockSize) return violation(peer);
-            on_ack(peer, body);
+            if (stream) return violation(peer);
+            on_packet(peer, header, body, size);
             return;
         case PacketKind::Close:
             close_peer(peer, Error::Closed);
             return;
         case PacketKind::Ping:
         case PacketKind::HandshakeDone:
+            // Every packet number goes into the acks, so the ranges stay whole between ack-eliciting packets.
+            if (!stream) record_received(peer, header.sequence);
             return;
         default:
             violation(peer);
@@ -159,128 +162,122 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
     }
 }
 
+// TCP: one message per frame, in stream order.
 void NodeImpl::on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size, PooledBuffer* owned) {
-    const std::uint8_t flags = header.flags;
-    const std::uint8_t channel = header.channel;
+    if ((header.flags & ~header_flags::kCompressed) != 0) return violation(peer);
+    deliver(peer, header.flags, header.channel, header.sequence, body, size, owned);
+}
 
-    if (peer.transport == Transport::Tcp) {
-        if ((flags & ~header_flags::kCompressed) != 0) return violation(peer);
-        deliver(peer, flags, channel, header.sequence, body, size, owned);
-        return;
+// UDP: the body is a list of frames (see zephyr/pipeline/frames.hpp). A malformed packet is dropped whole, before any
+// of its frames is used or its number acknowledged. Its number is recorded before its frames are handled, so the
+// packets they make (an ack frees the window, for example) already acknowledge it.
+void NodeImpl::on_packet(Peer& peer, const PacketHeader& header, const Byte* body, std::size_t size) {
+    // One pass reads the frames; acks are handled before messages (they touch the sending side only).
+    bool eliciting = false;
+    rx_messages_.clear();
+    rx_acks_.clear();
+    frames::Reader reader(body, size);
+    while (reader.next()) {
+        if (reader.kind() == frames::Kind::Ack) {
+            rx_acks_.push_back(reader.ack());
+            continue;
+        }
+        if (header.kind != PacketKind::Data) return;
+        eliciting |= (reader.message().flags & frames::flags::kReliable) != 0;
+        rx_messages_.push_back(reader.message());
     }
+    if (reader.failed()) return;
 
-    std::size_t offset = 0;
-    if (flags & header_flags::kAckIncluded) {
-        if (size < kAckBlockSize) return;
-        on_ack(peer, body);
+    const bool expected = record_received(peer, header.sequence);
+    for (const frames::Ack& ack : rx_acks_) {
         if (peer.phase != Peer::Phase::Established) return;
-        offset = kAckBlockSize;
+        on_ack(peer, ack);
     }
+    bool duplicate = false;
+    for (const frames::Message& message : rx_messages_) {
+        if (peer.phase != Peer::Phase::Established) return;
+        on_message(peer, message, header.sequence, duplicate);
+    }
+    // A packet out of order, or a piece received before, asks for an ack at once: the sender may be repairing a loss.
+    if (eliciting && peer.phase == Peer::Phase::Established) schedule_ack(peer, !expected || duplicate);
+}
 
-    const bool reliable = (flags & header_flags::kReliable) != 0;
-    std::uint32_t cseq = 0;
-    if (reliable) {
-        if (size < offset + kReliablePrefix) return;
-        const std::uint32_t rseq = load_le32(body + offset);
-        cseq = load_le16(body + offset + 4);
-        offset += kReliablePrefix;
+namespace {
 
-        Reliability& rel = peer.reliability;
-        const auto distance = static_cast<std::int32_t>(rseq - rel.floor);
-        if (distance < 0 || rel.above.contains(rseq)) return schedule_ack(peer, true);
-        if (distance > static_cast<std::int32_t>(2 * kReliableWindow)) return;
+// Message flags of a frame, as deliver() and MessageInfo know them.
+std::uint8_t delivery_flags(std::uint8_t frame_flags) {
+    std::uint8_t out = 0;
+    if (frame_flags & frames::flags::kCompressed) out |= header_flags::kCompressed;
+    if (frame_flags & frames::flags::kReliable) out |= header_flags::kReliable;
+    return out;
+}
 
-        const bool in_order = distance == 0;
-        if (in_order) {
-            ++rel.floor;
-            while (!rel.above.empty() && *rel.above.begin() == rel.floor) {
-                rel.above.erase(rel.above.begin());
-                ++rel.floor;
+}  // namespace
+
+bool Assembly::tiled() const noexcept {
+    if (count <= 1) return true;
+    std::uint32_t at = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (bounds[2 * i] != at) return false;
+        at = bounds[2 * i + 1];
+    }
+    return at == size;
+}
+
+// Reliable messages are deduplicated per message, never per packet: a piece may come again in any later packet.
+// Ordered ones wait for their turn by channel counter, unordered ones are delivered at once and remembered until the
+// floor passes them. sequence is the packet number, reported as MessageInfo::sequence.
+void NodeImpl::on_message(Peer& peer, const frames::Message& message, std::uint64_t sequence, bool& duplicate) {
+    const std::uint8_t flags = delivery_flags(message.flags);
+    const std::uint8_t channel = message.channel;
+    const bool fragment = (message.flags & frames::flags::kFragment) != 0;
+
+    if (message.flags & frames::flags::kReliable) {
+        ChannelRx& rx = peer.reliability.channel(channel);
+        if (message.flags & frames::flags::kUnordered) {
+            const std::uint32_t ahead = message.id - rx.unordered_floor;
+            if (static_cast<std::int32_t>(ahead) < 0 || rx.unordered_done.contains(message.id)) {
+                duplicate = true;
+                return;
             }
-        } else {
-            rel.above.insert(rseq);
-        }
-        if (!rel.any_received || static_cast<std::int32_t>(rseq - rel.largest_received) > 0) {
-            rel.any_received = true;
-            rel.largest_received = rseq;
-            rel.largest_received_at = now_;
-        }
-        schedule_ack(peer, !in_order);
-    }
-
-    std::uint32_t message = reliable ? cseq : 0;
-    std::uint16_t index = 0;
-    std::uint16_t count = 1;
-    if (flags & header_flags::kFragment) {
-        if (size < offset + kFragmentPrefix) return;
-        message = load_le32(body + offset);
-        index = load_le16(body + offset + 4);
-        count = load_le16(body + offset + 6);
-        offset += kFragmentPrefix;
-        if (count == 0 || count > kMaxFragments || index >= count) return;
-        if (count > 1 && index + 1 < count && size - offset != kFragmentChunk) return;
-    }
-
-    const Byte* chunk = body + offset;
-    const std::size_t chunk_size = size - offset;
-    const std::uint8_t message_flags = flags & (header_flags::kCompressed | header_flags::kReliable);
-
-    if (flags & header_flags::kPacked) {
-        constexpr std::uint8_t kForbidden = header_flags::kFragment | header_flags::kUnordered |
-                                            header_flags::kCompressed | header_flags::kSequenced;
-        if (!reliable || (flags & kForbidden) != 0) return;
-        ChannelRx& rx = peer.reliability.channels[channel];
-        const Byte* cursor = chunk;
-        const Byte* const end = chunk + chunk_size;
-        for (std::uint32_t k = 0; cursor != end && peer.phase == Peer::Phase::Established; ++k) {
-            if (end - cursor < 2) return;
-            const std::size_t length = load_le16(cursor);
-            cursor += 2;
-            if (static_cast<std::size_t>(end - cursor) < length) return;
-            const auto ahead = static_cast<std::int16_t>(static_cast<std::uint16_t>(cseq + k - rx.next));
-            if (ahead == 0) {
-                deliver(peer, message_flags, channel, header.sequence, cursor, length);
-                ++rx.next;
-            } else if (ahead > 0) {
-                receive_fragment(rx.ordered[rx.next + static_cast<std::uint32_t>(ahead)], 0, 1, cursor, length,
-                                 message_flags, channel, header.sequence);
-            }
-            cursor += length;
-        }
-        while (peer.phase == Peer::Phase::Established) {
-            const auto next = rx.ordered.find(rx.next);
-            if (next == rx.ordered.end() || !next->second.complete()) break;
-            Assembly done = std::move(next->second);
-            rx.ordered.erase(next);
-            ++rx.next;
-            deliver(peer, done.flags, channel, done.sequence, done.buffer.data(), done.size);
-        }
-        return;
-    }
-
-    if (reliable) {
-        ChannelRx& rx = peer.reliability.channels[channel];
-        if (flags & header_flags::kUnordered) {
-            if (count == 1) return deliver(peer, message_flags, channel, header.sequence, chunk, chunk_size);
-            Assembly& assembly = rx.unordered[cseq];
-            receive_fragment(assembly, index, count, chunk, chunk_size, message_flags, channel, header.sequence);
-            if (assembly.complete()) {
+            if (ahead >= kMaxReceiveAhead) return;
+            if (!fragment) {
+                deliver(peer, flags, channel, sequence, message.data, message.length);
+            } else {
+                Assembly& assembly = rx.unordered[message.id];
+                if (!receive_piece(assembly, message, message.flags, sequence)) {
+                    duplicate = true;
+                    return;
+                }
+                if (!assembly.complete()) return;
                 Assembly done = std::move(assembly);
-                rx.unordered.erase(cseq);
-                deliver(peer, done.flags, channel, done.sequence, done.buffer.data(), done.size);
+                rx.unordered.erase(message.id);
+                if (done.tiled()) deliver(peer, flags, channel, done.sequence, done.buffer.data(), done.size);
+            }
+            if (message.id == rx.unordered_floor) {
+                ++rx.unordered_floor;
+                while (!rx.unordered_done.empty() && *rx.unordered_done.begin() == rx.unordered_floor) {
+                    rx.unordered_done.erase(rx.unordered_done.begin());
+                    ++rx.unordered_floor;
+                }
+            } else {
+                rx.unordered_done.insert(message.id);
             }
             return;
         }
 
-        const auto ahead = static_cast<std::int16_t>(static_cast<std::uint16_t>(cseq - rx.next));
-        if (ahead < 0) return;
-        const std::uint32_t ordered_key = rx.next + static_cast<std::uint32_t>(ahead);
-        if (ahead == 0 && count == 1) {
-            deliver(peer, message_flags, channel, header.sequence, chunk, chunk_size);
+        const std::uint32_t ahead = message.id - rx.next;
+        if (static_cast<std::int32_t>(ahead) < 0) {
+            duplicate = true;
+            return;
+        }
+        if (ahead >= kMaxReceiveAhead) return;
+        if (ahead == 0 && !fragment) {
+            deliver(peer, flags, channel, sequence, message.data, message.length);
             ++rx.next;
-        } else {
-            Assembly& assembly = rx.ordered[ordered_key];
-            receive_fragment(assembly, index, count, chunk, chunk_size, message_flags, channel, header.sequence);
+        } else if (!receive_piece(rx.ordered[message.id], message, message.flags, sequence)) {
+            duplicate = true;
+            return;
         }
         while (peer.phase == Peer::Phase::Established) {
             const auto next = rx.ordered.find(rx.next);
@@ -288,72 +285,84 @@ void NodeImpl::on_data(Peer& peer, const PacketHeader& header, Byte* body, std::
             Assembly done = std::move(next->second);
             rx.ordered.erase(next);
             ++rx.next;
-            deliver(peer, done.flags, channel, done.sequence, done.buffer.data(), done.size);
+            if (done.tiled()) {
+                deliver(peer, delivery_flags(done.flags), channel, done.sequence, done.buffer.data(), done.size);
+            }
         }
         return;
     }
 
     Unreliable& unreliable = peer.unreliable;
-    const bool sequenced = (flags & header_flags::kSequenced) != 0;
+    const bool sequenced = (message.flags & frames::flags::kSequenced) != 0;
+    const std::uint32_t id = message.id;
     const auto stale = [&] {
         return sequenced && unreliable.has_sequenced[channel] &&
-               static_cast<std::int32_t>(message - unreliable.last_sequenced[channel]) <= 0;
+               static_cast<std::int32_t>(id - unreliable.last_sequenced[channel]) <= 0;
     };
     const auto accept = [&] {
         if (!sequenced) return;
         unreliable.has_sequenced[channel] = true;
-        unreliable.last_sequenced[channel] = message;
+        unreliable.last_sequenced[channel] = id;
         for (auto it = unreliable.assemblies.begin(); it != unreliable.assemblies.end();) {
-            const bool older = it->second.channel == channel && (it->second.flags & header_flags::kSequenced) != 0 &&
-                               static_cast<std::int32_t>(it->first - message) < 0;
+            const bool older = it->second.channel == channel && (it->second.flags & frames::flags::kSequenced) != 0 &&
+                               static_cast<std::int32_t>(it->first - id) < 0;
             it = older ? unreliable.assemblies.erase(it) : std::next(it);
         }
     };
 
     if (stale()) return;
-    if (count == 1) {
+    if (!fragment) {
         accept();
-        return deliver(peer, message_flags, channel, header.sequence, chunk, chunk_size);
+        return deliver(peer, flags, channel, sequence, message.data, message.length);
     }
 
-    auto found = unreliable.assemblies.find(message);
+    auto found = unreliable.assemblies.find(id);
     if (found == unreliable.assemblies.end()) {
         if (unreliable.assemblies.size() >= kMaxAssemblies) {
             const auto oldest = std::min_element(unreliable.assemblies.begin(), unreliable.assemblies.end(),
                                                  [](const auto& a, const auto& b) { return a.second.created < b.second.created; });
             unreliable.assemblies.erase(oldest);
         }
-        found = unreliable.assemblies.emplace(message, Assembly{}).first;
+        found = unreliable.assemblies.emplace(id, Assembly{}).first;
     }
     Assembly& assembly = found->second;
-    receive_fragment(assembly, index, count, chunk, chunk_size,
-                     static_cast<std::uint8_t>(message_flags | (sequenced ? header_flags::kSequenced : 0)), channel,
-                     header.sequence);
-    if (!assembly.complete()) return;
+    if (!receive_piece(assembly, message, message.flags, sequence) || !assembly.complete()) return;
     Assembly done = std::move(assembly);
     unreliable.assemblies.erase(found);
     if (stale()) return;
     accept();
-    deliver(peer, done.flags & message_flags, channel, done.sequence, done.buffer.data(), done.size);
+    if (done.tiled()) deliver(peer, flags, channel, done.sequence, done.buffer.data(), done.size);
 }
 
-void NodeImpl::receive_fragment(Assembly& assembly, std::uint16_t index, std::uint16_t count, const Byte* chunk,
-                                std::size_t size, std::uint8_t flags, std::uint8_t channel, std::uint64_t sequence) {
+bool NodeImpl::receive_piece(Assembly& assembly, const frames::Message& message, std::uint8_t flags,
+                             std::uint64_t sequence) {
+    const bool fragment = (message.flags & frames::flags::kFragment) != 0;
+    const std::uint16_t count = fragment ? message.count : 1;
+    const std::uint16_t index = fragment ? message.index : 0;
+    const std::size_t offset = fragment ? message.offset : 0;
     if (assembly.count == 0) {
         assembly.count = count;
         assembly.flags = flags;
-        assembly.channel = channel;
+        assembly.channel = message.channel;
         assembly.sequence = sequence;
         assembly.created = now_;
-        assembly.buffer = count == 1 ? datagram_pool_.acquire(size) : pool_.acquire(count * kFragmentChunk);
+        assembly.capacity = count == 1 ? message.length : count * kFullPiece;
+        assembly.buffer = assembly.capacity <= datagram_pool_.block_size() ? datagram_pool_.acquire(assembly.capacity)
+                                                                           : pool_.acquire(assembly.capacity);
+        if (count > 1) assembly.bounds.assign(2 * static_cast<std::size_t>(count), 0);
     }
-    if (assembly.count != count || assembly.have[index]) return;
-    if (count > 1 && size > kFragmentChunk) return;
-    std::memcpy(assembly.buffer.data() + static_cast<std::size_t>(index) * kFragmentChunk, chunk, size);
+    if (assembly.count != count || assembly.have[index]) return false;
+    if ((count == 1 && offset != 0) || offset + message.length > assembly.capacity) return false;
+    if (count > 1 && message.length > kFullPiece) return false;
+    if (message.length != 0) std::memcpy(assembly.buffer.data() + offset, message.data, message.length);
     assembly.have[index] = true;
     ++assembly.received;
-    if (index + 1 == count) assembly.size = static_cast<std::size_t>(index) * kFragmentChunk + size;
-    if (count == 1) assembly.size = size;
+    if (count > 1) {
+        assembly.bounds[2 * static_cast<std::size_t>(index)] = static_cast<std::uint32_t>(offset);
+        assembly.bounds[2 * static_cast<std::size_t>(index) + 1] = static_cast<std::uint32_t>(offset + message.length);
+    }
+    if (index + 1 == count) assembly.size = offset + message.length;
+    return true;
 }
 
 void NodeImpl::expire_assemblies(Peer& peer, Clock::time_point now) {
@@ -487,13 +496,17 @@ void NodeImpl::send_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, cons
         complete_tx(peer, ticket);
         return;
     }
-    Byte* frame = batch_slot(peer, false);
+    // UDP: a packet of its own, after the open packet, so it never overtakes the frames written before it.
+    close_packet(peer);
+    Byte* frame = reserve_slot(peer);
     if (size != 0) std::memcpy(frame + kHeaderSize, body, size);
-    batch_commit(peer, kind, flags, 0, size);
+    const std::uint64_t sequence = encode_sealed(peer, kind, flags, 0, frame, size);
+    batch_stage(peer, kHeaderSize + size + kTagSize, size, sequence, true);
 }
 
 void NodeImpl::transmit_datagram(Peer& peer, const Byte* data, std::size_t size) {
-    std::memcpy(batch_slot(peer, false), data, size);
+    close_packet(peer);
+    std::memcpy(reserve_slot(peer), data, size);
     batch_stage(peer, size, size, 0, false);
 }
 

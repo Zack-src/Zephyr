@@ -40,6 +40,7 @@ LIB_CXX_SOURCES := \
     src/crypto/handshake.cpp \
     src/crypto/identity.cpp \
     src/pipeline/compression.cpp \
+    src/pipeline/frames.cpp \
     src/pipeline/header.cpp \
     src/platform/net.cpp \
     src/transport/endpoint.cpp \

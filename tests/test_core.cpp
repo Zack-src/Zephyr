@@ -10,6 +10,7 @@
 #include "zephyr/crypto/handshake.hpp"
 #include "zephyr/crypto/identity.hpp"
 #include "zephyr/pipeline/compression.hpp"
+#include "zephyr/pipeline/frames.hpp"
 #include "zephyr/pipeline/header.hpp"
 #include "zephyr/transport/endpoint.hpp"
 
@@ -409,4 +410,139 @@ ZTEST(handshake_refuses_suite_downgrades_and_bad_offers) {
         Handshake responder(Handshake::Role::Responder, bob, both);
         ZCHECK(responder.respond(initiator.init()).error() == Error::HandshakeFailed);
     }
+}
+
+// --- Frames of protocol 5 (B1) ---------------------------------------------------------------------------------------
+
+namespace {
+
+std::vector<Byte> frame_of(const frames::Message& message, const std::vector<Byte>& payload) {
+    std::vector<Byte> out(frames::message_overhead(message.flags, payload.size()) + payload.size());
+    Byte* at = frames::write_message(out.data(), message);
+    std::copy(payload.begin(), payload.end(), at);
+    return out;
+}
+
+bool reads_whole(const std::vector<Byte>& bytes) {
+    frames::Reader reader(bytes.data(), bytes.size());
+    while (reader.next()) {
+    }
+    return !reader.failed();
+}
+
+}  // namespace
+
+ZTEST(frame_varints_round_trip_at_every_length_boundary) {
+    for (const std::uint64_t value : {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{16383},
+                                      std::uint64_t{16384}, (std::uint64_t{1} << 30) - 1, std::uint64_t{1} << 30,
+                                      frames::kMaxVarint}) {
+        std::array<Byte, 8> bytes{};
+        const Byte* end = frames::put_varint(bytes.data(), value);
+        ZCHECK_EQ(static_cast<std::size_t>(end - bytes.data()), frames::varint_size(value));
+        const Byte* cursor = bytes.data();
+        std::uint64_t read = 0;
+        ZCHECK(frames::get_varint(cursor, end, read));
+        ZCHECK_EQ(read, value);
+        ZCHECK(cursor == end);
+        cursor = bytes.data();
+        ZCHECK(!frames::get_varint(cursor, end - 1, read));  // truncated
+    }
+}
+
+ZTEST(message_and_ack_frames_round_trip_in_one_packet) {
+    std::vector<Byte> packet;
+    std::vector<frames::Message> sent;
+    std::vector<std::vector<Byte>> payloads;
+    for (const std::uint8_t flags :
+         {std::uint8_t{0}, frames::flags::kSequenced, frames::flags::kReliable,
+          static_cast<std::uint8_t>(frames::flags::kReliable | frames::flags::kUnordered | frames::flags::kCompressed),
+          static_cast<std::uint8_t>(frames::flags::kReliable | frames::flags::kFragment),
+          static_cast<std::uint8_t>(frames::flags::kFragment | frames::flags::kSequenced)}) {
+        frames::Message message;
+        message.flags = flags;
+        message.channel = static_cast<std::uint8_t>(sent.size() * 37);
+        message.id = 0xA1B2C3D4u + static_cast<std::uint32_t>(sent.size());
+        if (flags & frames::flags::kFragment) {
+            message.index = 3;
+            message.count = 7;
+            message.offset = 123456;
+        }
+        std::vector<Byte> payload(sent.size() * 50 + 1, static_cast<Byte>(sent.size()));
+        message.length = static_cast<std::uint32_t>(payload.size());
+        const auto bytes = frame_of(message, payload);
+        packet.insert(packet.end(), bytes.begin(), bytes.end());
+        sent.push_back(message);
+        payloads.push_back(payload);
+    }
+    const std::array<frames::AckRange, 4> ranges{{{900, 1000}, {500, 897}, {497, 497}, {0, 10}}};
+    std::vector<Byte> ack(frames::ack_size(ranges.data(), ranges.size(), 250));
+    ZCHECK(frames::write_ack(ack.data(), ranges.data(), ranges.size(), 250) == ack.data() + ack.size());
+    packet.insert(packet.end(), ack.begin(), ack.end());
+
+    frames::Reader reader(packet.data(), packet.size());
+    for (std::size_t i = 0; i < sent.size(); ++i) {
+        ZCHECK(reader.next());
+        ZCHECK(reader.kind() == frames::Kind::Message);
+        const frames::Message& got = reader.message();
+        ZCHECK_EQ(got.flags, sent[i].flags);
+        ZCHECK_EQ(got.channel, sent[i].channel);
+        if (frames::has_id(sent[i].flags)) ZCHECK_EQ(got.id, sent[i].id);
+        if (sent[i].flags & frames::flags::kFragment) {
+            ZCHECK(got.index == 3 && got.count == 7 && got.offset == 123456);
+        }
+        ZCHECK(std::equal(got.data, got.data + got.length, payloads[i].begin(), payloads[i].end()));
+    }
+    ZCHECK(reader.next());
+    ZCHECK(reader.kind() == frames::Kind::Ack);
+    ZCHECK_EQ(reader.ack().delay_us, 250u);
+    ZCHECK_EQ(reader.ack().count, ranges.size());
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+        ZCHECK(reader.ack().ranges[i].low == ranges[i].low && reader.ack().ranges[i].high == ranges[i].high);
+    }
+    ZCHECK(!reader.next());
+    ZCHECK(!reader.failed());
+}
+
+ZTEST(malformed_frames_are_refused) {
+    frames::Message reliable;
+    reliable.flags = frames::flags::kReliable;
+    reliable.length = 4;
+    const auto good = frame_of(reliable, {1, 2, 3, 4});
+    ZCHECK(reads_whole(good));
+
+    // Truncated anywhere, or a payload longer than what is left.
+    for (std::size_t cut = 1; cut < good.size(); ++cut) {
+        ZCHECK(!reads_whole(std::vector<Byte>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(cut))));
+    }
+    // Unknown frame types and flags.
+    ZCHECK(!reads_whole({0x00}));
+    ZCHECK(!reads_whole({0xC0, 0, 0}));
+    ZCHECK(!reads_whole({0x41, 0, 0, 0, 0}));
+    ZCHECK(!reads_whole({static_cast<Byte>(frames::kMessage | 0x20), 0, 0}));
+    // Unordered without reliable, sequenced with reliable.
+    ZCHECK(!reads_whole({static_cast<Byte>(frames::kMessage | frames::flags::kUnordered), 0, 0}));
+    ZCHECK(!reads_whole({static_cast<Byte>(frames::kMessage | frames::flags::kReliable | frames::flags::kSequenced),
+                         0, 0, 0, 0, 0, 0}));
+    // Fragments: no pieces, too many, or an index past the count.
+    for (const auto& [index, count] : {std::pair<int, int>{0, 0}, std::pair<int, int>{0, frames::kMaxPieces + 1},
+                                       std::pair<int, int>{4, 4}}) {
+        frames::Message piece;
+        piece.flags = frames::flags::kReliable | frames::flags::kFragment;
+        piece.index = static_cast<std::uint16_t>(index);
+        piece.count = static_cast<std::uint16_t>(count);
+        piece.length = 1;
+        ZCHECK(!reads_whole(frame_of(piece, {9})));
+    }
+    // Acks: a first range below zero, a gap below zero, too many ranges.
+    ZCHECK(!reads_whole({frames::kAck, 5, 0, 0, 6}));
+    ZCHECK(!reads_whole({frames::kAck, 5, 0, 1, 2, 2, 0}));
+    std::vector<Byte> crowded{frames::kAck, 0x40, 200, 0, static_cast<Byte>(frames::kMaxAckRanges), 0};
+    for (std::size_t i = 0; i < frames::kMaxAckRanges; ++i) crowded.insert(crowded.end(), {0, 0});
+    ZCHECK(!reads_whole(crowded));
+    // Nothing after a bad frame is read.
+    std::vector<Byte> mixed{0x00};
+    mixed.insert(mixed.end(), good.begin(), good.end());
+    frames::Reader reader(mixed.data(), mixed.size());
+    ZCHECK(!reader.next());
+    ZCHECK(reader.failed());
 }

@@ -79,10 +79,11 @@ struct NodeStats {
     std::uint64_t acks_sent = 0;
     std::uint64_t acks_piggybacked = 0;
     std::uint64_t messages_queued = 0;  // sends handed to the network thread
-    std::uint64_t messages_packed = 0;  // small reliable messages added to a datagram already queued
+    std::uint64_t messages_packed = 0;  // UDP messages (or fragments) that shared a packet with an earlier one
     std::uint64_t acks_received = 0;
-    std::uint64_t retransmissions = 0;       // reliable datagrams resent as probes, because no ack came in time
-    std::uint64_t fast_retransmissions = 0;  // resent because datagrams sent after them were acknowledged
+    // UDP packets whose reliable frames were sent again in new packets: as probes, because no ack came in time...
+    std::uint64_t retransmissions = 0;
+    std::uint64_t fast_retransmissions = 0;  // ...or because they were declared lost (packets sent after them acked)
     std::uint64_t tail_probes = 0;           // the first, early probe after a silent tail (also in retransmissions)
     std::uint64_t messages_delivered = 0;
     // Packets of established sessions that failed authentication (forged, corrupted, or for a key the session no
