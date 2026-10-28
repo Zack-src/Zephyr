@@ -11,7 +11,9 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "bcrypt.lib")
+#endif
 #elif defined(__linux__)
 #include <sys/random.h>
 #include <cerrno>

@@ -1,11 +1,21 @@
 #include "zephyr/crypto/cipher.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+
+#include "aes_gcm.hpp"
 #include "monocypher.h"
 #include "zephyr/core/endian.hpp"
 
 namespace zephyr {
 
 namespace {
+
+constexpr char kRekeyLabel[] = "zephyr/ku";
+
+std::atomic<unsigned> g_rekey_shift{0};
+std::atomic<std::uint64_t> g_integrity_limit{0};
 
 std::array<Byte, 12> make_nonce(std::uint64_t sequence) noexcept {
     std::array<Byte, 12> nonce{};
@@ -15,17 +25,83 @@ std::array<Byte, 12> make_nonce(std::uint64_t sequence) noexcept {
 
 }  // namespace
 
-CipherState::~CipherState() { crypto_wipe(key_.data(), key_.size()); }
+bool suite_available(CipherSuite suite) noexcept {
+    switch (suite) {
+        case CipherSuite::ChaCha20Poly1305:
+            return true;
+        case CipherSuite::Aes256Gcm:
+            return aes_gcm::available();
+    }
+    return false;
+}
 
-void CipherState::init(const std::array<Byte, 32>& key) noexcept {
+std::uint8_t supported_suites(bool allow_aes_gcm) noexcept {
+    std::uint8_t mask = suite_bit(CipherSuite::ChaCha20Poly1305);
+    if (allow_aes_gcm && suite_available(CipherSuite::Aes256Gcm)) mask |= suite_bit(CipherSuite::Aes256Gcm);
+    return mask;
+}
+
+std::uint64_t integrity_limit(CipherSuite suite) noexcept {
+    if (const std::uint64_t forced = g_integrity_limit.load(std::memory_order_relaxed); forced != 0) return forced;
+    return suite == CipherSuite::Aes256Gcm ? std::uint64_t{1} << 52 : std::uint64_t{1} << 36;
+}
+
+namespace testing {
+
+void set_rekey_shift(unsigned shift) noexcept {
+    if (shift != 0) shift = std::clamp(shift, kMinRekeyShift, 62U);
+    g_rekey_shift.store(shift, std::memory_order_relaxed);
+}
+
+void set_integrity_limit(std::uint64_t limit) noexcept { g_integrity_limit.store(limit, std::memory_order_relaxed); }
+
+}  // namespace testing
+
+unsigned rekey_shift() noexcept {
+    const unsigned forced = g_rekey_shift.load(std::memory_order_relaxed);
+    return forced != 0 ? forced : kRekeyShift;
+}
+
+CipherState::~CipherState() { wipe(); }
+
+void CipherState::wipe() noexcept {
+    crypto_wipe(key_.data(), key_.size());
+    crypto_wipe(aes_.data(), aes_.size());
+    ready_ = false;
+}
+
+void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite, unsigned shift) noexcept {
+    ready_ = false;
+    if (!suite_available(suite)) return;
     key_ = key;
-    counter_ = 0;
+    suite_ = suite;
+    if (suite == CipherSuite::Aes256Gcm) aes_gcm::init(aes_.data(), key_.data());
+    epoch_ = 0;
+    shift_ = shift;
     ready_ = true;
+}
+
+void CipherState::derive(const CipherState& previous) noexcept {
+    std::array<Byte, sizeof(kRekeyLabel) - 1 + 9> input{};
+    std::memcpy(input.data(), kRekeyLabel, sizeof(kRekeyLabel) - 1);
+    store_le64(input.data() + sizeof(kRekeyLabel) - 1, previous.epoch_ + 1);
+    input.back() = static_cast<Byte>(previous.suite_);
+    std::array<Byte, 32> key{};
+    crypto_blake2b_keyed(key.data(), key.size(), previous.key_.data(), previous.key_.size(), input.data(),
+                         input.size());
+    init(key, previous.suite_, previous.shift_);
+    epoch_ = previous.epoch_ + 1;
+    ready_ = ready_ && previous.ready_;
+    crypto_wipe(key.data(), key.size());
 }
 
 void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte* plain, std::size_t size,
                        Byte* cipher, Byte* tag) const noexcept {
     const auto nonce = make_nonce(sequence);
+    if (suite_ == CipherSuite::Aes256Gcm) {
+        aes_gcm::seal(aes_.data(), nonce.data(), associated.data(), associated.size(), plain, size, cipher, tag);
+        return;
+    }
     crypto_aead_ctx context;
     crypto_aead_init_ietf(&context, key_.data(), nonce.data());
     crypto_aead_write(&context, cipher, tag, associated.data(), associated.size(), plain, size);
@@ -35,12 +111,87 @@ void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte
 bool CipherState::open(std::uint64_t sequence, BufferView associated, const Byte* cipher, std::size_t size,
                        const Byte* tag, Byte* plain) const noexcept {
     const auto nonce = make_nonce(sequence);
+    if (suite_ == CipherSuite::Aes256Gcm) {
+        return aes_gcm::open(aes_.data(), nonce.data(), associated.data(), associated.size(), cipher, size, tag,
+                             plain);
+    }
     crypto_aead_ctx context;
     crypto_aead_init_ietf(&context, key_.data(), nonce.data());
     const bool authentic =
         crypto_aead_read(&context, plain, tag, associated.data(), associated.size(), cipher, size) == 0;
     crypto_wipe(&context, sizeof(context));
     return authentic;
+}
+
+void SendKeys::init(const std::array<Byte, 32>& key, CipherSuite suite) {
+    auto state = std::make_shared<CipherState>();
+    state->init(key, suite, rekey_shift());
+    next_epoch_at_ = std::uint64_t{1} << state->shift();
+    current_ = std::move(state);
+    previous_.reset();
+    counter_ = 0;
+}
+
+// Moves to the epoch of sequence, which may be several epochs ahead after a large stream frame. The key of the epoch
+// the last reserved frame used becomes the previous one; older keys are dropped here, and wiped by the last holder.
+void SendKeys::ratchet(std::uint64_t sequence) {
+    const unsigned shift = current_->shift();
+    const std::uint64_t target = sequence >> shift;
+    std::shared_ptr<const CipherState> last = current_;
+    std::shared_ptr<const CipherState> state = current_;
+    while (state->epoch() < target) {
+        auto next = std::make_shared<CipherState>();
+        next->derive(*state);
+        state = std::move(next);
+    }
+    previous_ = std::move(last);
+    current_ = std::move(state);
+    next_epoch_at_ = (target + 1) << shift;
+}
+
+void ReceiveKeys::init(const std::array<Byte, 32>& key, CipherSuite suite) {
+    for (CipherState& slot : slots_) slot.wipe();
+    epoch_ = 0;
+    shift_ = rekey_shift();
+    previous_ = false;
+    slots_[0].init(key, suite, shift_);
+    slots_[1].derive(slots_[0]);
+}
+
+// The next epoch becomes the current one, the current one the previous one, and the key two epochs back is replaced
+// by the one after the new current epoch.
+void ReceiveKeys::advance() noexcept {
+    ++epoch_;
+    slots_[(epoch_ + 1) % 3].derive(slots_[epoch_ % 3]);
+    previous_ = true;
+}
+
+void ReceiveKeys::drop_previous() noexcept {
+    slots_[(epoch_ + 2) % 3].wipe();
+    previous_ = false;
+}
+
+bool ReceiveKeys::open(std::uint64_t sequence, BufferView associated, const Byte* cipher, std::size_t size,
+                       const Byte* tag, Byte* plain, bool stream) noexcept {
+    const std::uint64_t epoch = sequence >> shift_;
+    if (epoch == epoch_) [[likely]] {
+        return current().open(sequence, associated, cipher, size, tag, plain);
+    }
+    if (stream) {
+        // The sequence is the expected one, so the epochs in between were skipped by a large frame, never forged.
+        if (epoch < epoch_) return false;
+        while (epoch_ < epoch) advance();
+        return current().open(sequence, associated, cipher, size, tag, plain);
+    }
+    if (epoch == epoch_ + 1) {
+        if (!slots_[(epoch_ + 1) % 3].open(sequence, associated, cipher, size, tag, plain)) return false;
+        advance();
+        return true;
+    }
+    if (previous_ && epoch + 1 == epoch_) {
+        return slots_[(epoch_ + 2) % 3].open(sequence, associated, cipher, size, tag, plain);
+    }
+    return false;
 }
 
 bool ReplayWindow::test(std::uint64_t sequence) const noexcept {

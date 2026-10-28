@@ -12,6 +12,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "zephyr/crypto/cipher.hpp"
 #include "zephyr/crypto/handshake.hpp"
 #include "zephyr/node.hpp"
+#include "zephyr/pipeline/frames.hpp"
 #include "zephyr/pipeline/header.hpp"
 
 namespace zephyr::detail {
@@ -29,93 +31,233 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 inline constexpr std::size_t kMaxDatagram = 1400;
+// Plaintext of a sealed packet: its frames.
 inline constexpr std::size_t kMaxDatagramPayload = kMaxDatagram - kHeaderSize - kTagSize;
-inline constexpr std::size_t kReliablePrefix = 6;
-inline constexpr std::size_t kFragmentPrefix = 8;
-inline constexpr std::size_t kAckBitmapBytes = 32;
-inline constexpr std::size_t kAckBlockSize = 12 + kAckBitmapBytes;
-inline constexpr std::size_t kFragmentChunk = kMaxDatagramPayload - kReliablePrefix - kFragmentPrefix;
+// The largest piece of a fragmented message: one MESSAGE frame that fills an empty packet.
+inline constexpr std::size_t kFullPiece =
+    kMaxDatagramPayload - frames::message_overhead(frames::flags::kReliable | frames::flags::kFragment, kMaxDatagramPayload);
+// A message that does not fit in a packet of its own starts in the room left in the open packet when there is at
+// least this much, then fills whole packets.
+inline constexpr std::size_t kMinHeadPiece = 256;
+// Packets a sender batches before a send call; also bounds the size of a message: kMaxFragments full pieces.
 inline constexpr std::size_t kMaxFragments = 64;
+// Ack-eliciting packets in flight for new data. Retransmissions and probes may go up to kSentRing - 1.
 inline constexpr std::uint32_t kReliableWindow = 256;
-inline constexpr std::size_t kReliableBacklog = 8192;
+inline constexpr std::uint32_t kSentRing = 512;
+// Reliable pieces, and bytes of reliable messages, a sender holds per peer (waiting, in flight, or acknowledged
+// behind an older unacknowledged one). Past either, send() returns WouldBlock.
+inline constexpr std::size_t kMaxChunks = 65536;
+inline constexpr std::size_t kMaxStoredBytes = 16 * 1024 * 1024;
+// Messages a receiver holds ahead of the next one it can deliver, per channel and ordering: more than a sender can
+// have outstanding.
+inline constexpr std::uint32_t kMaxReceiveAhead = 2 * kMaxChunks;
+// Received packet numbers older than this behind the largest are no longer acknowledged: the sender has long since
+// declared them lost by its packet threshold.
+inline constexpr std::uint64_t kAckHistory = 4096;
 inline constexpr std::size_t kMaxAssemblies = 32;
 inline constexpr unsigned kFastRetransmitThreshold = 3;
-inline constexpr unsigned kAckEvery = 4;
+inline constexpr unsigned kAckEvery = 16;
 inline constexpr std::size_t kMinCompressSize = 128;
 inline constexpr std::size_t kFrameOverhead = 64;
 inline constexpr std::size_t kMaxGather = 16;
 inline constexpr std::size_t kHandshakeMaxBody = 256;
-inline constexpr std::size_t kUdpReadBatch = 32;
 inline constexpr std::size_t kUdpReadBudget = 256;
-inline constexpr auto kAckDelay = 1ms;
+inline constexpr std::size_t kPipelineChunk = 8;
+inline constexpr std::size_t kDatagramPoolCache = 8192 + kReliableWindow + 1024;
+inline constexpr auto kAckDelay = 250us;
+// Added to 2 srtt + kAckDelay for the tail probe, to absorb scheduling jitter.
+inline constexpr auto kTailProbeSlack = 100us;
 inline constexpr auto kInitialRto = 200ms;
 inline constexpr auto kMaxRto = 1000ms;
 inline constexpr auto kAssemblyTimeout = 1000ms;
 inline constexpr auto kDirectFlushSpacing = 50us;
+// How long the loop may keep a Deferred packet less than half full open during a flood (see drain_deferred).
+inline constexpr auto kDeferredCoalesce = 50us;
+inline constexpr auto kPollWaited = 10us;
 
+// A TCP send block. Bytes [0, ready) are sealed and may be written, [ready, used) are reserved by senders that
+// are still sealing outside the lock, [0, sent) are already written to the socket.
 struct TxBlock {
     PooledBuffer buffer;
     std::size_t used = 0;
+    std::size_t ready = 0;
     std::size_t sent = 0;
 };
 
-struct Datagram {
-    PooledBuffer inner;
-    std::size_t size = 0;
-    std::uint8_t flags = 0;
+struct TxTicket {
+    TxBlock* block = nullptr;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    bool done = false;
+};
+
+// A piece of a reliable message kept until it is acknowledged (H2): the plaintext of one MESSAGE frame, whole message
+// or fragment. A lost packet's pieces are framed again into new packets; a packet is never resent as it was.
+struct OutChunk {
+    static constexpr std::uint64_t kUnsent = ~std::uint64_t{0};
+    static constexpr std::uint64_t kInOpenPacket = kUnsent - 1;
+
+    const Byte* data = nullptr;
+    // Send index (SentPacket::index) of the newest packet carrying it, or kUnsent / kInOpenPacket.
+    std::uint64_t carrier = kUnsent;
+    Clock::time_point first_sent{};
+    std::uint32_t id = 0;  // channel counter of the message
+    std::uint32_t offset = 0;
+    std::uint16_t length = 0;
+    std::uint16_t index = 0;
+    std::uint16_t count = 1;
     std::uint8_t channel = 0;
+    std::uint8_t flags = 0;  // frames::flags
+    bool acked = false;
+    bool queued = false;  // waiting in Reliability::resend
 };
 
-struct Inflight {
-    Datagram datagram;
-    Clock::time_point first_sent;
-    Clock::time_point last_sent;
-    unsigned retries = 0;
-    unsigned timeouts = 0;
+// Memory of the pieces, appended in piece order and released from the front once all its pieces are retired.
+struct ChunkStore {
+    PooledBuffer buffer;
+    std::size_t used = 0;
+    std::uint64_t end = 0;  // id after the last piece stored in it
 };
 
+// An ack-eliciting packet in flight. Packets carry their packet number (the header sequence) and a send index:
+// consecutive over the peer's ack-eliciting packets, in send order, so loss detection compares send order.
+struct SentPacket {
+    std::uint64_t number = 0;
+    std::uint64_t index = 0;
+    Clock::time_point sent_at;
+    std::vector<std::uint64_t> chunks;  // ids of the pieces it carries
+    bool live = false;
+};
+
+// Ack-eliciting packets in flight, in a ring indexed by send index. Released slots keep their packet number, so the
+// numbers of [oldest, next) increase with the index and an ack range is found by binary search. The oldest index is
+// always a live packet (or next when the ring is empty).
+class SentWindow {
+public:
+    bool empty() const noexcept { return count_ == 0; }
+    std::size_t size() const noexcept { return count_; }
+    std::uint64_t oldest() const noexcept { return oldest_; }
+    std::uint64_t next() const noexcept { return next_; }
+    // A new packet may be launched while the indices in use stay under limit.
+    bool can_launch(std::uint64_t limit) const noexcept { return next_ - oldest_ < limit; }
+
+    SentPacket& slot(std::uint64_t index) noexcept { return (*slots_)[index % kSentRing]; }
+    SentPacket* find(std::uint64_t index) noexcept {
+        if (index - oldest_ >= next_ - oldest_) return nullptr;
+        SentPacket& packet = slot(index);
+        return packet.live && packet.index == index ? &packet : nullptr;
+    }
+    SentPacket* oldest_live() noexcept { return find(oldest_); }
+    SentPacket* newest_live() noexcept;
+    // First index in [oldest, next) whose packet number is at least number.
+    std::uint64_t lower_bound(std::uint64_t number) noexcept;
+
+    // Takes the next index; the caller must have checked can_launch(kSentRing).
+    SentPacket& launch(std::uint64_t number, Clock::time_point now);
+    void release(SentPacket& packet) noexcept;
+
+private:
+    std::unique_ptr<std::array<SentPacket, kSentRing>> slots_;
+    std::uint64_t oldest_ = 0;
+    std::uint64_t next_ = 0;
+    std::size_t count_ = 0;
+};
+
+// Pieces by id. Ids are consecutive, so a piece lives at id & mask in a ring whose capacity (a power of two) grows
+// to hold every live piece; retiring the oldest is a counter increment, and nothing is allocated per piece.
+class ChunkRing {
+public:
+    bool empty() const noexcept { return size_ == 0; }
+    std::size_t size() const noexcept { return size_; }
+    std::uint64_t base() const noexcept { return base_; }
+    std::uint64_t end() const noexcept { return base_ + size_; }
+    OutChunk& operator[](std::uint64_t id) noexcept { return slots_[id & mask_]; }
+    OutChunk& front() noexcept { return slots_[base_ & mask_]; }
+    OutChunk& push_back();
+    void pop_front() noexcept {
+        ++base_;
+        --size_;
+    }
+
+private:
+    std::vector<OutChunk> slots_;
+    std::uint64_t mask_ = 0;
+    std::uint64_t base_ = 0;
+    std::size_t size_ = 0;
+};
+
+// A message being put together from pieces (or a whole message received ahead of its turn, count 1).
 struct Assembly {
     PooledBuffer buffer;
+    std::size_t capacity = 0;
     std::size_t size = 0;
     std::uint16_t count = 0;
     std::uint16_t received = 0;
-    std::bitset<kMaxFragments> have;
+    std::bitset<frames::kMaxPieces> have;
+    // Start and end of each piece, checked once all are in: pieces must tile the message exactly.
+    std::vector<std::uint32_t> bounds;
     std::uint8_t flags = 0;
     std::uint8_t channel = 0;
     std::uint64_t sequence = 0;
     Clock::time_point created;
 
     bool complete() const noexcept { return count != 0 && received == count; }
+    bool tiled() const noexcept;
 };
 
 struct ChannelRx {
     std::uint32_t next = 0;
     std::map<std::uint32_t, Assembly> ordered;
+    // Unordered messages: every counter below floor was delivered, done holds those delivered above it.
+    std::uint32_t unordered_floor = 0;
+    std::set<std::uint32_t> unordered_done;
     std::map<std::uint32_t, Assembly> unordered;
 };
 
 struct Reliability {
-    std::uint32_t next_rseq = 0;
+    // Sending side.
     std::array<std::uint32_t, 256> next_ordered{};
     std::array<std::uint32_t, 256> next_unordered{};
-    std::map<std::uint32_t, Inflight> inflight;
-    std::deque<Datagram> backlog;
-    std::uint32_t largest_acked = 0;
+    SentWindow sent;
+    // Pieces by id, retired from the front once acknowledged.
+    ChunkRing chunks;
+    std::uint64_t next_unsent = 0;  // id of the first piece never sent
+    std::deque<std::uint64_t> resend;  // pieces of lost or probed packets, to frame again first
+    std::deque<ChunkStore> store;
+    std::size_t stored_bytes = 0;  // bytes of the pieces not retired yet
+    // Send index of the newest acknowledged packet.
+    std::uint64_t largest_acked = 0;
     bool any_acked = false;
     bool has_rtt = false;
     Clock::duration srtt{};
     Clock::duration rttvar{};
+    Clock::duration latest_rtt{};
     Clock::duration rto = kInitialRto;
+    // Loss timer: the earliest time a packet behind the largest acknowledged one passes the time threshold.
+    bool loss_armed = false;
+    Clock::time_point loss_time;
+    // Probes sent since the last ack that acknowledged something: the first is a tail probe, the next ones wait for
+    // the full probe timeout, doubled each time.
+    unsigned probes = 0;
+    Clock::time_point last_eliciting{};  // when the newest ack-eliciting packet was sent
 
-    std::uint32_t floor = 0;
-    std::set<std::uint32_t> above;
-    std::uint32_t largest_received = 0;
-    bool any_received = false;
+    OutChunk& chunk(std::uint64_t id) noexcept { return chunks[id]; }
+    bool retired(std::uint64_t id) const noexcept { return id < chunks.base(); }
+    std::uint64_t chunk_end() const noexcept { return chunks.end(); }
+
+    // Receiving side: packet numbers received (all sealed packets), disjoint and descending.
+    std::vector<frames::AckRange> received;
     Clock::time_point largest_received_at;
     bool ack_pending = false;
+    // An ack is due now, and is sent once the current receive batch has been processed.
+    bool ack_now = false;
     unsigned unacked = 0;
     Clock::time_point ack_deadline;
-    std::unordered_map<std::uint8_t, ChannelRx> channels;
+    std::array<std::unique_ptr<ChannelRx>, 256> channels;
+    ChannelRx& channel(std::uint8_t id) {
+        if (!channels[id]) channels[id] = std::make_unique<ChannelRx>();
+        return *channels[id];
+    }
 };
 
 struct Unreliable {
@@ -125,7 +267,54 @@ struct Unreliable {
     std::bitset<256> has_sequenced;
 };
 
-struct Peer {
+struct Peer;
+
+// A packet written under the lock: its header is encoded and its body is still plaintext when seal is set.
+struct StagedFrame {
+    std::uint32_t offset = 0;
+    std::uint16_t size = 0;
+    std::uint16_t body = 0;
+    std::uint64_t sequence = 0;
+    bool seal = false;
+    bool drop = false;
+};
+
+// Consecutive packets to one peer, sealed and sent after the lock is released. Runs of packets of one size (the last
+// may be shorter) go out in one segmentation-offload call.
+struct OutBatch {
+    std::shared_ptr<Peer> peer;
+    SealKeys keys;  // captured under the lock, together with the packets' sequences
+    Endpoint to;
+    PooledBuffer buffer;
+    std::size_t used = 0;
+    std::size_t count = 0;
+    std::uint64_t generation = 0;
+    bool lossy = false;
+    std::array<StagedFrame, kMaxFragments> frames;
+};
+
+// Packets of one UDP peer being written under the lock (B3): the closed ones in out, and at most one open packet,
+// written in place at out.used, behind room for its header. Frames are added to the open packet until it is full;
+// it is closed then, at the end of the send call (or of the group of queued sends), by flush() or the loop for a
+// Deferred send, or before a control packet. Closing reserves its packet number, adds an ack frame when one is owed
+// and fits, and records it as in flight when it carries reliable pieces.
+struct Staging {
+    OutBatch out;
+    bool open = false;
+    std::size_t open_size = 0;  // plaintext bytes of the open packet
+    bool eliciting = false;     // the open packet carries reliable pieces
+    bool any_message = false;
+    bool to_end = false;    // the open packet ends with a frame without length: nothing may follow it
+    bool launched = false;  // ack-eliciting packets were closed since the last flush
+    std::vector<std::uint64_t> chunks;  // pieces in the open packet
+    bool listed = false;    // in NodeImpl::staged_: flushed when the current lock scope ends
+    bool deferred = false;  // in NodeImpl::deferred_peers_: flushed by the loop or flush()
+    Clock::time_point drained_at{};  // last time the loop sent this peer's Deferred packets
+};
+
+// Peers are shared so that a thread sealing or writing outside the node lock keeps its peer alive. The loop
+// thread alone erases peers (reap) and alone touches the receive state (rx, window, rx_*).
+struct Peer : std::enable_shared_from_this<Peer> {
     enum class Phase : std::uint8_t { Connecting, Handshaking, Established, Closing };
 
     Peer(PeerId peer_id, Transport peer_transport, const Endpoint& peer_remote, bool is_initiator)
@@ -136,7 +325,7 @@ struct Peer {
     Endpoint remote;
     bool initiator;
     bool punch = false;
-    Phase phase = Phase::Handshaking;
+    std::atomic<Phase> phase{Phase::Handshaking};
     bool announced = false;
     bool keys_ready = false;
     Error close_reason = Error::Closed;
@@ -153,10 +342,11 @@ struct Peer {
 
     std::optional<Handshake> handshake;
     std::vector<Byte> handshake_packet;
-    CipherState tx;
-    CipherState rx;
+    SendKeys tx;
+    ReceiveKeys rx;
     ReplayWindow window;
     std::uint64_t rx_expected = 0;
+    std::uint64_t failed_opens = 0;  // packets that failed authentication, over the session (integrity limit)
 
     net::Socket socket;
     PooledBuffer rx_buffer;
@@ -164,7 +354,11 @@ struct Peer {
     std::size_t rx_end = 0;
     std::size_t rx_need = 0;
     std::deque<TxBlock> tx_queue;
+    std::deque<TxTicket> tx_tickets;
     std::size_t queued_bytes = 0;
+    std::size_t ready_bytes = 0;
+    bool flushing = false;
+    bool final_flush = false;
     Clock::time_point last_direct_flush{};
 
     unsigned compress_failures = 0;
@@ -172,16 +366,12 @@ struct Peer {
 
     Reliability reliability;
     Unreliable unreliable;
+    Staging stage;
 };
 
 struct StunPending {
     std::array<Byte, 12> transaction{};
     std::promise<Result<Endpoint>> promise;
-};
-
-struct Built {
-    std::size_t size = 0;
-    std::uint8_t flags = 0;
 };
 
 struct Event {
@@ -196,6 +386,40 @@ struct Event {
     std::size_t size = 0;
 };
 
+struct QueuedSend {
+    PeerId peer{};
+    SendFlags flags = SendFlags::None;
+    std::uint8_t channel = 0;
+    PooledBuffer data;
+    std::size_t size = 0;
+};
+
+// NodeStats with atomic counters, so stats() reads them without the node lock. Each counter is exact; the set is
+// not one consistent snapshot.
+struct AtomicStats {
+    std::atomic<std::uint64_t> datagrams_sent{0};
+    std::atomic<std::uint64_t> datagrams_received{0};
+    std::atomic<std::uint64_t> send_calls{0};
+    std::atomic<std::uint64_t> offloaded_batches{0};
+    std::atomic<std::uint64_t> acks_sent{0};
+    std::atomic<std::uint64_t> acks_piggybacked{0};
+    std::atomic<std::uint64_t> messages_queued{0};
+    std::atomic<std::uint64_t> messages_packed{0};
+    std::atomic<std::uint64_t> acks_received{0};
+    std::atomic<std::uint64_t> retransmissions{0};
+    std::atomic<std::uint64_t> fast_retransmissions{0};
+    std::atomic<std::uint64_t> tail_probes{0};
+    std::atomic<std::uint64_t> messages_delivered{0};
+    std::atomic<std::uint64_t> decryption_failures{0};
+    std::atomic<std::uint64_t> key_updates{0};
+
+    NodeStats load() const noexcept;
+};
+
+inline void bump(std::atomic<std::uint64_t>& counter, std::uint64_t amount = 1) noexcept {
+    counter.fetch_add(amount, std::memory_order_relaxed);
+}
+
 struct Callbacks {
     Node::PeerCallback connected;
     Node::DisconnectCallback disconnected;
@@ -203,22 +427,15 @@ struct Callbacks {
     Node::ErrorCallback error;
 };
 
-struct Outgoing {
-    Endpoint to;
-    PooledBuffer data;
-    std::size_t size = 0;
-    std::size_t segment = 0;
+// I/O staged by a thread while it holds the node lock, run by the same thread once the lock is released.
+struct Outbox {
+    std::vector<OutBatch> datagrams;
+    std::vector<std::shared_ptr<Peer>> flushes;
+
+    bool empty() const noexcept { return datagrams.empty() && flushes.empty(); }
 };
 
-struct UdpBatch {
-    Peer* peer = nullptr;
-    bool deferred = false;
-    PooledBuffer buffer;
-    std::size_t used = 0;
-    std::size_t segment = 0;
-    std::size_t count = 0;
-    bool sealed_short = false;
-};
+enum class Opened : std::uint8_t { Ok, Violation, Failed };
 
 class MessageSource {
 public:
@@ -240,6 +457,15 @@ private:
     std::size_t size_ = 0;
 };
 
+// Locking model. mutex_ guards the protocol state: the peer tables and every Peer field except the receive state,
+// which only the loop thread touches. A thread holding mutex_ never seals, opens or calls the socket API for data:
+// it stages that work into its Outbox (Scope installs it) and runs it with execute() once the lock is released.
+// UDP packets are written in each peer's Staging under mutex_; the end of the Scope closes the peers it touched
+// (staged_) into the Outbox, and Deferred stagings (deferred_peers_) wait for the loop or flush(). io_mutex_ is held shared by other threads while they write to udp_, and exclusively by shutdown() before it
+// closes the socket. peers_ changes only under both mutex_ and peers_mutex_ (exclusive), so a thread that only needs
+// to look a peer up (its phase, which is atomic, its endpoint, which never changes, or its identity once the phase
+// reads Established) takes peers_mutex_ shared instead of mutex_ (read_peer). Statistics are atomic counters.
+// Lock order: drain_mutex_, then io_mutex_, then mutex_, then peers_mutex_ and the pool, event and wake mutexes.
 class NodeImpl {
 public:
     explicit NodeImpl(NodeConfig config);
@@ -258,6 +484,13 @@ public:
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options);
     void disconnect(PeerHandle handle);
     Result<void> send(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
+    Result<void> send_now(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
+    Result<void> enqueue(PeerHandle handle, std::span<const BufferView> parts, std::size_t total, SendFlags flags,
+                         std::uint8_t channel);
+    void drain_queue();
+    // Sends a group of queued entries; consecutive UDP entries share one lock scope, so their messages share packets.
+    void send_queued(std::vector<QueuedSend>& group);
+    void finish_queued(QueuedSend& item, const Result<void>& result);
     std::size_t broadcast(std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
     void flush();
     std::size_t poll(std::size_t max_events);
@@ -271,12 +504,41 @@ public:
     NodeStats stats() const;
 
 private:
+    // Installs an outbox and refreshes now_ for code running under mutex_. Leaving the scope closes the packets
+    // staged during it (flush_staged) into that outbox; Deferred ones stay open.
+    class Scope {
+    public:
+        Scope(NodeImpl& node, Outbox& box) noexcept;
+        ~Scope();
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+
+    private:
+        NodeImpl& node_;
+        Outbox* previous_;
+    };
+
+    struct TcpSend {
+        std::shared_ptr<Peer> peer;
+        SealKeys keys;
+        TxTicket* ticket = nullptr;
+        Byte* frame = nullptr;
+        std::size_t size = 0;
+        std::uint64_t sequence = 0;
+        bool idle = false;
+    };
+
+    static Outbox& local_outbox();
+
     Result<void> bind_sockets(const Endpoint& base);
     void run();
     void shutdown();
     void wake();
     void drain_wake();
+    // Microseconds until the next timer.
     int poll_timeout(Clock::time_point now) const;
+    // Under mutex_, from a thread other than the loop: makes the loop wake up by deadline if it sleeps longer.
+    void advance_wakeup(Clock::time_point deadline);
     bool on_loop_thread() const noexcept { return std::this_thread::get_id() == loop_thread_id_.load(); }
 
     void update_callbacks(const std::function<void(Callbacks&)>& change);
@@ -286,6 +548,12 @@ private:
 
     Peer& create_peer(Transport transport, const Endpoint& remote, bool initiator);
     Peer* find_peer(PeerId id) const;
+    // Runs read on the peer (or nullptr) without mutex_. read may only use the fields named in the locking model.
+    template <class Read>
+    auto read_peer(PeerId id, Read&& read) const {
+        std::shared_lock lock(peers_mutex_);
+        return read(static_cast<const Peer*>(find_peer(id)));
+    }
     Peer* find_udp_peer(const Endpoint& endpoint) const;
     std::size_t pending_handshakes() const;
     void close_peer(Peer& peer, Error reason);
@@ -296,57 +564,86 @@ private:
     void housekeeping(Clock::time_point now);
     void seed_rtt(Peer& peer, Clock::duration sample);
 
+    void execute(Outbox& box);
+    void transmit(OutBatch& batch);
+    void account(OutBatch& batch);
+
     void start_handshake(Peer& peer);
     void on_handshake(Peer& peer, const PacketHeader& header, const Byte* body);
-    void on_sealed(Peer& peer, const PacketHeader& header, Byte* frame);
-    void on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size);
-    void on_ack(Peer& peer, const Byte* block);
-    void dispatch(Peer& peer, Byte* frame, const PacketHeader& header);
+    Opened open_sealed(Peer& peer, const PacketHeader& header, Byte* frame, Byte* plain);
+    void on_opened(Peer& peer, const PacketHeader& header, Opened opened, Byte* body, PooledBuffer* owned);
+    void on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size, PooledBuffer* owned);
+    void on_packet(Peer& peer, const PacketHeader& header, const Byte* body, std::size_t size);
+    void on_message(Peer& peer, const frames::Message& message, std::uint64_t sequence, bool& duplicate);
+    void on_ack(Peer& peer, const frames::Ack& ack);
     void violation(Peer& peer);
     void deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std::uint64_t sequence, const Byte* data,
-                 std::size_t size);
+                 std::size_t size, PooledBuffer* owned = nullptr);
 
-    std::optional<std::size_t> try_compress(Peer& peer, const MessageSource& source, SendFlags flags, Byte* out,
-                                            std::size_t capacity);
-    Result<Built> build_inner(Peer& peer, std::span<const BufferView> parts, SendFlags flags, Byte* out,
-                              std::size_t capacity);
+    bool compress_gate(Peer& peer);
+    void compress_feedback(Peer& peer, bool packed);
+    std::optional<std::size_t> compress_message(const MessageSource& source, Byte* out, std::size_t capacity);
     void send_plain(Peer& peer, PacketKind kind, const Byte* body, std::size_t size);
     void send_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, const Byte* body, std::size_t size);
-    std::size_t seal_in_place(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, Byte* frame,
-                              std::size_t body_size);
+    std::uint64_t encode_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, Byte* frame,
+                                std::size_t body_size);
     void transmit_datagram(Peer& peer, const Byte* data, std::size_t size);
 
     void accept_tcp();
     void service_tcp(Peer& peer, short events);
     void read_tcp(Peer& peer);
     void process_frames(Peer& peer);
+    void handle_frame(Peer& peer, Byte* frame, const PacketHeader& header);
     void ensure_rx_space(Peer& peer);
-    Byte* reserve_tx(Peer& peer, std::size_t size);
-    void commit_tx(Peer& peer, std::size_t size);
-    void flush_tcp(Peer& peer, bool final_attempt = false);
-    Result<void> send_tcp(Peer& peer, std::span<const BufferView> parts, SendFlags flags);
+    TxTicket& reserve_tx(Peer& peer, std::size_t size);
+    void complete_tx(Peer& peer, TxTicket& ticket);
+    void request_flush(Peer& peer);
+    void drive_flush(Peer& peer, Outbox& box);
+    void consume_tx(Peer& peer, std::size_t bytes);
+    Result<void> stage_tcp(Peer& peer, const MessageSource& source, bool compressed, TcpSend& out);
+    void finish_tcp(TcpSend& job, const MessageSource& source, SendFlags flags, Outbox& box);
 
-    std::size_t read_udp(std::size_t max_datagrams);
+    void read_udp(bool waited);
     void handle_datagram(Byte* data, std::size_t size, const Endpoint& from);
     void handle_stun(const Byte* data, std::size_t size);
-    Result<void> send_udp(Peer& peer, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
-    Byte* batch_slot(Peer& peer, bool deferred);
-    void batch_commit(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, std::size_t plain_size);
-    void batch_flush();
-    void send_outgoing(Outgoing& outgoing);
-    void drain_deferred();
-    std::size_t write_ack_block(Peer& peer, Byte* out);
-    void launch_reliable(Peer& peer, Datagram&& datagram, bool allow_ack);
-    void transmit_reliable(Peer& peer, Inflight& entry, bool allow_ack);
-    bool can_launch(const Reliability& rel) const;
-    void pump_backlog(Peer& peer);
+    Result<void> send_udp(Peer& peer, const MessageSource& source, std::size_t original_size, bool compressed,
+                          SendFlags flags, std::uint8_t channel);
+    // Staging (B3), under mutex_.
+    Byte* reserve_slot(Peer& peer);
+    void open_packet(Peer& peer);
+    std::size_t packet_room(const Peer& peer) const noexcept;
+    Byte* packet_cursor(Peer& peer) noexcept;
+    Byte* begin_frame(Peer& peer, const frames::Message& message);
+    void close_packet(Peer& peer);
+    void batch_stage(Peer& peer, std::size_t size, std::size_t body, std::uint64_t sequence, bool seal);
+    void push_batch(Peer& peer);
+    void flush_peer(Peer& peer);
+    void mark_staged(Peer& peer, bool deferred);
+    void flush_staged();
+    void drain_deferred(bool coalesce = false);
+    // When the loop must drain Deferred packets it holds open (time_point::max() when none).
+    Clock::time_point deferred_deadline() const;
+    void send_unreliable(Peer& peer, const MessageSource& source, std::uint8_t flags, std::uint8_t channel);
     void send_ack(Peer& peer);
     void schedule_ack(Peer& peer, bool immediate);
+    // Records a received packet number for acks; true when it is the next one expected.
+    bool record_received(Peer& peer, std::uint64_t number);
+    void flush_acks();
+    // Reliable pieces (B2, H2).
+    const Byte* store_message(Reliability& rel, const MessageSource& source, std::uint64_t end);
+    void retire_chunks(Reliability& rel);
+    void fill(Peer& peer);
+    void requeue(Reliability& rel, std::uint64_t id, bool front);
+    void lose(Peer& peer, SentPacket& packet);
     void update_rtt(Peer& peer, Clock::duration sample);
-    Clock::duration retransmit_timeout(const Peer& peer, const Inflight& entry) const;
-    void retransmit_due(Peer& peer, Clock::time_point now);
-    void receive_fragment(Assembly& assembly, std::uint16_t index, std::uint16_t count, const Byte* chunk,
-                          std::size_t size, std::uint8_t flags, std::uint8_t channel, std::uint64_t sequence);
+    Clock::duration probe_delay(const Reliability& rel) const;
+    // Earliest timer of a UDP peer's reliability state (ack delay, loss timer, probe), or time_point::max().
+    Clock::time_point reliability_deadline(const Peer& peer) const;
+    void detect_losses(Peer& peer, Clock::time_point now);
+    void reliability_timers(Peer& peer, Clock::time_point now);
+    void probe(Peer& peer, Clock::time_point now);
+    // Adds a piece to an assembly; false when it is a duplicate or does not belong to it.
+    bool receive_piece(Assembly& assembly, const frames::Message& message, std::uint8_t flags, std::uint64_t sequence);
     void expire_assemblies(Peer& peer, Clock::time_point now);
 
     NodeConfig config_;
@@ -355,6 +652,16 @@ private:
     BufferPool datagram_pool_;
 
     mutable std::recursive_mutex mutex_;
+    std::shared_mutex io_mutex_;
+    // Hand-off queue (C1). queue_mutex_ only guards the deque; drain_mutex_ makes one thread at a time pop and process,
+    // so entries are sent in the order they were queued. Lock order: drain_mutex_ before io_mutex_ and mutex_.
+    std::mutex queue_mutex_;
+    std::deque<QueuedSend> queue_;
+    std::mutex drain_mutex_;
+    std::atomic<std::size_t> queued_entries_{0};
+    std::vector<QueuedSend> drain_group_;  // under drain_mutex_
+    std::atomic<std::size_t> queued_bytes_{0};
+    std::mutex wake_mutex_;
     std::mutex lifecycle_mutex_;
     std::thread thread_;
     std::atomic<std::thread::id> loop_thread_id_{};
@@ -366,26 +673,41 @@ private:
     net::Socket udp_;
     net::Socket wake_socket_;
     Endpoint wake_endpoint_;
+    // Linux: a timerfd in the loop's poll set, armed by senders whose new deadline is earlier than loop_wake_at_, the
+    // time the loop planned to wake up (both under mutex_). Elsewhere such a sender wakes the loop instead.
+    net::Socket timer_socket_;
+    Clock::time_point loop_wake_at_{};
     net::SegmentedSender segmented_;
+    std::uint64_t io_generation_ = 0;
 
-    std::unordered_map<PeerId, std::unique_ptr<Peer>> peers_;
+    mutable std::shared_mutex peers_mutex_;
+    std::unordered_map<PeerId, std::shared_ptr<Peer>> peers_;
     std::map<Endpoint, PeerId> udp_peers_;
     std::vector<PeerId> dead_;
     std::vector<PeerId> id_scratch_;
     std::mt19937 loss_rng_;
     std::uint64_t next_peer_id_ = 1;
 
+    Outbox* outbox_ = nullptr;
+    Clock::time_point now_{};
+    Outbox loop_outbox_;
+
     std::array<Byte, 2048> udp_rx_{};
     std::array<Byte, 2048> udp_tx_{};
-    PooledBuffer gather_scratch_;
-    PooledBuffer message_scratch_;
-    UdpBatch batch_;
-    bool sending_deferred_ = false;
-    std::vector<Outgoing> deferred_;
+    // Peers whose staged packets go out when the current lock scope ends, and peers holding Deferred packets.
+    std::vector<Peer*> staged_;
+    std::vector<PeerId> deferred_peers_;
+    bool deferring_ = false;  // set while send_udp stages a Deferred message
+    // Set by the loop thread while it processes a receive batch: acks due during it are sent once at its end.
+    bool rx_batch_ = false;
+    std::vector<PeerId> ack_now_;
+    // Frames of the packet being handled (on_packet, loop thread under mutex_).
+    std::vector<frames::Message> rx_messages_;
+    std::vector<frames::Ack> rx_acks_;
     std::optional<StunPending> stun_;
 
-    NodeStats stats_;
-    bool udp_drained_ = false;
+    AtomicStats stats_;
+    bool udp_single_ = false;
     std::atomic<bool> events_pending_{false};
     std::mutex events_mutex_;
     std::vector<Event> events_;

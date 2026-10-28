@@ -7,6 +7,7 @@
 
 #ifdef _WIN32
 #include <mstcpip.h>
+#include <mswsock.h>
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -14,7 +15,9 @@
 #ifndef UDP_SEND_MSG_SIZE
 #define UDP_SEND_MSG_SIZE 2
 #endif
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -292,7 +295,7 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
     if (size <= segment) return send_to(socket, data, size, to);
 
 #if defined(_WIN32) || defined(ZEPHYR_HAS_UDP_SEGMENT)
-    if (offload_) {
+    if (offload_available()) {
         sockaddr_in address = to_native(to);
 #if defined(_WIN32)
         WSABUF buffer{static_cast<ULONG>(size), reinterpret_cast<CHAR*>(const_cast<Byte*>(data))};
@@ -336,7 +339,7 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
         if (is_would_block(errno)) return {IoStatus::WouldBlock, 0};
         if (errno != EINVAL && errno != EOPNOTSUPP && errno != EIO) return {IoStatus::Failed, 0};
 #endif
-        offload_ = false;
+        offload_.store(false, std::memory_order_relaxed);
     }
 #endif
 
@@ -350,11 +353,14 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
     return {IoStatus::Ok, sent};
 }
 
-int poll(PollFd* fds, std::size_t count, int timeout_ms) {
+int poll(PollFd* fds, std::size_t count, int timeout_us) {
 #ifdef _WIN32
-    return ::WSAPoll(fds, static_cast<ULONG>(count), timeout_ms);
+    return ::WSAPoll(fds, static_cast<ULONG>(count), (timeout_us + 999) / 1000);
 #else
-    return ::poll(fds, static_cast<nfds_t>(count), timeout_ms);
+    timespec limit{};
+    limit.tv_sec = timeout_us / 1000000;
+    limit.tv_nsec = static_cast<long>(timeout_us % 1000000) * 1000;
+    return ::ppoll(fds, static_cast<nfds_t>(count), &limit, nullptr);
 #endif
 }
 

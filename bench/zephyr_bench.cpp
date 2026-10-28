@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "affinity.hpp"
 #include "platform/net.hpp"
 #include "zephyr/core/endian.hpp"
 #include "zephyr/crypto/cipher.hpp"
@@ -25,7 +26,9 @@
 
 #ifdef _WIN32
 #include <timeapi.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "winmm.lib")
+#endif
 #endif
 
 using namespace zephyr;
@@ -37,6 +40,7 @@ namespace {
 struct Options {
     bool quick = false;
     int repeat = 1;
+    int ccd = 0;
     std::string csv;
     std::string filter;
 };
@@ -233,11 +237,13 @@ void bench_micro() {
 
     std::array<Byte, 32> key{};
     random_bytes(key);
-    CipherState cipher;
-    cipher.init(key);
     std::array<Byte, kHeaderSize> header{};
     std::array<Byte, kTagSize> tag{};
 
+    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm}) {
+    if (!suite_available(suite)) continue;
+    CipherState cipher;
+    cipher.init(key, suite);
     for (const std::size_t size : {32, 256, 1400, 16384, 262144}) {
         std::vector<Byte> buffer = make_payload(size, PayloadKind::Transforms);
         std::uint64_t sequence = 0;
@@ -253,12 +259,14 @@ void bench_micro() {
         });
         if (!authentic) std::cout << "  aead open failed, measurement invalid\n";
         const double mib = static_cast<double>(size) / (1024.0 * 1024.0) / (seal_ns / 1e9);
-        const std::string name = "aead/" + std::to_string(size);
+        const std::string name =
+            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : "aead/") + std::to_string(size);
         record("micro", name, "seal", seal_ns, "ns");
         record("micro", name, "open", open_ns, "ns");
         record("micro", name, "seal_throughput", mib, "MiB/s");
         std::cout << "  " << pad(name, 18) << "seal " << pad(fixed(seal_ns, 0) + " ns", 12) << "open "
                   << pad(fixed(open_ns, 0) + " ns", 12) << fixed(mib, 0) << " MiB/s\n";
+    }
     }
 
     for (const auto& [label, kind] : std::vector<std::pair<std::string, PayloadKind>>{
@@ -589,10 +597,16 @@ void bench_throughput() {
                   << "loss " << fixed(loss, 1) << "%\n";
     }
 
+    // Queued and Deferred floods let the network thread put many messages in each packet (B3).
+    std::vector<Config> configs = all_configs();
+    configs.push_back({"udp+queued", Transport::Udp, SendFlags::Queued});
+    configs.push_back({"udp-rel+queued", Transport::Udp, SendFlags::Reliable | SendFlags::Queued});
+    configs.push_back({"udp-rel+deferred", Transport::Udp, SendFlags::Reliable | SendFlags::Deferred});
+
     for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
         auto link = open_link(transport);
         if (!link) continue;
-        for (const Config& config : all_configs()) {
+        for (const Config& config : configs) {
             if (config.transport != transport) continue;
             for (const Case& item : cases) {
                 if (transport == Transport::Udp && item.size > 1200) continue;
@@ -716,7 +730,8 @@ void stream_scene(Node& node, PeerHandle peer, const Config& config, const Scene
     auto next = started;
 
     while (Clock::now() - started < duration) {
-        const auto frame_start = Clock::now();
+        // Only the calls into the library are timed, not building the frame (about 4,000 sin/cos at 1,000 objects).
+        Clock::duration in_send{};
         for (std::size_t m = 0; m < messages_per_frame; ++m) {
             const std::size_t first = m * per_message;
             const std::size_t count = std::min(per_message, spec.objects - first);
@@ -734,12 +749,19 @@ void stream_scene(Node& node, PeerHandle peer, const Config& config, const Scene
                 store_le32(cursor, id);
                 std::memcpy(cursor + 4, values, sizeof(values));
             }
-            if (!node.send_to(peer, std::span(message.data(), size), config.flags)) ++out.dropped;
+            const auto send_start = Clock::now();
+            const bool sent = static_cast<bool>(node.send_to(peer, std::span(message.data(), size), config.flags));
+            in_send += Clock::now() - send_start;
+            if (!sent) ++out.dropped;
         }
 #ifdef ZEPHYR_HAS_FLUSH
-        if (config.flush_frame) node.flush();
+        if (config.flush_frame) {
+            const auto flush_start = Clock::now();
+            node.flush();
+            in_send += Clock::now() - flush_start;
+        }
 #endif
-        out.send_cost.push_back(micros(Clock::now() - frame_start));
+        out.send_cost.push_back(micros(in_send));
         ++out.frames;
         next += interval;
         pace_until(next);
@@ -830,6 +852,9 @@ const std::vector<Config>& feature_configs() {
         {"udp-frag", Transport::Udp, SendFlags::None, true, false},
         {"udp-frag+seq", Transport::Udp, SendFlags::Sequenced, true, false},
         {"udp-frag+deferred", Transport::Udp, SendFlags::Deferred, true, false},
+        {"udp-frag+queued", Transport::Udp, SendFlags::Queued, true, false},
+        {"tcp+queued", Transport::Tcp, SendFlags::Queued, false, false},
+        {"udp+queued", Transport::Udp, SendFlags::Queued, false, false},
         {"tcp+flush", Transport::Tcp, SendFlags::Deferred, false, true},
 #endif
     };
@@ -875,7 +900,7 @@ void bench_scene() {
         std::cout << "\n== scene-loss: 100 objects @ 240 FPS with simulated UDP packet loss ==\n";
         for (const double loss : {0.01, 0.05}) {
 #ifdef ZEPHYR_HAS_FRAGMENTATION
-            for (const std::string& name : {"udp", "udp-rel", "udp-frag+seq"}) {
+            for (const std::string name : {"udp", "udp-rel", "udp-frag+seq"}) {
 #else
             for (const std::string& name : {"udp", "udp-rel"}) {
 #endif
@@ -888,7 +913,7 @@ void bench_scene() {
     if (selected("scene-duplex")) {
         std::cout << "\n== scene-duplex: both peers stream 100 objects @ 240 FPS to each other ==\n";
         std::cout << "  work = CPU time the application spends inside on_message per update\n";
-        for (const std::string& name : {"tcp+lowlat", "udp"}) {
+        for (const std::string name : {"tcp+lowlat", "udp"}) {
             for (const int work : {0, 100, 500}) {
                 SceneSpec spec;
                 spec.duplex = true;
@@ -1171,8 +1196,9 @@ int compare(const std::string& before_path, const std::string& after_path) {
 }
 
 void usage() {
-    std::cout << "usage: zephyr_bench [--quick] [--repeat N] [--csv FILE]\n"
+    std::cout << "usage: zephyr_bench [--quick] [--repeat N] [--csv FILE] [--ccd N|none]\n"
                  "         [--filter micro|connect|rtt|throughput|recv|repair|peers|scene|scene-loss|scene-duplex]\n"
+                 "       --ccd pins every thread to one CCD (L3 domain), CCD 0 by default\n"
                  "       zephyr_bench --compare BEFORE.csv AFTER.csv\n";
 }
 
@@ -1189,6 +1215,9 @@ int main(int argc, char** argv) {
             g_options.filter = argv[++i];
         } else if (arg == "--repeat" && i + 1 < argc) {
             g_options.repeat = std::max(1, std::stoi(argv[++i]));
+        } else if (arg == "--ccd" && i + 1 < argc) {
+            const std::string value = argv[++i];
+            g_options.ccd = value == "none" ? -1 : std::stoi(value);
         } else if (arg == "--compare" && i + 2 < argc) {
             return compare(argv[i + 1], argv[i + 2]);
         } else {
@@ -1197,6 +1226,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bench_affinity::Pinning pinning = bench_affinity::pin_process_to_ccd(g_options.ccd);
 #ifdef _WIN32
     timeBeginPeriod(1);
 #endif
@@ -1207,8 +1237,9 @@ int main(int argc, char** argv) {
     for (int run = 0; run < g_options.repeat; ++run) {
         std::cout << "zephyr benchmark" << (g_options.quick ? " (quick)" : "") << ", loopback 127.0.0.1";
         if (g_options.repeat > 1) std::cout << ", run " << run + 1 << "/" << g_options.repeat;
-        std::cout << "\n";
+        std::cout << "\n" << pinning.describe() << "\n";
         g_rows.clear();
+        record("meta", "affinity", "ccd", pinning.pinned ? pinning.ccd : -1, "index");
         bench_micro();
         bench_connect();
         bench_rtt();

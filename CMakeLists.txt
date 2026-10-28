@@ -11,6 +11,7 @@ endif()
 option(ZEPHYR_BUILD_TESTS "Build the test suite" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_EXAMPLES "Build the examples" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_BENCHMARKS "Build the benchmark" ${ZEPHYR_IS_TOP_LEVEL})
+option(ZEPHYR_BUILD_PROBES "Build the real-world test probe binaries" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
 option(ZEPHYR_INSTALL "Generate install rules" ${ZEPHYR_IS_TOP_LEVEL})
 
@@ -40,10 +41,12 @@ set(ZEPHYR_THIRD_PARTY_SOURCES
 
 set(ZEPHYR_SOURCES
     src/core/buffer_pool.cpp
+    src/crypto/aes_gcm.cpp
     src/crypto/cipher.cpp
     src/crypto/handshake.cpp
     src/crypto/identity.cpp
     src/pipeline/compression.cpp
+    src/pipeline/frames.cpp
     src/pipeline/header.cpp
     src/platform/net.cpp
     src/transport/endpoint.cpp
@@ -93,6 +96,10 @@ endif()
 
 if(ZEPHYR_BUILD_BENCHMARKS)
     add_subdirectory(bench)
+endif()
+
+if(ZEPHYR_BUILD_PROBES)
+    add_subdirectory(probe)
 endif()
 
 if(ZEPHYR_INSTALL)

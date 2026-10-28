@@ -38,6 +38,12 @@ enum class SendFlags : std::uint8_t {
     Sequenced = 1 << 3,
     Unordered = 1 << 4,
     Deferred = 1 << 5,
+    // Copy the message and let the network thread do the compression, framing, sealing and the syscalls: send() costs
+    // about a memcpy. Errors that depend on the network thread (peer gone, queue full on the UDP backlog) come back as
+    // on_error events instead of the return value. Order with earlier sends from the same thread is kept.
+    Queued = 1 << 6,
+    // Do the work on the calling thread even when NodeConfig::send_mode would queue it.
+    Inline = 1 << 7,
 };
 
 constexpr SendFlags operator|(SendFlags a, SendFlags b) noexcept {

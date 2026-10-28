@@ -51,21 +51,28 @@ node.send_to(peer.value(), payload, zephyr::SendFlags::Compress | zephyr::SendFl
   - `Unordered` (avec `Reliable`) : garanti, livré dès réception, sans attendre les messages précédents.
   - `Sequenced` (UDP non fiable) : le récepteur ignore tout message plus ancien que le dernier livré sur le canal. C'est la bonne sémantique pour des positions.
   - `LowLatency` : écriture immédiate.
-  - `Deferred` : le message est chiffré et mis en file ; l'appel système est fait par le thread réseau, ou par `flush()`.
+  - `Deferred` : le message est mis en file et l'appel système est fait par le thread réseau, ou par `flush()`. En UDP, le chiffrement est aussi laissé au thread réseau, et le paquet ouvert du pair le reste : les envois `Deferred` qui se suivent partagent leurs paquets. En TCP, le chiffrement est fait par l'appelant.
+  - `Queued` : l'appelant ne fait que copier le message ; compression, en-têtes, chiffrement et appels système sont faits par le thread réseau, et `send_to` coûte environ un `memcpy`. Les erreurs qui dépendent du thread réseau (pair disparu, file UDP pleine) arrivent par `on_error` au lieu de la valeur de retour ; `WouldBlock` est renvoyé tout de suite quand `max_queued_bytes` est atteint. L'ordre des envois d'un même thread est conservé, même mélangé avec des envois directs. Un envoi `Queued` ne prend pas le verrou interne : il n'attend jamais le thread réseau, même quand celui-ci est occupé (réception, callback d'authentification). `Inline` force l'envoi direct.
+  - `NodeConfig::send_mode` choisit le défaut : `Inline` (défaut, latence minimale pour un message), `Queued`, ou `Auto` (direct sous `queue_threshold` octets, en file au-dessus). `NodeConfig::spin_before_sleep` fait sonder le thread réseau avant qu'il s'endorme (évite un réveil, mais occupe un cœur au repos ; 0 par défaut). Sous Linux, le réveil du thread réseau utilise un `eventfd`.
 - `channel` (0 à 255) : canaux indépendants pour l'ordre (UDP fiable) et la séquence (UDP `Sequenced`).
-- Les messages UDP vont jusqu'à `NodeConfig::max_udp_message_size` (64 Kio par défaut). Au-delà d'un datagramme, ils sont fragmentés et réassemblés ; en non fiable, un message dont un fragment manque est abandonné en entier. Les fragments partent en un seul appel système quand le système le permet (USO sous Windows, `UDP_SEGMENT` sous Linux).
+- Les messages UDP vont jusqu'à `NodeConfig::max_udp_message_size` (64 Kio par défaut). Au-delà d'un paquet, ils sont fragmentés et réassemblés ; en non fiable, un message dont un fragment manque est abandonné en entier. Plusieurs petits messages peuvent partager un paquet (voir « Paquets UDP »). Les paquets partent par groupes de 8, un appel système par suite de paquets de même taille quand le système le permet (USO sous Windows, `UDP_SEGMENT` sous Linux) : chaque groupe part dès qu'il est chiffré, et le récepteur commence à déchiffrer pendant que l'émetteur chiffre la suite.
 - `flush()` envoie tout ce qui attend (TCP, envois `Deferred`). Par défaut en TCP, un message isolé part tout de suite, et une rafale est regroupée par la boucle réseau.
+- `send_to` peut être appelé depuis plusieurs threads à la fois. Le verrou interne ne protège que l'état du protocole : le chiffrement, la compression et les appels système se font en dehors, si bien qu'un gros envoi ne bloque ni le thread réseau ni les autres émetteurs. En TCP, les messages de threads différents gardent chacun leur ordre.
 - `Result<T>` / `Error` pour toutes les erreurs ; `send_to` renvoie `Error::WouldBlock` quand la file d'envoi dépasse `max_send_queue_bytes` (ou la file fiable UDP).
 - Callbacks :
   - Par défaut, ils s'exécutent sur le thread réseau, **en dehors du verrou interne** : un callback lent ne bloque plus les `send_to` des autres threads. Ils peuvent appeler `send_to`, `connect`, `disconnect`.
   - Avec `NodeConfig::dispatch = DispatchMode::Manual`, ils ne s'exécutent que dans `node.poll()`, sur le thread qui l'appelle (par exemple en début de frame).
   - `on_authenticate` reste synchrone, appelé pendant le handshake.
-- `stats()` donne les compteurs internes : datagrammes, appels système, envois groupés, acks, réémissions.
+- `stats()` donne les compteurs internes : datagrammes, appels système, envois groupés, acks, réémissions. Les compteurs sont atomiques et lus sans verrou : chacun est exact, mais l'ensemble n'est pas un instantané cohérent. `messages_queued` ne compte que les envois acceptés dans la file. `stats()`, `peers()`, `remote_endpoint()` et `peer_identity()` n'attendent pas le thread réseau.
 - `discover_public_endpoint(stun_server)` donne l'adresse publique vue par un serveur STUN (sur le même socket UDP que les sessions).
 
 ### Sécurité
 
-Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée à chaque démarrage). Le handshake échange des clés X25519 éphémères signées par les identités (transcript complet signé), dérive deux clés directionnelles via BLAKE2b, puis tout le trafic passe en ChaCha20-Poly1305 (nonce IETF de 96 bits construit à partir du compteur de paquets) avec l'en-tête comme donnée associée. Compteurs stricts sur TCP, fenêtre anti-rejeu de 512 paquets sur UDP.
+Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée à chaque démarrage). Le handshake échange des clés X25519 éphémères signées par les identités (transcript complet signé), dérive deux clés directionnelles via BLAKE2b, puis tout le trafic passe en AEAD (nonce de 96 bits construit à partir du compteur de paquets) avec l'en-tête comme donnée associée. La suite est négociée : l'initiateur offre un masque de suites, le répondeur choisit la plus forte en commun, et offre et choix sont signés et mêlés aux clés (pas de downgrade possible). AES-256-GCM (AES-NI + PCLMULQDQ, détectés à l'exécution, jamais émulés en logiciel) est utilisé quand les deux côtés ont l'AES matériel, sinon ChaCha20-Poly1305. `NodeConfig::enable_aes_gcm = false` force ChaCha20-Poly1305. Compteurs stricts sur TCP, fenêtre anti-rejeu de 512 paquets sur UDP.
+
+Rekeying : l'espace des numéros de séquence de chaque sens est découpé en époques de 2^22 unités (une trame compte `1 + longueur / 64 Kio` unités), et chaque époque a sa propre clé, dérivée de la précédente par un cliquet à sens unique (`K(e+1) = BLAKE2b(clé = K(e), "zephyr/ku" ‖ e+1 ‖ suite)`). L'époque d'un paquet se déduit de son numéro de séquence, déjà authentifié : aucun message de mise à jour n'existe, donc rien à perdre, à rejouer ou à falsifier. Une clé protège au plus ~2^22 paquets et ~2^38 octets, sous les limites d'AES-GCM (RFC 9001). Le récepteur UDP garde la clé de l'époque précédente tant que la fenêtre anti-rejeu peut encore accepter un de ses paquets (paquets en retard), puis l'efface ; il ne passe à l'époque suivante que sur un paquet authentifié. `NodeStats::key_updates` compte les changements de clé d'envoi.
+
+Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decryption_failures`). Une session TCP est fermée au premier (`Error::DecryptionFailed`) ; une session UDP l'est au-delà de la limite d'intégrité de sa suite (RFC 9001 : 2^52 pour AES-GCM, 2^36 pour ChaCha20-Poly1305), pas avant, pour qu'un tiers qui usurpe l'adresse du pair ne puisse pas couper la session avec quelques paquets forgés. Une session qui atteindrait 2^62 unités de séquence est fermée plutôt que de reboucler.
 
 - `SecurityLevel::Standard` : accepte tout pair authentifié cryptographiquement.
 - `SecurityLevel::Strict` : n'accepte que `trusted_peers`, ou ce que valide `on_authenticate`. Sans liste ni callback, tout est refusé.
@@ -73,25 +80,31 @@ Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée �
 
 ### Format de trame
 
-Version 2 du protocole, incompatible avec la version 1.
+Version 5 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames). L'en-tête ne change pas de forme.
 
-`magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag Poly1305 (16).
+`magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag AEAD (16).
 
-Corps d'un datagramme UDP de données, dans l'ordre :
+En TCP, une trame `Data` porte un message (drapeau `Compressed` seul). En UDP, la séquence de l'en-tête est le **numéro de paquet** : unique, croissant, c'est aussi le nonce, l'entrée de la fenêtre anti-rejeu et ce qui fixe l'époque de clé. Le corps d'un paquet `Data` (ou `Ack`) est une suite de trames, lues dans l'ordre (`include/zephyr/pipeline/frames.hpp`) :
 
-1. `[bloc d'ack, 44 o, si AckIncluded]`
-2. `[rseq u32, cseq u16, si Reliable]`
-3. `[id u32, index u16, nombre u16, si Fragment]`
-4. Le morceau du message.
+- `ACK` : `0x40`, plus grand paquet acquitté, délai d'ack en µs, nombre de plages supplémentaires, première plage, puis `(écart, plage)` par plage (codage de QUIC, RFC 9000 §19.3), 16 plages au plus. Entiers en varint QUIC.
+- `MESSAGE` : `0x80 | drapeaux` (`Reliable`, `Unordered`, `Sequenced`, `Compressed`, `Fragment`, `ToEnd`), canal (u8), `[id u32]` si fiable, séquencé ou fragment (compteur du canal en fiable, numéro de message sinon), `[index u16, nombre u16, décalage u32]` si fragment, `[longueur (varint)]`, données. Avec `ToEnd`, pas de longueur : les données vont jusqu'à la fin du paquet (utilisé pour un message qui remplit seul un paquet, sinon fragmenté pour 2 octets).
 
-Le message réassemblé vaut `[taille d'origine u32 si Compress]` suivi des données. Le bloc d'ack contient le premier paquet manquant, le plus grand paquet reçu, le délai d'ack en µs, puis 256 bits de SACK.
+Les drapeaux de l'en-tête UDP résument le paquet, sous l'authentification : `Reliable` s'il porte des trames fiables (il appelle un ack), `AckIncluded` s'il porte une trame `ACK` ; le canal de l'en-tête vaut 0. Un message compressé vaut `[taille d'origine u32]` suivi des données LZ4. Un paquet mal formé est ignoré en entier, avant qu'aucune trame ne serve ni que son numéro ne soit acquitté.
+
+Paquets UDP (phase 2 du plan d'optimisation) :
+
+- Un paquet porte plusieurs trames : messages fiables ou non, de canaux différents, fragments, ack. Chaque pair a au plus un paquet ouvert ; il se ferme quand il est plein, à la fin de `send_to` (latence inchangée pour un message isolé), à la fin d'un groupe d'envois `Queued` traités par le thread réseau (jusqu'à 64), ou par la boucle réseau et `flush()` pour les envois `Deferred` (pendant un flot d'envois `Deferred`, la boucle peut garder ouvert un paquet à moitié vide au plus 50 µs de plus ; le premier envoi après un moment calme part au passage suivant de la boucle). Un ack dû s'ajoute au paquet s'il y a la place. `NodeStats::messages_packed` compte les messages qui ont partagé un paquet avec un message précédent.
+- Un message qui ne tient pas dans un paquet commence dans la place restante du paquet ouvert (au moins 256 octets), puis remplit des paquets entiers : ses fragments partagent les paquets avec les petits messages.
 
 Fiabilité UDP :
 
-- Délai de réémission calculé à partir du RTT mesuré (RFC 6298), initialisé par le handshake. Plancher : `reliable_min_rto`, 5 ms par défaut.
-- Réémission rapide quand 3 paquets plus récents sont acquittés.
-- Acks différés (1 ms ou tous les 4 paquets), immédiats en cas de trou, et joints aux données quand c'est possible.
-- Les minuteries de la boucle suivent la prochaine échéance réelle. Sous Windows, la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
+- Par numéro de paquet : chaque paquet qui porte des trames fiables est suivi jusqu'à son ack. Un paquet perdu n'est jamais renvoyé tel quel : ses trames fiables (gardées en clair, une copie par message) sont remises en file et repartent dans de nouveaux paquets, avec de nouveaux numéros et donc la clé de l'époque courante. Le récepteur élimine les doublons par message (compteur du canal, plus l'index du fragment) : exactement une fois, dans l'ordre du canal en mode ordonné.
+- Les acks portent des plages de numéros de paquets, tous paquets confondus (un paquet non fiable perdu ne fait qu'un trou). Avant d'oublier sa plus vieille plage, le récepteur l'envoie.
+- Détection de perte à la QUIC (RFC 9002), sur l'ordre d'émission : un paquet est perdu quand 3 paquets fiables envoyés après lui sont acquittés, ou quand l'un d'eux l'est et qu'il est plus vieux que 9/8 du RTT (une minuterie de perte le déclare sans attendre l'ack suivant). Chaque émission a son propre numéro, donc un ack désigne sans ambiguïté l'émission arrivée, et l'échantillon de RTT est toujours exact.
+- Sondes : si rien ne revient après le dernier envoi, une sonde de queue (`NodeStats::tail_probes`) renvoie les trames du dernier paquet après 2·srtt + délai d'ack + 100 µs ; ensuite, délai de sonde (PTO) = srtt + max(4·rttvar, 1 ms) + délai d'ack, doublé à chaque expiration (plafond 2 s), et chaque sonde renvoie aussi les trames du paquet envoyé le plus tôt. Plancher du PTO : `reliable_min_rto`, 1 ms par défaut. Une session dont un message reste sans ack plus de `idle_timeout` est fermée (`Error::Timeout`).
+- Fenêtre : 256 paquets fiables en vol pour les nouveaux messages (les réémissions et les sondes peuvent aller jusqu'à 511). L'émetteur garde au plus 65 536 morceaux fiables et 16 Mio de messages fiables par pair (en attente, en vol, ou acquittés derrière un plus ancien) ; au-delà, `send_to` renvoie `WouldBlock`.
+- Acks différés (250 µs ou tous les 16 paquets), immédiats en cas de trou ou de doublon mais regroupés : un seul ack par lot de datagrammes reçus (ou avant de livrer des messages), et joints aux données quand c'est possible.
+- Les minuteries de la boucle suivent la prochaine échéance réelle, en O(1) par pair (fenêtre en anneau, pas de parcours des paquets en vol). Un envoi fiable depuis un thread applicatif avance le réveil de la boucle si elle dort plus longtemps (timerfd sous Linux, réveil ordinaire ailleurs). Les timers ont une précision de la microseconde sous Linux (`ppoll`, marge du timer du thread réseau réduite à 1 µs) et de la milliseconde sous Windows (`WSAPoll`), où la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
 
 ## Exemples
 
@@ -106,20 +119,44 @@ zephyr_filetransfer send 127.0.0.1:9100 gros_fichier.bin [--compress]
 ## Benchmark
 
 ```
-zephyr_bench [--quick] [--repeat N] [--csv FILE]
+zephyr_bench [--quick] [--repeat N] [--csv FILE] [--ccd N|none]
              [--filter micro|connect|rtt|throughput|recv|repair|peers|scene|scene-loss|scene-duplex]
 zephyr_bench --compare bench/results/before.csv bench/results/after.csv
 ```
 
 `--repeat N` garde la médiane de N passages pour chaque mesure.
 
+`--ccd N` (0 par défaut) épingle tout le processus sur un seul CCD, c'est-à-dire un domaine de cache L3. Sur un processeur à plusieurs CCD, comme le 7900X3D, l'écart entre deux passages atteint sinon ±30 %. Le CCD utilisé est affiché et noté dans le CSV (`meta,affinity,ccd`). `zephyr_compare` accepte la même option. `--ccd none` désactive l'épinglage.
+
 `bench/compare/` compare Zephyr à ENet, QUIC (msquic), WebRTC (libdatachannel) et TCP + TLS 1.3 (Mbed TLS) sur les mêmes scénarios. Ses dépendances sont téléchargées par CMake, et il ne tourne que sous Windows pour l'instant. Méthode et résultats : `docs/COMPARISON.md`.
 
 Mesure les primitives (AEAD, LZ4, handshake), l'établissement de connexion, l'aller-retour (comparé aux sockets bruts), le débit, et la synchronisation d'une scène 3D (N objets × FPS, sous perte, bidirectionnelle). La référence est dans `bench/results/baseline.*`, l'analyse et le plan d'amélioration dans `docs/PERFORMANCE_PLAN.md`. `tests/test_scenario.cpp` illustre l'architecture cible : serveur de rendez-vous, puis échange direct entre pairs.
 
+## Test réel entre deux machines
+
+```
+zephyr_probe_server --port 9000 --name machine-distante          # sur la machine distante
+zephyr_probe 192.168.1.42:9000                                   # en local, 35 vérifications
+```
+
+`make probe` construit les deux binaires (`build/make/release/bin/`), ou `-DZEPHYR_BUILD_PROBES=ON` avec CMake. Sous
+Windows, CMake (MSVC) ou `make OS=Windows_NT probe` produisent les mêmes binaires en `.exe`, autonomes (seules les DLL
+système sont nécessaires). Le serveur écoute en TCP et en UDP sur le même port et journalise chaque étape ; le testeur
+se connecte, mesure la latence (p50/p90/p99), vérifie l'intégrité octet pour octet de 32 o à 4 Mio, mesure le débit
+montant et descendant, contrôle la compression LZ4, puis teste la fiabilité UDP sous perte simulée. Il termine par
+`PASS`/`FAIL`, un code de sortie `0`/`1`, et peut écrire un rapport `--json` ou `--csv`.
+
+```
+zephyr_probe HOST:PORT [--tcp|--udp|--both] [--quick] [--duration MS] [--rtt N] [--loss PCT]
+                       [--no-reverse] [--queued] [--expect-key HEX] [--seed HEX] [--json FILE] [--csv FILE]
+```
+
+Guide complet (déploiement, pare-feu et NAT, options, lecture des colonnes, sécurité, dépannage) :
+`docs/TEST_REEL.md`.
+
 ## Limites actuelles
 
 - IPv4 uniquement.
-- UDP : messages limités à 64 fragments (~84 Kio). Pas de contrôle de congestion au-delà de la fenêtre fixe de 256 paquets. QUIC n'est pas implémenté.
+- UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets de 1 400 octets au plus, sans découverte du MTU du chemin. Pas de contrôle de congestion au-delà de la fenêtre fixe de 256 paquets. QUIC n'est pas implémenté.
 - Le hole punching suppose que les deux pairs connaissent leurs adresses publiques respectives (via STUN puis un canal de signalisation à fournir par l'application) et appellent `connect` en même temps.
 - L'API est à base de callbacks ; pas d'adaptation coroutines pour l'instant.

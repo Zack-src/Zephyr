@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <span>
 #include <utility>
@@ -91,16 +92,18 @@ IoResult sendv(Socket& socket, std::span<const BufferView> parts);
 IoResult recv_from(Socket& socket, Byte* data, std::size_t size, Endpoint& from);
 IoResult send_to(Socket& socket, const Byte* data, std::size_t size, const Endpoint& to);
 
+// Safe to share between threads sending on the same socket.
 class SegmentedSender {
 public:
     IoResult send(Socket& socket, const Byte* data, std::size_t size, std::size_t segment, const Endpoint& to);
-    bool offload_available() const noexcept { return offload_; }
+    bool offload_available() const noexcept { return offload_.load(std::memory_order_relaxed); }
 
 private:
-    bool offload_ = true;
+    std::atomic<bool> offload_{true};
 };
 
-int poll(PollFd* fds, std::size_t count, int timeout_ms);
+// Timeout in microseconds. Linux waits with that precision (ppoll); WSAPoll only knows milliseconds, so it rounds up.
+int poll(PollFd* fds, std::size_t count, int timeout_us);
 PollFd make_poll(const Socket& socket, short events);
 
 }  // namespace zephyr::net
