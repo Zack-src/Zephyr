@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <array>
 #include <numeric>
+#include <string>
 #include <vector>
 
 #include "test.hpp"
@@ -222,4 +224,189 @@ ZTEST(endpoint_parses_numeric_addresses) {
     ZCHECK(!Endpoint::parse("127.0.0.1"));
     ZCHECK(!Endpoint::parse("127.0.0.1:99999"));
     ZCHECK(!Endpoint::parse(":80"));
+}
+
+namespace {
+
+struct AesVector {
+    std::size_t size;
+    const char* tag;
+    const char* first_block;
+};
+
+// Generated with OpenSSL (AES-256-GCM): key[i] = 3i + 1, nonce = 4 zero bytes + little-endian sequence,
+// aad[i] = 0x40 + i (18 bytes), plain[i] = 7i + 3.
+constexpr AesVector kAesVectors[] = {
+    {0, "6148f502862f9c8dfe01e6b45a657a52", ""},
+    {1, "ec09c7734ae2efcb4df154395c4c1e9e", "a0"},
+    {15, "22acfee5696f4e52590a6ec3f64c1f69", "a06b1c7d97a16e294108f77d3840a5"},
+    {16, "e52064143decd47232ca10ad4413a668", "a06b1c7d97a16e294108f77d3840a55c"},
+    {17, "cab33c53476722a010deb0f13e515598", "a06b1c7d97a16e294108f77d3840a55c"},
+    {63, "0af308a361f85a8dc398abbea83a3925", "a06b1c7d97a16e294108f77d3840a55c"},
+    {64, "892fffc4e25eb531f198746091eb5ebc", "a06b1c7d97a16e294108f77d3840a55c"},
+    {65, "7b919d4474a4d2b909b5255fa0f2c54a", "a06b1c7d97a16e294108f77d3840a55c"},
+    {100, "243f1757eed1f04db22ad118abbd8044", "a06b1c7d97a16e294108f77d3840a55c"},
+    {1400, "e370bbe9f65dbae0ecf0c650ed858490", "a06b1c7d97a16e294108f77d3840a55c"},
+    {4096, "a60857934d0ed3a97215c7443a76426b", "a06b1c7d97a16e294108f77d3840a55c"},
+};
+
+std::string to_hex(const Byte* data, std::size_t size) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    for (std::size_t i = 0; i < size; ++i) {
+        out += digits[data[i] >> 4];
+        out += digits[data[i] & 15];
+    }
+    return out;
+}
+
+}  // namespace
+
+ZTEST(aes_gcm_matches_openssl_vectors_and_rejects_tampering) {
+    if (!suite_available(CipherSuite::Aes256Gcm)) return;  // no hardware AES: ChaCha20-Poly1305 is used instead
+
+    std::array<Byte, 32> key{};
+    for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<Byte>(i * 3 + 1);
+    std::array<Byte, 18> associated{};
+    for (std::size_t i = 0; i < associated.size(); ++i) associated[i] = static_cast<Byte>(0x40 + i);
+    constexpr std::uint64_t kSequence = 0x0102030405060708ULL;
+
+    CipherState sender;
+    CipherState receiver;
+    sender.init(key, CipherSuite::Aes256Gcm);
+    receiver.init(key, CipherSuite::Aes256Gcm);
+    ZCHECK(sender.ready() && sender.suite() == CipherSuite::Aes256Gcm);
+
+    for (const AesVector& vector : kAesVectors) {
+        std::vector<Byte> plain(vector.size);
+        for (std::size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<Byte>(i * 7 + 3);
+
+        std::vector<Byte> cipher(plain.size());
+        std::array<Byte, kTagSize> tag{};
+        sender.seal(kSequence, associated, plain.data(), plain.size(), cipher.data(), tag.data());
+        ZCHECK_EQ(to_hex(tag.data(), tag.size()), std::string(vector.tag));
+        const std::string head = to_hex(cipher.data(), std::min<std::size_t>(cipher.size(), 16));
+        ZCHECK_EQ(head, std::string(vector.first_block).substr(0, head.size()));
+
+        std::vector<Byte> opened(plain.size());
+        ZCHECK(receiver.open(kSequence, associated, cipher.data(), cipher.size(), tag.data(), opened.data()));
+        ZCHECK(opened == plain);
+
+        // In place, both ways.
+        std::vector<Byte> buffer = plain;
+        std::array<Byte, kTagSize> in_place_tag{};
+        sender.seal(kSequence, associated, buffer.data(), buffer.size(), buffer.data(), in_place_tag.data());
+        ZCHECK(buffer == cipher && in_place_tag == tag);
+        ZCHECK(receiver.open(kSequence, associated, buffer.data(), buffer.size(), tag.data(), buffer.data()));
+        ZCHECK(buffer == plain);
+
+        // A forged packet is refused and no plaintext is written.
+        std::vector<Byte> untouched(plain.size(), 0xEE);
+        auto bad_tag = tag;
+        bad_tag[kTagSize - 1] ^= 1;
+        ZCHECK(!receiver.open(kSequence, associated, cipher.data(), cipher.size(), bad_tag.data(), untouched.data()));
+        ZCHECK(std::all_of(untouched.begin(), untouched.end(), [](Byte b) { return b == 0xEE; }));
+        ZCHECK(!receiver.open(kSequence + 1, associated, cipher.data(), cipher.size(), tag.data(), untouched.data()));
+        if (!cipher.empty()) {
+            cipher[cipher.size() / 2] ^= 0x80;
+            ZCHECK(!receiver.open(kSequence, associated, cipher.data(), cipher.size(), tag.data(), untouched.data()));
+        }
+        const std::array<Byte, 18> other{};
+        ZCHECK(!receiver.open(kSequence, other, plain.data(), plain.size(), tag.data(), untouched.data()));
+    }
+}
+
+ZTEST(cipher_suites_are_independent_and_chacha_is_always_available) {
+    ZCHECK(suite_available(CipherSuite::ChaCha20Poly1305));
+    ZCHECK((supported_suites() & suite_bit(CipherSuite::ChaCha20Poly1305)) != 0);
+    ZCHECK_EQ(static_cast<int>(supported_suites(false)), static_cast<int>(suite_bit(CipherSuite::ChaCha20Poly1305)));
+
+    std::array<Byte, 32> key{};
+    random_bytes(key);
+    CipherState chacha;
+    chacha.init(key, CipherSuite::ChaCha20Poly1305);
+    ZCHECK(chacha.ready());
+    ZCHECK(!chacha.exhausted());
+    if (!suite_available(CipherSuite::Aes256Gcm)) return;
+
+    CipherState aes;
+    aes.init(key, CipherSuite::Aes256Gcm);
+    const std::array<Byte, 4> associated{1, 2, 3, 4};
+    const std::array<Byte, 40> message{};
+    std::array<Byte, 40> a{};
+    std::array<Byte, 40> b{};
+    std::array<Byte, kTagSize> tag_a{};
+    std::array<Byte, kTagSize> tag_b{};
+    chacha.seal(1, associated, message.data(), message.size(), a.data(), tag_a.data());
+    aes.seal(1, associated, message.data(), message.size(), b.data(), tag_b.data());
+    ZCHECK(a != b && tag_a != tag_b);
+    ZCHECK(!aes.open(1, associated, a.data(), a.size(), tag_a.data(), b.data()));
+    ZCHECK(!chacha.open(1, associated, b.data(), b.size(), tag_b.data(), a.data()));
+}
+
+ZTEST(handshake_negotiates_the_strongest_common_suite) {
+    const Identity alice;
+    const Identity bob;
+    const auto both = suite_bit(CipherSuite::ChaCha20Poly1305) | suite_bit(CipherSuite::Aes256Gcm);
+    const auto chacha_only = suite_bit(CipherSuite::ChaCha20Poly1305);
+
+    const auto run = [&](std::uint8_t initiator_offer, std::uint8_t responder_offer) {
+        Handshake initiator(Handshake::Role::Initiator, alice, initiator_offer);
+        Handshake responder(Handshake::Role::Responder, bob, responder_offer);
+        const auto response = responder.respond(initiator.init());
+        ZCHECK(response);
+        const auto finish = initiator.finish_initiator(response.value());
+        ZCHECK(finish);
+        ZCHECK(responder.finish_responder(finish.value()));
+        ZCHECK(initiator.suite() == responder.suite());
+        ZCHECK(initiator.keys().send == responder.keys().receive);
+        return initiator.suite();
+    };
+
+    ZCHECK(run(chacha_only, both) == CipherSuite::ChaCha20Poly1305);
+    ZCHECK(run(both, chacha_only) == CipherSuite::ChaCha20Poly1305);
+    ZCHECK(run(chacha_only, chacha_only) == CipherSuite::ChaCha20Poly1305);
+    ZCHECK(run(both, both) == CipherSuite::Aes256Gcm);
+}
+
+ZTEST(handshake_refuses_suite_downgrades_and_bad_offers) {
+    const Identity alice;
+    const Identity bob;
+    const auto both = suite_bit(CipherSuite::ChaCha20Poly1305) | suite_bit(CipherSuite::Aes256Gcm);
+
+    {  // A man in the middle strips AES from the offer: the responder signs what it received, the initiator notices.
+        Handshake initiator(Handshake::Role::Initiator, alice, both);
+        Handshake responder(Handshake::Role::Responder, bob, both);
+        auto init = initiator.init();
+        init[32] = suite_bit(CipherSuite::ChaCha20Poly1305);
+        const auto response = responder.respond(init);
+        ZCHECK(response);
+        ZCHECK(responder.suite() == CipherSuite::ChaCha20Poly1305);
+        ZCHECK(initiator.finish_initiator(response.value()).error() == Error::AuthenticationFailed);
+    }
+    {  // The chosen suite is rewritten in the response.
+        Handshake initiator(Handshake::Role::Initiator, alice, both);
+        Handshake responder(Handshake::Role::Responder, bob, both);
+        auto response = responder.respond(initiator.init());
+        ZCHECK(response);
+        auto forged = response.value();
+        forged[32] = static_cast<Byte>(forged[32] == 2 ? 1 : 2);
+        ZCHECK(!initiator.finish_initiator(forged));
+    }
+    {  // A suite the initiator never offered, or an unknown one.
+        Handshake initiator(Handshake::Role::Initiator, alice, suite_bit(CipherSuite::ChaCha20Poly1305));
+        Handshake responder(Handshake::Role::Responder, bob, both);
+        auto response = responder.respond(initiator.init());
+        ZCHECK(response);
+        auto forged = response.value();
+        forged[32] = 2;
+        ZCHECK(initiator.finish_initiator(forged).error() == Error::HandshakeFailed);
+        forged[32] = 0x7F;
+        ZCHECK(initiator.finish_initiator(forged).error() == Error::HandshakeFailed);
+    }
+    {  // An offer without the mandatory suite, or with nothing in common.
+        Handshake initiator(Handshake::Role::Initiator, alice, suite_bit(CipherSuite::Aes256Gcm));
+        Handshake responder(Handshake::Role::Responder, bob, both);
+        ZCHECK(responder.respond(initiator.init()).error() == Error::HandshakeFailed);
+    }
 }

@@ -1,5 +1,6 @@
 #include "zephyr/crypto/cipher.hpp"
 
+#include "aes_gcm.hpp"
 #include "monocypher.h"
 #include "zephyr/core/endian.hpp"
 
@@ -15,17 +16,48 @@ std::array<Byte, 12> make_nonce(std::uint64_t sequence) noexcept {
 
 }  // namespace
 
-CipherState::~CipherState() { crypto_wipe(key_.data(), key_.size()); }
+bool suite_available(CipherSuite suite) noexcept {
+    switch (suite) {
+        case CipherSuite::ChaCha20Poly1305:
+            return true;
+        case CipherSuite::Aes256Gcm:
+            return aes_gcm::available();
+    }
+    return false;
+}
 
-void CipherState::init(const std::array<Byte, 32>& key) noexcept {
+std::uint8_t supported_suites(bool allow_aes_gcm) noexcept {
+    std::uint8_t mask = suite_bit(CipherSuite::ChaCha20Poly1305);
+    if (allow_aes_gcm && suite_available(CipherSuite::Aes256Gcm)) mask |= suite_bit(CipherSuite::Aes256Gcm);
+    return mask;
+}
+
+CipherState::~CipherState() {
+    crypto_wipe(key_.data(), key_.size());
+    crypto_wipe(aes_.data(), aes_.size());
+}
+
+void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite) noexcept {
+    ready_ = false;
+    if (!suite_available(suite)) return;
     key_ = key;
+    suite_ = suite;
+    if (suite == CipherSuite::Aes256Gcm) aes_gcm::init(aes_.data(), key_.data());
     counter_ = 0;
     ready_ = true;
+}
+
+bool CipherState::exhausted() const noexcept {
+    return suite_ == CipherSuite::Aes256Gcm && counter_ >= kAesGcmPacketLimit;
 }
 
 void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte* plain, std::size_t size,
                        Byte* cipher, Byte* tag) const noexcept {
     const auto nonce = make_nonce(sequence);
+    if (suite_ == CipherSuite::Aes256Gcm) {
+        aes_gcm::seal(aes_.data(), nonce.data(), associated.data(), associated.size(), plain, size, cipher, tag);
+        return;
+    }
     crypto_aead_ctx context;
     crypto_aead_init_ietf(&context, key_.data(), nonce.data());
     crypto_aead_write(&context, cipher, tag, associated.data(), associated.size(), plain, size);
@@ -35,6 +67,10 @@ void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte
 bool CipherState::open(std::uint64_t sequence, BufferView associated, const Byte* cipher, std::size_t size,
                        const Byte* tag, Byte* plain) const noexcept {
     const auto nonce = make_nonce(sequence);
+    if (suite_ == CipherSuite::Aes256Gcm) {
+        return aes_gcm::open(aes_.data(), nonce.data(), associated.data(), associated.size(), cipher, size, tag,
+                             plain);
+    }
     crypto_aead_ctx context;
     crypto_aead_init_ietf(&context, key_.data(), nonce.data());
     const bool authentic =

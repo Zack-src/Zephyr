@@ -4,6 +4,7 @@
 
 #include "zephyr/core/result.hpp"
 #include "zephyr/core/types.hpp"
+#include "zephyr/crypto/cipher.hpp"
 #include "zephyr/crypto/identity.hpp"
 
 namespace zephyr {
@@ -17,11 +18,13 @@ class Handshake {
 public:
     enum class Role : std::uint8_t { Initiator, Responder };
 
-    static constexpr std::size_t kInitSize = 32;
-    static constexpr std::size_t kResponseSize = 128;
+    // Init: ephemeral key, then the mask of offered cipher suites. Response: ephemeral key, chosen suite id, identity
+    // key, signature. Both the offer and the choice are signed and mixed into the keys, so they cannot be downgraded.
+    static constexpr std::size_t kInitSize = 33;
+    static constexpr std::size_t kResponseSize = 129;
     static constexpr std::size_t kFinishSize = 96;
 
-    Handshake(Role role, const Identity& identity);
+    Handshake(Role role, const Identity& identity, std::uint8_t offered_suites = supported_suites());
     Handshake(const Handshake&) = delete;
     Handshake& operator=(const Handshake&) = delete;
     ~Handshake();
@@ -31,17 +34,18 @@ public:
     const std::array<Byte, 32>& remote_ephemeral() const noexcept { return remote_ephemeral_; }
     bool has_remote_ephemeral() const noexcept { return has_remote_; }
 
-    std::array<Byte, kInitSize> init() const noexcept { return ephemeral_public_; }
+    std::array<Byte, kInitSize> init() const noexcept;
     Result<std::array<Byte, kResponseSize>> respond(BufferView init);
     Result<std::array<Byte, kFinishSize>> finish_initiator(BufferView response);
     Result<void> finish_responder(BufferView finish);
 
     const PublicKey& peer_identity() const noexcept { return peer_identity_; }
     const SessionKeys& keys() const noexcept { return keys_; }
+    CipherSuite suite() const noexcept { return suite_; }
 
 private:
     bool derive_keys();
-    std::array<Byte, 72> transcript(const char* label) const noexcept;
+    std::array<Byte, 74> transcript(const char* label) const noexcept;
 
     Role role_;
     const Identity* identity_;
@@ -49,6 +53,9 @@ private:
     std::array<Byte, 32> ephemeral_public_{};
     std::array<Byte, 32> remote_ephemeral_{};
     bool has_remote_ = false;
+    std::uint8_t offered_ = 0;  // suites offered by the initiator
+    std::uint8_t own_suites_ = 0;
+    CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
     PublicKey peer_identity_{};
     SessionKeys keys_{};
 };

@@ -30,8 +30,12 @@ override CFLAGS += -std=c99 $(OPT) -w -MMD -MP
 LIB_INCLUDES := -Iinclude -Isrc -Ithird_party/monocypher -Ithird_party/lz4
 APP_INCLUDES := -Iinclude
 
+# Tests and benchmarks only talk over loopback: do not expose their sockets on other interfaces.
+LOCAL_BIND := -DZEPHYR_DEFAULT_BIND_ADDRESS='"127.0.0.1"'
+
 LIB_CXX_SOURCES := \
     src/core/buffer_pool.cpp \
+    src/crypto/aes_gcm.cpp \
     src/crypto/cipher.cpp \
     src/crypto/handshake.cpp \
     src/crypto/identity.cpp \
@@ -101,7 +105,7 @@ $(OBJ_DIR)/src/%.o: src/%.cpp
 
 $(OBJ_DIR)/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -c $< -o $@
 
 $(BENCH_BIN): $(BENCH_OBJECTS) $(LIB)
 	@mkdir -p $(dir $@)
@@ -109,7 +113,7 @@ $(BENCH_BIN): $(BENCH_OBJECTS) $(LIB)
 
 $(OBJ_DIR)/bench/%.o: bench/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -Isrc -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -Isrc -c $< -o $@
 
 $(OBJ_DIR)/examples/%.o: examples/%.cpp
 	@mkdir -p $(dir $@)

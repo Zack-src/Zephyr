@@ -66,7 +66,7 @@ node.send_to(peer.value(), payload, zephyr::SendFlags::Compress | zephyr::SendFl
 
 ### Sécurité
 
-Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée à chaque démarrage). Le handshake échange des clés X25519 éphémères signées par les identités (transcript complet signé), dérive deux clés directionnelles via BLAKE2b, puis tout le trafic passe en ChaCha20-Poly1305 (nonce IETF de 96 bits construit à partir du compteur de paquets) avec l'en-tête comme donnée associée. Compteurs stricts sur TCP, fenêtre anti-rejeu de 512 paquets sur UDP.
+Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée à chaque démarrage). Le handshake échange des clés X25519 éphémères signées par les identités (transcript complet signé), dérive deux clés directionnelles via BLAKE2b, puis tout le trafic passe en AEAD (nonce de 96 bits construit à partir du compteur de paquets) avec l'en-tête comme donnée associée. La suite est négociée : l'initiateur offre un masque de suites, le répondeur choisit la plus forte en commun, et offre et choix sont signés et mêlés aux clés (pas de downgrade possible). AES-256-GCM (AES-NI + PCLMULQDQ, détectés à l'exécution, jamais émulés en logiciel) est utilisé quand les deux côtés ont l'AES matériel, sinon ChaCha20-Poly1305. `NodeConfig::enable_aes_gcm = false` force ChaCha20-Poly1305. Une session AES-GCM est fermée après 2^32 paquets (pas encore de rekeying). Compteurs stricts sur TCP, fenêtre anti-rejeu de 512 paquets sur UDP.
 
 - `SecurityLevel::Standard` : accepte tout pair authentifié cryptographiquement.
 - `SecurityLevel::Strict` : n'accepte que `trusted_peers`, ou ce que valide `on_authenticate`. Sans liste ni callback, tout est refusé.
@@ -74,9 +74,9 @@ Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée �
 
 ### Format de trame
 
-Version 2 du protocole, incompatible avec la version 1.
+Version 3 du protocole, incompatible avec les versions précédentes (le handshake porte la négociation de suite).
 
-`magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag Poly1305 (16).
+`magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag AEAD (16).
 
 Corps d'un datagramme UDP de données, dans l'ordre :
 

@@ -22,12 +22,19 @@ namespace detail {
 class NodeImpl;
 }
 
+#ifndef ZEPHYR_DEFAULT_BIND_ADDRESS
+#define ZEPHYR_DEFAULT_BIND_ADDRESS "0.0.0.0"
+#endif
+
 struct NodeConfig {
     std::uint16_t port = 0;
     bool enable_compression = true;
+    // Offer AES-256-GCM when the CPU has hardware AES (peers pick the strongest suite both support); false forces
+    // ChaCha20-Poly1305.
+    bool enable_aes_gcm = true;
     SecurityLevel security_level = SecurityLevel::Standard;
 
-    std::string bind_address = "0.0.0.0";
+    std::string bind_address = ZEPHYR_DEFAULT_BIND_ADDRESS;
     std::optional<Identity> identity;
     std::vector<PublicKey> trusted_peers;
 

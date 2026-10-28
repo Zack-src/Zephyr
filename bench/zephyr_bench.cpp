@@ -235,11 +235,13 @@ void bench_micro() {
 
     std::array<Byte, 32> key{};
     random_bytes(key);
-    CipherState cipher;
-    cipher.init(key);
     std::array<Byte, kHeaderSize> header{};
     std::array<Byte, kTagSize> tag{};
 
+    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm}) {
+    if (!suite_available(suite)) continue;
+    CipherState cipher;
+    cipher.init(key, suite);
     for (const std::size_t size : {32, 256, 1400, 16384, 262144}) {
         std::vector<Byte> buffer = make_payload(size, PayloadKind::Transforms);
         std::uint64_t sequence = 0;
@@ -255,12 +257,14 @@ void bench_micro() {
         });
         if (!authentic) std::cout << "  aead open failed, measurement invalid\n";
         const double mib = static_cast<double>(size) / (1024.0 * 1024.0) / (seal_ns / 1e9);
-        const std::string name = "aead/" + std::to_string(size);
+        const std::string name =
+            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : "aead/") + std::to_string(size);
         record("micro", name, "seal", seal_ns, "ns");
         record("micro", name, "open", open_ns, "ns");
         record("micro", name, "seal_throughput", mib, "MiB/s");
         std::cout << "  " << pad(name, 18) << "seal " << pad(fixed(seal_ns, 0) + " ns", 12) << "open "
                   << pad(fixed(open_ns, 0) + " ns", 12) << fixed(mib, 0) << " MiB/s\n";
+    }
     }
 
     for (const auto& [label, kind] : std::vector<std::pair<std::string, PayloadKind>>{
@@ -877,7 +881,7 @@ void bench_scene() {
         std::cout << "\n== scene-loss: 100 objects @ 240 FPS with simulated UDP packet loss ==\n";
         for (const double loss : {0.01, 0.05}) {
 #ifdef ZEPHYR_HAS_FRAGMENTATION
-            for (const std::string& name : {"udp", "udp-rel", "udp-frag+seq"}) {
+            for (const std::string name : {"udp", "udp-rel", "udp-frag+seq"}) {
 #else
             for (const std::string& name : {"udp", "udp-rel"}) {
 #endif
@@ -890,7 +894,7 @@ void bench_scene() {
     if (selected("scene-duplex")) {
         std::cout << "\n== scene-duplex: both peers stream 100 objects @ 240 FPS to each other ==\n";
         std::cout << "  work = CPU time the application spends inside on_message per update\n";
-        for (const std::string& name : {"tcp+lowlat", "udp"}) {
+        for (const std::string name : {"tcp+lowlat", "udp"}) {
             for (const int work : {0, 100, 500}) {
                 SceneSpec spec;
                 spec.duplex = true;

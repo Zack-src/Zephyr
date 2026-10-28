@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **phase 0 applied** (measurement protocol, K1–K7). Later phases are proposed, not applied.
+Status: **phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4, A8 partly; see "Phase 1 progress"). E and later phases are proposed, not applied.
 
 Sources:
 
@@ -53,27 +53,27 @@ Each item lists what to do, the expected gain, the risk, and how to check it.
 
 *Measured* in a standalone benchmark on the 7900X3D, sealing only.
 
-- [ ] **A1. Negotiate a cipher suite in the handshake.**
+- [x] **A1. Negotiate a cipher suite in the handshake.**
   - `0x01`: ChaCha20-Poly1305. Always available, and the fallback.
   - `0x02`: AES-256-GCM, offered only when the CPU has hardware AES.
   - Each side sends an ordered list. The chosen suite is the first entry of the initiator's list that the responder supports.
   - Mix the chosen id into the signed transcript so it cannot be downgraded.
   - The protocol version goes up to 3.
-- [ ] **A2. Vendor libsodium 1.0.20's AES-GCM code** (ISC licence, C intrinsics, builds with MSVC):
+- [x] **A2. ~~Vendor libsodium~~ Own AES-NI implementation** (done differently, see "Phase 1 progress"). Original text: vendor libsodium 1.0.20's AES-GCM code** (ISC licence, C intrinsics, builds with MSVC):
   - `aead_aes256gcm_aesni.c` for x86-64, and `aead_aes256gcm_armcrypto.c` for ARM64;
   - replace sodium's internal helpers with Zephyr's own;
   - do not use Mbed TLS GCM, which is no faster than what Zephyr has today.
-- [ ] **A3. Detect CPU features at runtime.**
+- [x] **A3. Detect CPU features at runtime.**
   - x86: CPUID for AES and PCLMUL; VAES and VPCLMULQDQ, confirmed with XGETBV.
   - ARM64: `IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)` on Windows; `getauxval(AT_HWCAP) & HWCAP_AES` on Linux.
   - With GCC and Clang, mark only the relevant functions with `__attribute__((target("aes,pclmul,ssse3")))`. Never pass `-maes` globally.
-- [ ] **A4. Prepare cipher state once per session.**
+- [x] **A4. Prepare cipher state once per session.**
   - Expand the AES key and precompute the powers of H in `CipherState::init`, and wipe them in the destructor. Gain: about 50 ns per message (*measured*).
   - For ChaCha, stop copying and re-initializing the context for every packet.
 - [ ] **A5. Add `seal_batch()` / `open_batch()`** that skip per-call setup. Low priority: it mostly helps 32 B messages, about 50 → 20 ns.
 - [ ] **A6. Optional: AEGIS-128L as suite `0x03`.** It is the fastest cipher measured. It needs a 128-bit nonce, which means a wire change, and it is still a CFRG draft.
 - [ ] **A7. Later: a VAES/AVX-512 path.** Either from SymCrypt (MIT) or written with intrinsics. Estimated 130–160 ns at 1,400 B.
-- [ ] **A8. Security requirements, all mandatory:**
+- [~] **A8. Security requirements, all mandatory** (partly done, see "Phase 1 progress"):
   - Nonce = 32 bits of zero, or a direction tag, followed by the 64-bit counter. Separate keys per direction.
   - Never reuse a counter. A retransmission gets a new counter.
   - When the counter wraps, rekey or close the session.
@@ -327,8 +327,39 @@ Locking model after phase 0 (also in the comment block of `src/node_impl.hpp`):
 - Lock order: `io_mutex_` → `mutex_` → pools, events, wake.
 - The loop thread owns the receive state (rx buffers, window, reassembly) and is the only thread that reaps peers.
 
+**Phase 1 progress** (workstream A, Linux, i7-11390H, loopback only)
+
+Done:
+
+- **A1.** The initiator sends a mask of offered suites (init: 33 B); the responder picks the strongest common suite and returns its id (response: 129 B). Offer and choice are in both signed transcripts and in the key derivation, so stripping AES from the offer or rewriting the choice makes the handshake fail (`AuthenticationFailed`). An offer without ChaCha20-Poly1305, or with nothing in common, is refused. Protocol version 3. `NodeConfig::enable_aes_gcm` (default true) can force ChaCha20-Poly1305.
+- **A2, differently from the plan.** `src/crypto/aes_gcm.cpp` is an own AES-256-GCM on AES-NI + PCLMULQDQ (4-block aggregated GHASH, 4-way CTR), not libsodium's code: nothing had to be downloaded, and it can be checked against OpenSSL here. Verified against OpenSSL tags for sizes 0 to 4096 (`tests/test_core.cpp`), including in-place use and tampering. It is not interleaved (CTR pass, then GHASH pass) and does not use VAES yet (A7).
+- **A3.** CPUID check at run time (AES, PCLMULQDQ, SSSE3, SSE4.1); only the functions of `aes_gcm.cpp` carry `__attribute__((target(...)))`, no global `-maes`. There is no software fallback: without hardware AES, `supported_suites()` offers ChaCha20-Poly1305 only. ARM64 is not implemented yet (stubs, so ChaCha is used there).
+- **A4.** `CipherState::init` expands the key and the powers of H once per session. ChaCha still re-initializes its context per packet.
+- **A8, done:** nonce is 4 zero bytes + 64-bit counter, one key per direction, a retransmission gets a new counter; the tag is checked in constant time before any plaintext is written; no software AES.
+- **A8, not done:** rekeying (HKDF/BLAKE2b ratchet). Instead a session is closed (`Error::Closed`) once 2^32 packets were sealed under one key (`CipherState::exhausted`, checked in the maintenance pass). Counting failed decryptions toward an integrity limit is not done.
+
+Measured (*measured*, `zephyr_bench --quick`, single run each, same machine, loopback; noise is large, so read the order of magnitude):
+
+| Metric | ChaCha20-Poly1305 | AES-256-GCM |
+|---|---|---|
+| seal 32 B | 536 ns | 85 ns |
+| seal 1,400 B | 3,944 ns | 503 ns |
+| seal 16 KiB | 39.7 µs | 4.9 µs |
+| bulk | 0.4 GiB/s | 3.0 GiB/s |
+| TCP round trip 1,200 B, p50 (whole stack) | 21.9 µs | 12.2–17.4 µs |
+| UDP+lz4 round trip 1,200 B, p50 | 22.4 µs | 11.8 µs |
+
+`zephyr_compare` has still not been rerun (it is not in this checkout).
+
+Linux notes:
+
+- `bench/zephyr_bench.cpp` did not compile with GCC 13 (`-Werror=range-loop-construct`); fixed.
+- Tests and the benchmark now listen on `127.0.0.1` only (`ZEPHYR_DEFAULT_BIND_ADDRESS`, set by the Makefile for `tests/` and `bench/`). The library default stays `0.0.0.0`. The single-socket CCD pinning has no effect on this machine (one L3 domain).
+- Tests: 51 (46 + 5), all passing in Release, and in Debug with ASan + UBSan. LeakSanitizer reports 21 bytes in `Probe` (`tests/test_node.cpp`); the same report exists on the commit before this work.
+
 **Where to resume**
 
+0. Phase 1: E1–E5 (loss detection, PTO, faster acks, precise timers) are next; then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
 2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send, and take the lock once per received datagram instead of twice).
 3. Optional: K6 for UDP (see above).
@@ -355,7 +386,7 @@ Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitig
 
 After each phase:
 
-- run all tests (46 since phase 0) in Release and Debug;
+- run all tests (51 since phase 1 / A) in Release and Debug;
 - run `zephyr_bench --repeat 3` against the previous phase;
 - run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
 

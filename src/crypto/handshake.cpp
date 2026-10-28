@@ -15,7 +15,9 @@ constexpr char kKeyLabel[] = "zephyr/keys";
 
 }  // namespace
 
-Handshake::Handshake(Role role, const Identity& identity) : role_(role), identity_(&identity) {
+Handshake::Handshake(Role role, const Identity& identity, std::uint8_t offered_suites)
+    : role_(role), identity_(&identity), own_suites_(offered_suites) {
+    if (role == Role::Initiator) offered_ = offered_suites;
     random_bytes(ephemeral_secret_);
     crypto_x25519_public_key(ephemeral_public_.data(), ephemeral_secret_.data());
 }
@@ -25,13 +27,22 @@ Handshake::~Handshake() {
     crypto_wipe(&keys_, sizeof(keys_));
 }
 
-std::array<Byte, 72> Handshake::transcript(const char* label) const noexcept {
+std::array<Byte, Handshake::kInitSize> Handshake::init() const noexcept {
+    std::array<Byte, kInitSize> out{};
+    std::memcpy(out.data(), ephemeral_public_.data(), 32);
+    out[32] = offered_;
+    return out;
+}
+
+std::array<Byte, 74> Handshake::transcript(const char* label) const noexcept {
     const auto& initiator = role_ == Role::Initiator ? ephemeral_public_ : remote_ephemeral_;
     const auto& responder = role_ == Role::Initiator ? remote_ephemeral_ : ephemeral_public_;
-    std::array<Byte, 72> out{};
+    std::array<Byte, 74> out{};
     std::memcpy(out.data(), label, 8);
     std::memcpy(out.data() + 8, initiator.data(), 32);
     std::memcpy(out.data() + 40, responder.data(), 32);
+    out[72] = offered_;
+    out[73] = static_cast<Byte>(suite_);
     return out;
 }
 
@@ -45,7 +56,7 @@ bool Handshake::derive_keys() {
     const auto& initiator = role_ == Role::Initiator ? ephemeral_public_ : remote_ephemeral_;
     const auto& responder = role_ == Role::Initiator ? remote_ephemeral_ : ephemeral_public_;
 
-    std::array<Byte, sizeof(kKeyLabel) - 1 + 32 * 3> input{};
+    std::array<Byte, sizeof(kKeyLabel) - 1 + 32 * 3 + 2> input{};
     Byte* cursor = input.data();
     std::memcpy(cursor, kKeyLabel, sizeof(kKeyLabel) - 1);
     cursor += sizeof(kKeyLabel) - 1;
@@ -54,6 +65,9 @@ bool Handshake::derive_keys() {
     std::memcpy(cursor, initiator.data(), 32);
     cursor += 32;
     std::memcpy(cursor, responder.data(), 32);
+    cursor += 32;
+    cursor[0] = offered_;
+    cursor[1] = static_cast<Byte>(suite_);
 
     std::array<Byte, 64> okm{};
     crypto_blake2b(okm.data(), okm.size(), input.data(), input.size());
@@ -71,15 +85,23 @@ bool Handshake::derive_keys() {
 
 Result<std::array<Byte, Handshake::kResponseSize>> Handshake::respond(BufferView init) {
     if (role_ != Role::Responder || init.size() != kInitSize) return Error::HandshakeFailed;
-    std::memcpy(remote_ephemeral_.data(), init.data(), kInitSize);
+    std::memcpy(remote_ephemeral_.data(), init.data(), 32);
+    offered_ = init.data()[32];
     has_remote_ = true;
+
+    // The initiator's offer must include the mandatory suite; the strongest common suite wins.
+    const std::uint8_t common = offered_ & own_suites_;
+    if ((offered_ & suite_bit(CipherSuite::ChaCha20Poly1305)) == 0 || common == 0) return Error::HandshakeFailed;
+    suite_ = (common & suite_bit(CipherSuite::Aes256Gcm)) != 0 ? CipherSuite::Aes256Gcm
+                                                              : CipherSuite::ChaCha20Poly1305;
     if (!derive_keys()) return Error::HandshakeFailed;
 
     const auto signature = identity_->sign(transcript(kResponderLabel));
     std::array<Byte, kResponseSize> out{};
     std::memcpy(out.data(), ephemeral_public_.data(), 32);
-    std::memcpy(out.data() + 32, identity_->public_key().data(), 32);
-    std::memcpy(out.data() + 64, signature.data(), 64);
+    out[32] = static_cast<Byte>(suite_);
+    std::memcpy(out.data() + 33, identity_->public_key().data(), 32);
+    std::memcpy(out.data() + 65, signature.data(), 64);
     return out;
 }
 
@@ -87,9 +109,15 @@ Result<std::array<Byte, Handshake::kFinishSize>> Handshake::finish_initiator(Buf
     if (role_ != Role::Initiator || response.size() != kResponseSize) return Error::HandshakeFailed;
     std::memcpy(remote_ephemeral_.data(), response.data(), 32);
     has_remote_ = true;
-    std::memcpy(peer_identity_.data(), response.data() + 32, 32);
+    const Byte chosen = response.data()[32];
+    if (chosen != static_cast<Byte>(CipherSuite::ChaCha20Poly1305) && chosen != static_cast<Byte>(CipherSuite::Aes256Gcm)) {
+        return Error::HandshakeFailed;
+    }
+    suite_ = static_cast<CipherSuite>(chosen);
+    if ((offered_ & suite_bit(suite_)) == 0) return Error::HandshakeFailed;
+    std::memcpy(peer_identity_.data(), response.data() + 33, 32);
     Signature signature{};
-    std::memcpy(signature.data(), response.data() + 64, 64);
+    std::memcpy(signature.data(), response.data() + 65, 64);
 
     if (!verify_signature(peer_identity_, transcript(kResponderLabel), signature)) return Error::AuthenticationFailed;
     if (!derive_keys()) return Error::HandshakeFailed;

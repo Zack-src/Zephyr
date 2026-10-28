@@ -40,6 +40,7 @@ set(ZEPHYR_THIRD_PARTY_SOURCES
 
 set(ZEPHYR_SOURCES
     src/core/buffer_pool.cpp
+    src/crypto/aes_gcm.cpp
     src/crypto/cipher.cpp
     src/crypto/handshake.cpp
     src/crypto/identity.cpp

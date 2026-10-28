@@ -8,7 +8,7 @@
 namespace zephyr::detail {
 
 void NodeImpl::start_handshake(Peer& peer) {
-    peer.handshake.emplace(Handshake::Role::Initiator, identity_);
+    peer.handshake.emplace(Handshake::Role::Initiator, identity_, supported_suites(config_.enable_aes_gcm));
     const auto init = peer.handshake->init();
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
 }
@@ -25,7 +25,7 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
         case PacketKind::HandshakeInit: {
             if (peer.initiator || peer.phase != Peer::Phase::Handshaking || !peer.handshake) return violation(peer);
             if (peer.handshake->has_remote_ephemeral()) {
-                const bool same = view.size() == 32 &&
+                const bool same = view.size() == Handshake::kInitSize &&
                                   std::memcmp(view.data(), peer.handshake->remote_ephemeral().data(), 32) == 0;
                 if (same && peer.transport == Transport::Udp && !peer.handshake_packet.empty()) {
                     transmit_datagram(peer, peer.handshake_packet.data(), peer.handshake_packet.size());
@@ -57,8 +57,8 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             }
             peer.identity = peer.handshake->peer_identity();
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
-            peer.tx.init(peer.handshake->keys().send);
-            peer.rx.init(peer.handshake->keys().receive);
+            peer.tx.init(peer.handshake->keys().send, peer.handshake->suite());
+            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite());
             peer.keys_ready = true;
             send_plain(peer, PacketKind::HandshakeFinish, finish->data(), finish->size());
             return;
@@ -78,8 +78,8 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             peer.identity = peer.handshake->peer_identity();
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
             if (peer.handshake_retransmits == 0) peer.handshake_rtt = now - peer.handshake_sent_at;
-            peer.tx.init(peer.handshake->keys().send);
-            peer.rx.init(peer.handshake->keys().receive);
+            peer.tx.init(peer.handshake->keys().send, peer.handshake->suite());
+            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite());
             peer.keys_ready = true;
             send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
             establish(peer);

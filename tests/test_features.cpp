@@ -459,3 +459,39 @@ ZTEST(reliable_channels_are_independent) {
         last[channel] = value;
     }
 }
+
+namespace {
+
+void exchange_both_ways(Transport transport, NodeConfig client_config, NodeConfig server_config) {
+    Pair pair(client_config, server_config);
+    Inbox at_server;
+    Inbox at_client;
+    at_server.attach(pair.server);
+    at_client.attach(pair.client);
+    ZCHECK(pair.open(transport));
+
+    for (std::uint32_t i = 0; i < 20; ++i) {
+        ZCHECK(pair.client.send_to(pair.to_server, numbered(i, 40 + i * 211), SendFlags::Reliable));
+        ZCHECK(pair.server.send_to(pair.to_client, numbered(100 + i, 40 + i * 211), SendFlags::Reliable));
+    }
+    ZCHECK(ztest::wait_until([&] { return at_server.size() == 20 && at_client.size() == 20; }));
+    std::lock_guard a(at_server.mutex);
+    std::lock_guard b(at_client.mutex);
+    for (std::uint32_t i = 0; i < 20; ++i) {
+        ZCHECK(at_server.messages[i] == numbered(i, 40 + i * 211));
+        ZCHECK(at_client.messages[i] == numbered(100 + i, 40 + i * 211));
+    }
+}
+
+}  // namespace
+
+ZTEST(peers_with_and_without_aes_gcm_interoperate_on_both_transports) {
+    NodeConfig chacha_only;
+    chacha_only.enable_aes_gcm = false;
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        exchange_both_ways(transport, {}, {});
+        exchange_both_ways(transport, chacha_only, {});
+        exchange_both_ways(transport, {}, chacha_only);
+        exchange_both_ways(transport, chacha_only, chacha_only);
+    }
+}

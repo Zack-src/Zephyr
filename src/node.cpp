@@ -603,6 +603,11 @@ void NodeImpl::housekeeping(Clock::time_point now) {
             close_peer(*peer, Error::Timeout);
             continue;
         }
+        // No rekeying yet: a session that used up its packet budget under one key is closed rather than weakened.
+        if (peer->tx.exhausted()) {
+            close_peer(*peer, Error::Closed);
+            continue;
+        }
         if (now - peer->last_tx > config_.keepalive_interval) send_sealed(*peer, PacketKind::Ping, 0, nullptr, 0);
         if (peer->transport != Transport::Udp) continue;
 
