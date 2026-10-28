@@ -595,10 +595,16 @@ void bench_throughput() {
                   << "loss " << fixed(loss, 1) << "%\n";
     }
 
+    // Queued and Deferred floods let the network thread put many messages in each packet (B3).
+    std::vector<Config> configs = all_configs();
+    configs.push_back({"udp+queued", Transport::Udp, SendFlags::Queued});
+    configs.push_back({"udp-rel+queued", Transport::Udp, SendFlags::Reliable | SendFlags::Queued});
+    configs.push_back({"udp-rel+deferred", Transport::Udp, SendFlags::Reliable | SendFlags::Deferred});
+
     for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
         auto link = open_link(transport);
         if (!link) continue;
-        for (const Config& config : all_configs()) {
+        for (const Config& config : configs) {
             if (config.transport != transport) continue;
             for (const Case& item : cases) {
                 if (transport == Transport::Udp && item.size > 1200) continue;
