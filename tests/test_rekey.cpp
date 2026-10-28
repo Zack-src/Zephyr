@@ -179,7 +179,7 @@ private:
             direction.held.push_back({std::move(bytes), options_.delay_by});
             return;
         }
-        direction.highest_epoch = std::max(direction.highest_epoch, sequence_of(bytes) >> kTestShift);
+        direction.highest_epoch = (std::max)(direction.highest_epoch, sequence_of(bytes) >> kTestShift);
         send(to_server, bytes);
         for (auto it = direction.held.begin(); it != direction.held.end();) {
             if (--it->countdown != 0) {
@@ -672,7 +672,7 @@ ZTEST(replayed_and_forged_packets_after_rekey_are_rejected) {
 
     // A forged key update: the newest packet moved to the start of the next epoch. It does not authenticate.
     std::uint64_t newest = 0;
-    for (const auto& datagram : recorded) newest = std::max(newest, sequence_of(datagram));
+    for (const auto& datagram : recorded) newest = (std::max)(newest, sequence_of(datagram));
     auto forged = recorded.back();
     set_sequence(forged, ((newest >> kTestShift) + 1) << kTestShift);
     relay.inject(forged);

@@ -73,6 +73,7 @@ const PublicKey& Node::public_key() const noexcept { return impl_->public_key();
 std::vector<PeerHandle> Node::peers() const { return impl_->peers(); }
 Result<Endpoint> Node::remote_endpoint(PeerHandle peer) const { return impl_->remote_endpoint(peer); }
 Result<PublicKey> Node::peer_identity(PeerHandle peer) const { return impl_->peer_identity(peer); }
+Result<PeerStats> Node::peer_stats(PeerHandle peer) const { return impl_->peer_stats(peer); }
 NodeStats Node::stats() const { return impl_->stats(); }
 
 }  // namespace zephyr
@@ -97,6 +98,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.messages_delivered = get(messages_delivered);
     out.decryption_failures = get(decryption_failures);
     out.key_updates = get(key_updates);
+    out.congestion_events = get(congestion_events);
     return out;
 }
 
@@ -595,6 +597,7 @@ void NodeImpl::execute(Outbox& box) {
 Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool initiator) {
     auto owned = std::make_shared<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
     Peer& peer = *owned;
+    peer.reliability.cc = Congestion(config_.congestion_control, config_.pacing);
     if (transport == Transport::Tcp) peer.rx_buffer = pool_.acquire();
     std::unique_lock directory(peers_mutex_);
     if (transport == Transport::Udp) udp_peers_[remote] = peer.id;
@@ -1050,6 +1053,34 @@ Result<PublicKey> NodeImpl::peer_identity(PeerHandle handle) const {
         if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
         return peer->identity;
     });
+}
+
+// The reliability state belongs to mutex_, so this waits for the network thread like an inline send does.
+Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
+    std::shared_ptr<Peer> peer;
+    {
+        std::shared_lock directory(peers_mutex_);
+        const auto it = peers_.find(handle.id);
+        if (it == peers_.end()) return Error::PeerNotFound;
+        peer = it->second;
+    }
+    if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
+    std::lock_guard lock(mutex_);
+    PeerStats out;
+    if (peer->transport != Transport::Udp) return out;  // TCP leaves RTT, loss and windows to the kernel
+    const Reliability& rel = peer->reliability;
+    if (rel.has_rtt) {
+        out.rtt = std::chrono::duration_cast<std::chrono::microseconds>(rel.srtt);
+        out.rtt_variation = std::chrono::duration_cast<std::chrono::microseconds>(rel.rttvar);
+        out.latest_rtt = std::chrono::duration_cast<std::chrono::microseconds>(rel.latest_rtt);
+    }
+    out.min_rtt = std::chrono::duration_cast<std::chrono::microseconds>(rel.cc.min_rtt());
+    out.loss_rate = rel.cc.loss_rate();
+    out.congestion_window = rel.cc.window();
+    out.packets_in_flight = static_cast<std::uint32_t>(rel.sent.size());
+    out.delivery_rate = static_cast<std::uint64_t>(rel.delivery_rate);
+    out.congestion_events = rel.cc.events();
+    return out;
 }
 
 }  // namespace zephyr::detail

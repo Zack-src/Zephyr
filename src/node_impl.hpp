@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "congestion.hpp"
 #include "platform/net.hpp"
 #include "zephyr/core/buffer_pool.hpp"
 #include "zephyr/crypto/cipher.hpp"
@@ -41,9 +42,12 @@ inline constexpr std::size_t kFullPiece =
 inline constexpr std::size_t kMinHeadPiece = 256;
 // Packets a sender batches before a send call; also bounds the size of a message: kMaxFragments full pieces.
 inline constexpr std::size_t kMaxFragments = 64;
-// Ack-eliciting packets in flight for new data. Retransmissions and probes may go up to kSentRing - 1.
-inline constexpr std::uint32_t kReliableWindow = 256;
-inline constexpr std::uint32_t kSentRing = 512;
+// Ack-eliciting packets in flight for new data: the congestion window (up to Congestion::kMaxWindow), or this fixed
+// number when congestion control is off. Retransmissions and probes may go up to kSentRing - 1; new data keeps
+// kRetransmitRoom slots of the ring free for them.
+inline constexpr std::uint32_t kReliableWindow = Congestion::kFixedWindow;
+inline constexpr std::uint32_t kSentRing = 4096;
+inline constexpr std::uint32_t kRetransmitRoom = 512;
 // Reliable pieces, and bytes of reliable messages, a sender holds per peer (waiting, in flight, or acknowledged
 // behind an older unacknowledged one). Past either, send() returns WouldBlock.
 inline constexpr std::size_t kMaxChunks = 65536;
@@ -240,6 +244,11 @@ struct Reliability {
     // the full probe timeout, doubled each time.
     unsigned probes = 0;
     Clock::time_point last_eliciting{};  // when the newest ack-eliciting packet was sent
+    Congestion cc;
+    // Delivery rate: bytes of pieces newly acknowledged, measured over spans of at least one round trip (F3).
+    std::uint64_t rate_bytes = 0;
+    Clock::time_point rate_stamp{};
+    double delivery_rate = 0.0;  // bytes per second, smoothed
 
     OutChunk& chunk(std::uint64_t id) noexcept { return chunks[id]; }
     bool retired(std::uint64_t id) const noexcept { return id < chunks.base(); }
@@ -412,6 +421,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> messages_delivered{0};
     std::atomic<std::uint64_t> decryption_failures{0};
     std::atomic<std::uint64_t> key_updates{0};
+    std::atomic<std::uint64_t> congestion_events{0};
 
     NodeStats load() const noexcept;
 };
@@ -501,6 +511,7 @@ public:
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;
     Result<PublicKey> peer_identity(PeerHandle handle) const;
+    Result<PeerStats> peer_stats(PeerHandle handle) const;
     NodeStats stats() const;
 
 private:
@@ -636,6 +647,7 @@ private:
     void requeue(Reliability& rel, std::uint64_t id, bool front);
     void lose(Peer& peer, SentPacket& packet);
     void update_rtt(Peer& peer, Clock::duration sample);
+    void update_delivery_rate(Reliability& rel, Clock::time_point now);
     Clock::duration probe_delay(const Reliability& rel) const;
     // Earliest timer of a UDP peer's reliability state (ack delay, loss timer, probe), or time_point::max().
     Clock::time_point reliability_deadline(const Peer& peer) const;

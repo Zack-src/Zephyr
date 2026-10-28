@@ -270,21 +270,22 @@ ZEPHYR_AES_TARGET void init(Byte* raw, const Byte* key) noexcept {
     __m128i a = context.round_key[0];
     __m128i b = context.round_key[1];
 
-#define ZEPHYR_AES_ROUNDS(rcon, first)                                      \
+#define ZEPHYR_AES_ROUND_A(rcon, first)                                     \
     expand_step_a(a, _mm_aeskeygenassist_si128(b, rcon));                   \
-    context.round_key[first] = a;                                           \
-    if ((first) + 1 < 15) {                                                 \
-        expand_step_b(a, b);                                                \
-        context.round_key[(first) + 1] = b;                                 \
-    }
-    ZEPHYR_AES_ROUNDS(0x01, 2)
-    ZEPHYR_AES_ROUNDS(0x02, 4)
-    ZEPHYR_AES_ROUNDS(0x04, 6)
-    ZEPHYR_AES_ROUNDS(0x08, 8)
-    ZEPHYR_AES_ROUNDS(0x10, 10)
-    ZEPHYR_AES_ROUNDS(0x20, 12)
-    ZEPHYR_AES_ROUNDS(0x40, 14)
-#undef ZEPHYR_AES_ROUNDS
+    context.round_key[first] = a;
+#define ZEPHYR_AES_ROUND_AB(rcon, first)                                    \
+    ZEPHYR_AES_ROUND_A(rcon, first)                                         \
+    expand_step_b(a, b);                                                    \
+    context.round_key[(first) + 1] = b;
+    ZEPHYR_AES_ROUND_AB(0x01, 2)
+    ZEPHYR_AES_ROUND_AB(0x02, 4)
+    ZEPHYR_AES_ROUND_AB(0x04, 6)
+    ZEPHYR_AES_ROUND_AB(0x08, 8)
+    ZEPHYR_AES_ROUND_AB(0x10, 10)
+    ZEPHYR_AES_ROUND_AB(0x20, 12)
+    ZEPHYR_AES_ROUND_A(0x40, 14)
+#undef ZEPHYR_AES_ROUND_AB
+#undef ZEPHYR_AES_ROUND_A
 
     const __m128i hash_key = reverse(encrypt_block(context, _mm_setzero_si128()));
     context.power[0] = hash_key;

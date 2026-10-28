@@ -190,6 +190,73 @@ ZTEST(udp_fragmented_messages_survive_loss_reliably_and_in_order) {
     for (std::uint32_t i = 0; i < count; ++i) ZCHECK(inbox.messages[i] == numbered(i, 12000));
 }
 
+ZTEST(udp_congestion_control_delivers_a_large_transfer_through_heavy_loss_and_cuts_the_window) {
+    NodeConfig lossy;
+    lossy.udp_loss_simulation = 0.1;  // well above the 2 % the controller tolerates as a clear path
+    Pair pair(lossy, lossy);
+    Inbox inbox;
+    inbox.attach(pair.server);
+    ZCHECK(pair.open(Transport::Udp));
+
+    constexpr std::uint32_t count = 120;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ZCHECK(pair.client.send_to(pair.to_server, numbered(i, 16000), SendFlags::Reliable));
+    }
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == count; }, std::chrono::seconds(60)));
+    {
+        std::lock_guard lock(inbox.mutex);
+        for (std::uint32_t i = 0; i < count; ++i) ZCHECK(inbox.messages[i] == numbered(i, 16000));
+    }
+    ZCHECK(pair.client.stats().congestion_events > 0);
+}
+
+ZTEST(udp_with_congestion_control_off_the_fixed_window_still_delivers_in_order) {
+    NodeConfig fixed;
+    fixed.congestion_control = false;
+    fixed.udp_loss_simulation = 0.05;
+    Pair pair(fixed, fixed);
+    Inbox inbox;
+    inbox.attach(pair.server);
+    ZCHECK(pair.open(Transport::Udp));
+
+    constexpr std::uint32_t count = 120;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ZCHECK(pair.client.send_to(pair.to_server, numbered(i, 16000), SendFlags::Reliable));
+    }
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == count; }, std::chrono::seconds(60)));
+    std::lock_guard lock(inbox.mutex);
+    for (std::uint32_t i = 0; i < count; ++i) ZCHECK(inbox.messages[i] == numbered(i, 16000));
+    ZCHECK_EQ(pair.client.stats().congestion_events, 0u);
+}
+
+ZTEST(peer_stats_report_the_udp_path_and_stay_zero_on_tcp) {
+    {
+        Pair pair{};
+        Inbox inbox;
+        inbox.attach(pair.server);
+        ZCHECK(pair.open(Transport::Udp));
+        constexpr std::uint32_t count = 200;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            ZCHECK(pair.client.send_to(pair.to_server, numbered(i, 8000), SendFlags::Reliable));
+        }
+        ZCHECK(ztest::wait_until([&] { return inbox.size() == count; }, std::chrono::seconds(30)));
+        const auto stats = pair.client.peer_stats(pair.to_server);
+        ZCHECK(stats.has_value());
+        ZCHECK(stats->rtt.count() > 0);
+        ZCHECK(stats->min_rtt.count() > 0 && stats->min_rtt <= stats->latest_rtt + std::chrono::milliseconds(1));
+        ZCHECK(stats->congestion_window >= 4);
+        ZCHECK(stats->delivery_rate > 0);
+        ZCHECK(stats->loss_rate >= 0.0 && stats->loss_rate <= 1.0);
+        ZCHECK(!pair.client.peer_stats(PeerHandle{987654}).has_value());
+    }
+    Pair tcp{};
+    ZCHECK(tcp.open(Transport::Tcp));
+    const auto stats = tcp.client.peer_stats(tcp.to_server);
+    ZCHECK(stats.has_value());
+    ZCHECK_EQ(stats->congestion_window, 0u);
+    ZCHECK_EQ(stats->delivery_rate, 0u);
+}
+
 ZTEST(udp_unordered_reliable_delivers_everything_once) {
     NodeConfig lossy;
     lossy.udp_loss_simulation = 0.2;

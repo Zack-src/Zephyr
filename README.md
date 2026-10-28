@@ -102,7 +102,7 @@ Fiabilité UDP :
 - Les acks portent des plages de numéros de paquets, tous paquets confondus (un paquet non fiable perdu ne fait qu'un trou). Avant d'oublier sa plus vieille plage, le récepteur l'envoie.
 - Détection de perte à la QUIC (RFC 9002), sur l'ordre d'émission : un paquet est perdu quand 3 paquets fiables envoyés après lui sont acquittés, ou quand l'un d'eux l'est et qu'il est plus vieux que 9/8 du RTT (une minuterie de perte le déclare sans attendre l'ack suivant). Chaque émission a son propre numéro, donc un ack désigne sans ambiguïté l'émission arrivée, et l'échantillon de RTT est toujours exact.
 - Sondes : si rien ne revient après le dernier envoi, une sonde de queue (`NodeStats::tail_probes`) renvoie les trames du dernier paquet après 2·srtt + délai d'ack + 100 µs ; ensuite, délai de sonde (PTO) = srtt + max(4·rttvar, 1 ms) + délai d'ack, doublé à chaque expiration (plafond 2 s), et chaque sonde renvoie aussi les trames du paquet envoyé le plus tôt. Plancher du PTO : `reliable_min_rto`, 1 ms par défaut. Une session dont un message reste sans ack plus de `idle_timeout` est fermée (`Error::Timeout`).
-- Fenêtre : 256 paquets fiables en vol pour les nouveaux messages (les réémissions et les sondes peuvent aller jusqu'à 511). L'émetteur garde au plus 65 536 morceaux fiables et 16 Mio de messages fiables par pair (en attente, en vol, ou acquittés derrière un plus ancien) ; au-delà, `send_to` renvoie `WouldBlock`.
+- Contrôle de congestion (`NodeConfig::congestion_control`, actif par défaut) : le nombre de paquets fiables en vol est limité par une fenêtre qui suit le chemin. Démarrage lent (32 paquets au départ, doublée à chaque aller-retour), qui s'arrête à la première perte, à une hausse du délai (HyStart) ou à un seuil, puis CUBIC (RFC 9438). Une perte ne réduit la fenêtre (×0,7, une fois par aller-retour) que si l'aller-retour a grossi au-dessus de son minimum (une file se remplit) ou si plus de 2 % des paquets récents sont perdus : une perte isolée sur un chemin dégagé (Wi-Fi, mobile) est réparée sans la couper. Les réémissions sont soumises à la fenêtre, sauf deux paquets de sonde par expiration ; trois sondes sans réponse ramènent la fenêtre à 4 paquets. La fenêtre ne grandit que si l'émetteur la remplit, et plafonne à 2 048 paquets (~2,9 Mo). Désactivée, la fenêtre est fixe à 256 paquets, ce qui limite le débit à 256 paquets par aller-retour. Les messages non fiables n'y sont pas soumis. `NodeStats::congestion_events` compte les réductions. `NodeConfig::pacing` (désactivé par défaut) étale les paquets sur l'aller-retour ; les mesures ne montrent pas de gain, voir `docs/OPTIMIZATION_PLAN_V2.md` (F2). `peer_stats(peer)` expose l'état du chemin d'un pair UDP : RTT lissé, minimal et dernier, variation, taux de perte récent, fenêtre, paquets en vol, débit livré estimé (octets/s) ; à zéro en TCP. Il prend le verrou du nœud et peut donc attendre le thread réseau. L'émetteur garde au plus 65 536 morceaux fiables et 16 Mio de messages fiables par pair (en attente, en vol, ou acquittés derrière un plus ancien) ; au-delà, `send_to` renvoie `WouldBlock`.
 - Acks différés (250 µs ou tous les 16 paquets), immédiats en cas de trou ou de doublon mais regroupés : un seul ack par lot de datagrammes reçus (ou avant de livrer des messages), et joints aux données quand c'est possible.
 - Les minuteries de la boucle suivent la prochaine échéance réelle, en O(1) par pair (fenêtre en anneau, pas de parcours des paquets en vol). Un envoi fiable depuis un thread applicatif avance le réveil de la boucle si elle dort plus longtemps (timerfd sous Linux, réveil ordinaire ailleurs). Les timers ont une précision de la microseconde sous Linux (`ppoll`, marge du timer du thread réseau réduite à 1 µs) et de la milliseconde sous Windows (`WSAPoll`), où la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
 
@@ -151,12 +151,16 @@ zephyr_probe HOST:PORT [--tcp|--udp|--both] [--quick] [--duration MS] [--rtt N] 
                        [--no-reverse] [--queued] [--expect-key HEX] [--seed HEX] [--json FILE] [--csv FILE]
 ```
 
-Guide complet (déploiement, pare-feu et NAT, options, lecture des colonnes, sécurité, dépannage) :
-`docs/TEST_REEL.md`.
+Sans redirection de port ni serveur, `zephyr_probe_server --punch` et `zephyr_probe --punch` perforent les NAT : chaque
+côté affiche son adresse publique (STUN) sur une ligne, les deux personnes se les échangent, et les deux machines se
+connectent en même temps (UDP seulement, échoue derrière un NAT symétrique ou CGNAT).
+
+Guide complet (déploiement, pare-feu et NAT, hole punching manuel, options, lecture des colonnes, sécurité,
+dépannage) : `docs/TEST_REEL.md`. Reste à faire (serveur de rendez-vous, relais) : `docs/TODO_RENDEZVOUS.md`.
 
 ## Limites actuelles
 
 - IPv4 uniquement.
-- UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets de 1 400 octets au plus, sans découverte du MTU du chemin. Pas de contrôle de congestion au-delà de la fenêtre fixe de 256 paquets. QUIC n'est pas implémenté.
+- UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets de 1 400 octets au plus, sans découverte du MTU du chemin. Contrôle de congestion sans pacing : une montée en charge envoie des rafales (voir `docs/OPTIMIZATION_PLAN_V2.md`, F1), et sur une file d'attente très courte le débit fiable reste sous celui de la fenêtre fixe. QUIC n'est pas implémenté.
 - Le hole punching suppose que les deux pairs connaissent leurs adresses publiques respectives (via STUN puis un canal de signalisation à fournir par l'application) et appellent `connect` en même temps.
 - L'API est à base de callbacks ; pas d'adaptation coroutines pour l'instant.

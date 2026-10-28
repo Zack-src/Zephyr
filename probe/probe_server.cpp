@@ -20,6 +20,8 @@
 #include <zephyr/zephyr.hpp>
 
 #include "protocol.hpp"
+#include "punch.hpp"
+#include "scene.hpp"
 
 namespace {
 
@@ -87,6 +89,12 @@ struct Options {
     std::string seed;
     std::vector<std::string> trust_keys;
     bool quiet = false;
+    bool punch = false;
+    bool no_cc = false;
+    bool pacing = false;
+    std::string peer;
+    std::string stun = probe::punch::kDefaultStun;
+    std::string expect_key;
 };
 
 void usage() {
@@ -100,6 +108,14 @@ void usage() {
                  "  --seed HEX          stable Ed25519 identity (64 hex characters)\n"
                  "  --trust-key HEX     only accept this peer key (repeatable, implies Strict)\n"
                  "  --quiet             only log errors\n"
+                 "  --no-cc             turn congestion control off (fixed window of 256 packets), to compare\n"
+                 "  --pacing            spread packets over the round trip (NodeConfig::pacing)\n"
+                 "  --punch             hole punching without a rendezvous server (UDP): prints this side's\n"
+                 "                      public address, then connects to the peer while the peer connects here\n"
+                 "  --peer ADDR [KEY]   the peer's line instead of pasting it (implies --punch)\n"
+                 "  --stun HOST:PORT    STUN server for the public address (default stun.l.google.com:19302,\n"
+                 "                      'none' skips the lookup)\n"
+                 "  --expect-key HEX    pin the peer's key in punch mode\n"
                  "  --help              show this text\n";
 }
 
@@ -151,6 +167,25 @@ bool parse(Options& options, int argc, char** argv) {
             options.trust_keys.push_back(*value);
         } else if (arg == "--quiet") {
             options.quiet = true;
+        } else if (arg == "--no-cc") {
+            options.no_cc = true;
+        } else if (arg == "--pacing") {
+            options.pacing = true;
+        } else if (arg == "--punch") {
+            options.punch = true;
+        } else if (arg == "--peer") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.peer = *value;
+            options.punch = true;
+        } else if (arg == "--stun") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.stun = *value;
+        } else if (arg == "--expect-key") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.expect_key = *value;
         } else {
             std::cerr << "unknown option: " << arg << "\n";
             usage();
@@ -178,6 +213,22 @@ struct PeerInfo {
     zephyr::PublicKey key{};
 };
 
+// One scene test with one peer: what the peer sends is recorded, and the server sends its own stream back.
+struct SceneRun {
+    explicit SceneRun(const probe::scene::Params& parameters)
+        : params(parameters), recorder(static_cast<std::uint64_t>(parameters.stall_ms) * 1'000'000ull) {}
+
+    ~SceneRun() {
+        cancel = true;
+        if (sender) sender->join();
+    }
+
+    probe::scene::Params params;
+    probe::scene::Recorder recorder;
+    std::atomic<bool> cancel{false};
+    std::unique_ptr<probe::scene::Sender> sender;
+};
+
 class Server {
 public:
     explicit Server(Options options) : options_(std::move(options)) {}
@@ -192,6 +243,9 @@ public:
         config.port = options_.port;
         config.bind_address = options_.bind;
         config.enable_compression = true;
+        config.congestion_control = !options_.no_cc;
+        config.pacing = options_.pacing;
+        if (options_.punch) config.handshake_timeout = probe::punch::kTimeout;
 
         if (!options_.seed.empty()) {
             const auto seed = zephyr::public_key_from_hex(options_.seed);
@@ -241,13 +295,24 @@ public:
     }
 
     void run() {
-        while (g_stop == 0) std::this_thread::sleep_for(100ms);
+        if (options_.punch) punch();
+        while (g_stop == 0) {
+            std::this_thread::sleep_for(100ms);
+            if (punching_ && connected_.load() == 0 && Clock::now() - punch_started_ > probe::punch::kTimeout) {
+                punching_ = false;
+                std::cout << "no peer after " << probe::punch::kTimeout.count()
+                          << " s: the peer did not start in time, or a NAT blocks hole punching "
+                             "(symmetric NAT, CGNAT). Ctrl-C to stop, then start again.\n"
+                          << std::flush;
+            }
+        }
     }
 
     void stop() {
         if (node_) {
             node_->stop();
             join_reverse();
+            join_scenes();
             const NodeStats stats = node_->stats();
             log_line("stopped: " + std::to_string(stats.datagrams_received) + " datagrams received, " +
                          std::to_string(stats.messages_delivered) + " messages delivered",
@@ -258,6 +323,30 @@ public:
     }
 
 private:
+    // Prints this side's public address, takes the peer's, and connects to it while the peer connects to us.
+    void punch() {
+        probe::punch::announce(*node_, options_.stun);
+        const auto peer = probe::punch::obtain_peer(options_.peer, options_.expect_key, [] { return g_stop != 0; });
+        if (!peer) {
+            g_stop = 1;
+            return;
+        }
+        zephyr::ConnectOptions connect;
+        connect.transport = Transport::Udp;
+        connect.hole_punch = true;
+        connect.expected_key = peer->key;
+        const auto handle = node_->connect(peer->endpoint, connect);
+        if (!handle) {
+            std::cerr << "cannot connect to " << peer->endpoint.to_string() << ": "
+                      << zephyr::to_string(handle.error()) << "\n";
+            g_stop = 1;
+            return;
+        }
+        log_line("punching towards " + peer->endpoint.to_string() + ", waiting for the peer");
+        punch_started_ = Clock::now();
+        punching_ = true;
+    }
+
     std::string label(PeerHandle peer) const { return "peer " + std::to_string(peer.id.value); }
 
     void on_connected(PeerHandle peer) {
@@ -268,12 +357,14 @@ private:
         if (key) info.key = *key;
         // Transport is not directly exposed; the endpoint port cannot tell. Recorded on first message instead.
         peers_[peer.id.value] = info;
+        ++connected_;
         log_line(label(peer) + " connected from " + (endpoint ? endpoint->to_string() : std::string("?")) +
                      ", key " + (key ? hex(*key) : std::string("?")),
                  !options_.quiet);
     }
 
     void on_disconnected(PeerHandle peer, Error error) {
+        drop_scene(peer);
         peers_.erase(peer.id.value);
         for (auto it = streams_.begin(); it != streams_.end();) {
             if (it->first.peer == peer.id.value) {
@@ -312,6 +403,7 @@ private:
     }
 
     void on_message(PeerHandle peer, std::span<const Byte> data, MessageInfo info) {
+        const std::uint64_t arrival = probe::scene::now_ns();
         probe::Header header;
         if (!probe::unframe(data, header)) {
             log_line(label(peer) + " malformed message (" + std::to_string(data.size()) + " bytes)", !options_.quiet);
@@ -344,6 +436,15 @@ private:
                 break;
             case probe::Type::ReverseBegin:
                 on_reverse_begin(peer, header, payload, info.transport);
+                break;
+            case probe::Type::SceneBegin:
+                on_scene_begin(peer, header, payload);
+                break;
+            case probe::Type::SceneState:
+                on_scene_state(peer, payload, arrival);
+                break;
+            case probe::Type::SceneEnd:
+                on_scene_end(peer, payload);
                 break;
             case probe::Type::Bye:
                 log_line(label(peer) + " bye", !options_.quiet);
@@ -541,6 +642,103 @@ private:
                  !options_.quiet);
     }
 
+    void on_scene_begin(PeerHandle peer, const probe::Header& header, std::span<const Byte> payload) {
+        probe::scene::Params params;
+        if (!probe::scene::Params::read(payload, params)) {
+            send_error(peer, header.test, "scene parameters out of range");
+            return;
+        }
+        auto run = std::make_shared<SceneRun>(params);
+        run->sender = std::make_unique<probe::scene::Sender>(
+            *node_, peer, params, run->recorder, run->cancel, [this, peer](std::uint64_t sent) {
+                std::vector<Byte> end(8);
+                zephyr::store_le64(end.data(), sent);
+                send(peer, probe::Type::SceneEnd, 0, probe::scene::kTest, end,
+                     SendFlags::Reliable | SendFlags::LowLatency, probe::kControlChannel);
+            });
+        std::shared_ptr<SceneRun> previous;
+        {
+            std::lock_guard lock(scene_mutex_);
+            auto& slot = scenes_[peer.id.value];
+            previous = std::move(slot);
+            slot = run;
+        }
+        previous.reset();  // joins the old sender, if a client started a second run
+
+        send(peer, probe::Type::SceneReady, 0, header.test, {}, SendFlags::Reliable | SendFlags::LowLatency,
+             probe::kControlChannel);
+        log_line(label(peer) + " scene: " + std::to_string(params.rate_hz) + " Hz, " +
+                     std::to_string(params.players) + " players, " + std::to_string(params.message_bytes()) +
+                     " B/message, " + std::to_string(params.duration_ms) + " ms",
+                 !options_.quiet);
+        run->sender->start();
+    }
+
+    std::shared_ptr<SceneRun> scene_of(PeerHandle peer) {
+        std::lock_guard lock(scene_mutex_);
+        const auto it = scenes_.find(peer.id.value);
+        return it == scenes_.end() ? nullptr : it->second;
+    }
+
+    void on_scene_state(PeerHandle peer, std::span<const Byte> payload, std::uint64_t arrival) {
+        if (const auto run = scene_of(peer)) run->recorder.on_state(payload, arrival);
+    }
+
+    // The client finished its stream: give the last unreliable packets a moment to land, then report.
+    void on_scene_end(PeerHandle peer, std::span<const Byte> payload) {
+        if (payload.size() < 8) return;
+        const std::uint64_t peer_sent = zephyr::load_le64(payload.data());
+        const auto run = scene_of(peer);
+        if (!run) return;
+        std::lock_guard lock(scene_threads_mutex_);
+        scene_threads_.emplace_back([this, peer, run, peer_sent] {
+            std::this_thread::sleep_for(300ms);
+            for (int i = 0; i < 40 && !run->sender->done() && g_stop == 0; ++i) std::this_thread::sleep_for(50ms);
+            run->sender->join();
+            probe::scene::Summary summary = run->recorder.finish(peer_sent);
+            run->sender->fill(summary);
+            log_line(label(peer) + " scene done: received " + std::to_string(summary.received) + "/" +
+                         std::to_string(peer_sent) + ", sent " + std::to_string(summary.tx_sent) + ", stalls " +
+                         std::to_string(summary.stalls) + ", max gap " +
+                         std::to_string(summary.gap_max_ns / 1000000) + " ms",
+                     !options_.quiet);
+            send(peer, probe::Type::SceneReport, 0, probe::scene::kTest, summary.encode(),
+                 SendFlags::Reliable | SendFlags::LowLatency, probe::kControlChannel);
+            std::lock_guard scenes_lock(scene_mutex_);
+            const auto it = scenes_.find(peer.id.value);
+            if (it != scenes_.end() && it->second == run) scenes_.erase(it);
+        });
+    }
+
+    void drop_scene(PeerHandle peer) {
+        std::shared_ptr<SceneRun> run;
+        {
+            std::lock_guard lock(scene_mutex_);
+            const auto it = scenes_.find(peer.id.value);
+            if (it == scenes_.end()) return;
+            run = std::move(it->second);
+            scenes_.erase(it);
+        }
+        run->cancel = true;
+    }
+
+    void join_scenes() {
+        std::map<std::uint64_t, std::shared_ptr<SceneRun>> runs;
+        {
+            std::lock_guard lock(scene_mutex_);
+            runs.swap(scenes_);
+        }
+        for (auto& entry : runs) entry.second->cancel = true;
+        std::vector<std::thread> threads;
+        {
+            std::lock_guard lock(scene_threads_mutex_);
+            threads.swap(scene_threads_);
+        }
+        for (auto& thread : threads) {
+            if (thread.joinable()) thread.join();
+        }
+    }
+
     void join_reverse() {
         std::vector<std::thread> threads;
         {
@@ -554,11 +752,18 @@ private:
 
     Options options_;
     std::unique_ptr<Node> node_;
+    std::atomic<int> connected_{0};
+    bool punching_ = false;
+    Clock::time_point punch_started_;
     std::map<std::uint64_t, PeerInfo> peers_;
     std::map<StreamKey, ActiveStream> streams_;
     std::uint64_t stray_data_ = 0;
     std::mutex reverse_mutex_;
     std::vector<std::thread> reverse_;
+    std::mutex scene_mutex_;
+    std::map<std::uint64_t, std::shared_ptr<SceneRun>> scenes_;
+    std::mutex scene_threads_mutex_;
+    std::vector<std::thread> scene_threads_;
 };
 
 }  // namespace

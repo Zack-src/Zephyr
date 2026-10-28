@@ -53,12 +53,13 @@ LIB_C_SOURCES := \
     third_party/monocypher/monocypher.c \
     third_party/lz4/lz4.c
 
-TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp
+TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp tests/test_congestion.cpp
 EXAMPLE_CHAT    := examples/chat.cpp
 EXAMPLE_FILE    := examples/file_transfer.cpp
 BENCH_SOURCES   := bench/zephyr_bench.cpp
 PROBE_CLIENT    := probe/probe_client.cpp
 PROBE_SERVER    := probe/probe_server.cpp
+PROBE_NETEM     := probe/netem.cpp
 
 LIB_OBJECTS  := $(LIB_CXX_SOURCES:%.cpp=$(OBJ_DIR)/%.o) $(LIB_C_SOURCES:%.c=$(OBJ_DIR)/%.o)
 TEST_OBJECTS := $(TEST_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
@@ -67,6 +68,7 @@ FILE_OBJECTS := $(EXAMPLE_FILE:%.cpp=$(OBJ_DIR)/%.o)
 BENCH_OBJECTS := $(BENCH_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
 PROBE_CLIENT_OBJECTS := $(PROBE_CLIENT:%.cpp=$(OBJ_DIR)/%.o)
 PROBE_SERVER_OBJECTS := $(PROBE_SERVER:%.cpp=$(OBJ_DIR)/%.o)
+PROBE_NETEM_OBJECTS := $(PROBE_NETEM:%.cpp=$(OBJ_DIR)/%.o)
 
 TEST_BIN := $(BIN_DIR)/zephyr_tests$(EXE)
 CHAT_BIN := $(BIN_DIR)/zephyr_chat$(EXE)
@@ -74,6 +76,7 @@ FILE_BIN := $(BIN_DIR)/zephyr_filetransfer$(EXE)
 BENCH_BIN := $(BIN_DIR)/zephyr_bench$(EXE)
 PROBE_CLIENT_BIN := $(BIN_DIR)/zephyr_probe$(EXE)
 PROBE_SERVER_BIN := $(BIN_DIR)/zephyr_probe_server$(EXE)
+PROBE_NETEM_BIN := $(BIN_DIR)/zephyr_netem$(EXE)
 
 .PHONY: all lib tests examples bench benchmark probe test clean install
 
@@ -83,7 +86,7 @@ lib: $(LIB)
 tests: $(TEST_BIN)
 examples: $(CHAT_BIN) $(FILE_BIN)
 bench: $(BENCH_BIN)
-probe: $(PROBE_CLIENT_BIN) $(PROBE_SERVER_BIN)
+probe: $(PROBE_CLIENT_BIN) $(PROBE_SERVER_BIN) $(PROBE_NETEM_BIN)
 
 test: $(TEST_BIN)
 	$(TEST_BIN)
@@ -113,7 +116,7 @@ $(OBJ_DIR)/src/%.o: src/%.cpp
 
 $(OBJ_DIR)/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -Isrc -c $< -o $@
 
 $(BENCH_BIN): $(BENCH_OBJECTS) $(LIB)
 	@mkdir -p $(dir $@)
@@ -126,6 +129,10 @@ $(PROBE_CLIENT_BIN): $(PROBE_CLIENT_OBJECTS) $(LIB)
 $(PROBE_SERVER_BIN): $(PROBE_SERVER_OBJECTS) $(LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) $(PROBE_SERVER_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
+$(PROBE_NETEM_BIN): $(PROBE_NETEM_OBJECTS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(PROBE_NETEM_OBJECTS) $(SYSLIBS) -o $@
 
 $(OBJ_DIR)/bench/%.o: bench/%.cpp
 	@mkdir -p $(dir $@)
@@ -151,4 +158,4 @@ install: $(LIB)
 clean:
 	rm -rf build/make
 
--include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d) $(PROBE_CLIENT_OBJECTS:.o=.d) $(PROBE_SERVER_OBJECTS:.o=.d)
+-include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d) $(PROBE_CLIENT_OBJECTS:.o=.d) $(PROBE_SERVER_OBJECTS:.o=.d) $(PROBE_NETEM_OBJECTS:.o=.d)

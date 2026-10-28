@@ -94,7 +94,7 @@ Le serveur affiche au démarrage son port, sa clé publique et la version du pro
 zephyr_probe_server 0.2.0
 listening on 0.0.0.0:9000 (TCP and UDP)
 identity 3f0c...b7a1
-protocol 1, Ctrl-C to stop
+protocol 2, Ctrl-C to stop
 ```
 
 Il tourne jusqu'à `Ctrl-C` (`SIGINT`/`SIGTERM`), accepte plusieurs clients successifs ou simultanés, et journalise
@@ -126,6 +126,119 @@ Derrière un NAT, redirigez le port TCP **et** le port UDP vers la machine dista
 punching : il suppose qu'un des deux côtés est joignable directement (ou qu'un tunnel/redirection existe). Si seule
 la moitié TCP fonctionne, `zephyr_probe --udp` échoue au handshake UDP tandis que `--tcp` passe : c'est le symptôme
 d'un port UDP filtré.
+
+### Sans toucher à la box : hole punching manuel
+
+Quand aucun des deux PC n'est joignable (box non configurable, réseaux différents), `--punch` fait passer le test sans
+redirection de port ni serveur. Chaque côté demande son adresse publique à un serveur STUN, l'affiche sur une ligne, et
+les deux personnes s'échangent ces lignes par message. Les deux machines se connectent ensuite en même temps : les box
+s'ouvrent l'une pour l'autre. UDP seulement ; la phase TCP et la phase de perte simulée sont sautées.
+
+```
+:: PC distant (ami)
+zephyr_probe_server.exe --punch --port 9000
+
+:: PC local (toi)
+zephyr_probe.exe --punch
+```
+
+Chaque programme affiche (exemple réel) :
+
+```
+public address seen by STUN: 88.161.243.197:9100
+NAT mapping is stable across destinations: hole punching should work.
+key: ea1de8a7...9421
+
+Send this line to your peer:
+
+    88.161.243.197:9100 ea1de8a76bed35ea23990f5d0a563b86c27f1252f80228a6064238581c679421
+
+Paste the line your peer sent you (ADDRESS KEY) and press Enter:
+>
+```
+
+Déroulé :
+
+1. Lancer les deux commandes. Chacun envoie à l'autre **sa ligne** `IP:PORT CLÉ` (copier-coller du message).
+2. Chacun colle la ligne reçue à l'invite et valide. Pas besoin de le faire à la seconde près : les deux côtés
+   réessaient pendant 180 s.
+3. Le testeur déroule la batterie ; le serveur journalise. La clé collée est épinglée : elle authentifie l'autre PC.
+
+Si un côté connaît déjà la ligne de l'autre, il peut la passer en argument et sauter la saisie :
+
+```
+zephyr_probe.exe --punch 88.161.243.197:9100 --expect-key ea1de8a7...9421
+zephyr_probe_server.exe --punch --port 9000 --peer 203.0.113.7:51234
+```
+
+Options : `--stun HOST:PORT` change le serveur STUN (`none` le saute, pour un test en loopback), `--port N` fixe le port
+UDP local côté testeur. Pas de pare-feu à ouvrir en principe (le trafic de retour d'un flux sortant passe), sauf
+si le pare-feu bloque aussi le sortant.
+
+Quand ça échoue :
+
+| Message | Cause probable |
+| --- | --- |
+| `WARNING: the public port changes with the destination ... symmetric NAT` | NAT symétrique ou CGNAT (4G/5G, certains FAI) : la perforation échouera. Il faut un relais ou un VPN maillé (Tailscale, ZeroTier). |
+| `STUN lookup failed` | UDP sortant vers `stun.l.google.com:19302` bloqué : essayer `--stun` avec un autre serveur. |
+| `timeout after 180000 ms: the peer did not start in time` | l'autre n'a pas collé la ligne à temps, ou une des lignes était fausse (IP, port ou clé recopiés de travers). |
+
+Le plan de la suite (serveur de rendez-vous sur un VPS, relais) est dans `docs/TODO_RENDEZVOUS.md`.
+
+### Test « scène » : état de joueurs en continu (cas d'un FPS)
+
+`--scene` remplace la batterie par le test qui ressemble à l'usage réel : le jeu calcule la position des joueurs et la
+**diffuse en continu** ; l'autre PC l'affiche sans rien recalculer. Chaque côté envoie, à cadence fixe, l'état de N
+joueurs en messages UDP **non fiables et séquencés** (`Sequenced` : aucun accusé, aucune retransmission, un message en
+retard est ignoré plutôt que livré périmé), et mesure ce qu'il reçoit. Le chiffrement reste actif : il coûte quelques
+microsecondes par message.
+
+```
+zephyr_probe_server.exe --punch --port 9000                    :: PC distant
+zephyr_probe.exe --punch --scene                               :: PC local, 30 s, 60 Hz, 24 joueurs
+zephyr_probe.exe --punch --scene --scene-rate 120 --scene-players 32 --scene-duration 120
+zephyr_probe.exe IP:PORT --scene --json scene.json --csv scene.csv   :: sans hole punching
+```
+
+Le flux est constant mais jamais un flot : exactement `--scene-rate` messages par seconde dans chaque sens (60 × 1 000 o
+≈ 480 kbit/s par défaut). Un tick qui ne peut pas partir (file pleine) est abandonné, pas renvoyé ; un tick en retard
+de plus d'une période décale le calendrier au lieu de rattraper en rafale.
+
+Mesures, sans horloge commune entre les deux PC :
+
+| Mesure | Définition |
+| --- | --- |
+| `round trip` | chaque message renvoie le dernier reçu et le temps pendant lequel il a été gardé : un échantillon d'aller-retour par message, sur l'horloge de l'émetteur |
+| `one-way estimate` | RTT mini / 2 + variation du délai (arrivée − envoi, moins le minimum de sa seconde). Suppose un chemin symétrique. |
+| `loss` | messages remis à la bibliothèque par l'émetteur − messages reçus |
+| `stalls` / `max gap` | écart entre deux arrivées plus long qu'une période + le budget : un à-coup visible à l'écran |
+| `jitter` | gigue RFC 3550, insensible à l'horloge |
+| `late ticks`, `backpressure drops` | l'émetteur a tenu sa cadence sans déborder |
+
+Verdicts : latence p99 sous `--scene-budget` (20 ms par défaut), perte sous `--scene-loss` (1 %), aucun *stall*, cadence
+tenue. Avec `--tcp` ou `--both`, le même test passe en TCP (ordonné, fiable) pour comparer : une perte y devient un
+à-coup.
+
+Une ligne par seconde (`rx`, plus grand écart, RTT moyen) permet de voir **quand** un incident arrive. La variation de
+délai est calculée par blocs d'une seconde : un ralentissement qui dure plus longtemps apparaît dans le RTT, pas dans la
+variation.
+
+### Réseau émulé sur une seule machine : `zephyr_netem`
+
+Pour essayer un lien lent, long ou qui perd des paquets sans quitter son PC (Windows n'a pas `tc netem`),
+`zephyr_netem` fait passer les datagrammes par deux tuyaux (un par sens) avec délai, débit limité, file d'attente finie
+(les paquets en trop sont perdus, comme sur un routeur), perte aléatoire et gigue :
+
+```
+zephyr_probe_server.exe --port 9100
+zephyr_netem.exe --listen 9200 --to 127.0.0.1:9100 --delay 6 --rate 150 --queue 256
+zephyr_probe.exe 127.0.0.1:9200 --udp --duration 2000 --loss 0
+```
+
+`--delay MS` est le délai dans chaque sens (RTT = le double), `--rate MBIT` le débit du goulot, `--queue KB` sa file,
+`--loss PCT` une perte aléatoire en plus, `--jitter MS` un délai aléatoire (peut réordonner). Un seul client à la fois.
+`--no-cc` (sonde et serveur) coupe le contrôle de congestion pour comparer. L'émulateur valide le comportement, pas un
+vrai réseau : le dernier mot revient au test réel.
 
 ## Options
 
@@ -169,6 +282,11 @@ zephyr_probe HOST:PORT [--tcp|--udp|--both] [--quick] [--duration MS] [--rtt N]
 | `--json FILE` | rapport machine complet (métriques + verdict par vérification) |
 | `--csv FILE` | ajoute une ligne par métrique au fichier CSV (en-tête créé au besoin) |
 | `--verbose` | affiche chaque flux au fil de l'eau |
+| `--punch` / `--stun HOST:PORT` / `--port N` | hole punching manuel (voir plus haut) |
+| `--scene` | test de synchronisation d'état (UDP seul, sauf `--tcp`/`--both`) |
+| `--scene-rate HZ` / `--scene-players N` | cadence (60) et joueurs par message (24, 40 o chacun) |
+| `--scene-duration S` | durée en secondes (30 ; 10 avec `--quick`) |
+| `--scene-budget MS` / `--scene-loss PCT` | seuils du verdict : latence aller simple (20) et perte (1) |
 
 ## Ce qui est testé
 

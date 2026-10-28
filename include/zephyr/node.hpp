@@ -69,6 +69,15 @@ struct NodeConfig {
     bool high_resolution_timers = true;
 
     double udp_loss_simulation = 0.0;
+
+    // Limits the reliable UDP packets in flight to a window that follows the path (slow start, then CUBIC; it shrinks
+    // on loss). Off: a fixed window of 256 packets, which caps the rate at 256 packets per round trip. Unreliable
+    // messages are not subject to it.
+    bool congestion_control = true;
+    // Spreads the packets the window allows over the round trip instead of sending them in bursts (needs
+    // congestion_control; inactive below 1 ms of round trip). Off by default: it helps a path with a shallow queue and
+    // costs throughput on long paths, see docs/OPTIMIZATION_PLAN_V2.md (F2).
+    bool pacing = false;
 };
 
 struct NodeStats {
@@ -91,6 +100,22 @@ struct NodeStats {
     // cipher suite; a TCP session at the first one.
     std::uint64_t decryption_failures = 0;
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
+    // Times the UDP congestion window was cut after losses (at most one per round trip and peer).
+    std::uint64_t congestion_events = 0;
+};
+
+// What a peer's reliable UDP path looks like right now (roadmap F3). Meant for adapting quality (frame rate, bitrate)
+// to the connection. All zero for a TCP peer, whose RTT and windows belong to the kernel. Values are 0 until measured.
+struct PeerStats {
+    std::chrono::microseconds rtt{};            // smoothed round trip
+    std::chrono::microseconds rtt_variation{};
+    std::chrono::microseconds latest_rtt{};
+    std::chrono::microseconds min_rtt{};        // lowest round trip of the last 10 s
+    double loss_rate = 0.0;                     // share of the last ~256 packets declared lost (0 to 1)
+    std::uint32_t congestion_window = 0;        // packets the path allows in flight
+    std::uint32_t packets_in_flight = 0;
+    std::uint64_t delivery_rate = 0;            // bytes per second acknowledged recently (0 while idle or unmeasured)
+    std::uint64_t congestion_events = 0;
 };
 
 struct ConnectOptions {
@@ -134,7 +159,7 @@ public:
                           std::uint8_t channel = 0);
     void flush();
 
-    std::size_t poll(std::size_t max_events = std::numeric_limits<std::size_t>::max());
+    std::size_t poll(std::size_t max_events = (std::numeric_limits<std::size_t>::max)());
 
     Result<Endpoint> discover_public_endpoint(const Endpoint& stun_server,
                                               std::chrono::milliseconds timeout = std::chrono::seconds(3));
@@ -144,6 +169,7 @@ public:
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle peer) const;
     Result<PublicKey> peer_identity(PeerHandle peer) const;
+    Result<PeerStats> peer_stats(PeerHandle peer) const;
     NodeStats stats() const;
 
 private:
