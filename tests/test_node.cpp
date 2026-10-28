@@ -19,7 +19,7 @@ struct Received {
 
 class Probe {
 public:
-    explicit Probe(Node& node) {
+    explicit Probe(Node& node) : node_(node) {
         node.on_peer_connected([this](PeerHandle peer) {
             std::lock_guard lock(mutex_);
             connected_.push_back(peer);
@@ -37,6 +37,8 @@ public:
             errors_.push_back(error);
         });
     }
+    // The callbacks capture this: stop the network thread before the members they use are destroyed.
+    ~Probe() { node_.stop(); }
 
     std::size_t connected() const {
         std::lock_guard lock(mutex_);
@@ -68,6 +70,7 @@ public:
     }
 
 private:
+    Node& node_;
     mutable std::mutex mutex_;
     std::vector<PeerHandle> connected_;
     std::vector<Error> disconnects_;

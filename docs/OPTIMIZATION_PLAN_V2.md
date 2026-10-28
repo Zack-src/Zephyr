@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4, A8 partly; see "Phase 1 progress"). E and later phases are proposed, not applied.
+Status: **phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4, A8 partly; see "Phase 1 progress"). E and later phases are proposed, not applied.
 
 Sources:
 
@@ -105,18 +105,18 @@ Risk: one lost packet loses several messages, and retransmission logic gets more
 
 ### C. Hand sends off to the I/O thread
 
-- [ ] **C1. `send()` copies into a pooled buffer and pushes onto a queue.**
+- [x] **C1. `send()` copies into a pooled buffer and pushes onto a queue.**
   - The queue is an MPSC queue, or one SPSC ring per producing thread.
   - The I/O thread is woken only when the queue goes from empty to non-empty.
   - Compression, framing, sealing and USO all move to the I/O thread.
-- [ ] **C2. A lighter wakeup.**
+- [x] **C2. A lighter wakeup.**
   - Replace the loopback wake socket with `PostQueuedCompletionStatus` (IOCP) on Windows and eventfd on Linux.
   - Spin for a short time before blocking.
-- [ ] **C3. Two send modes.**
+- [x] **C3. Two send modes.**
   - Queued, to protect the render thread.
   - Inline, for the lowest single-message latency, as today.
   - Choose a default per message size: inline below about 1 KiB, queued above.
-- [ ] **C4. Backpressure becomes asynchronous.**
+- [x] **C4. Backpressure becomes asynchronous.**
   - `WouldBlock` is reported from the queue budget.
   - Peer errors arrive as events.
 
@@ -387,9 +387,33 @@ A restricted form of B that keeps per-datagram reliability, so the ack and retra
 
 Measured (`zephyr_bench --quick --filter throughput`, two runs): reliable 40 B flood 223 K → 236–238 K msg/s (+6%), and the 18 K backpressure refusals of the flood are gone. The gain is small because the flood is now limited by the cost of the `send()` call on the caller (lock, copy, queue), not by datagrams; that cost belongs to C and D. The 2 M msg/s target of B needs C and D first, or a packet open at the sender (B1 to B3 in full).
 
+**Phase 3 progress, workstream C: hand sends off to the network thread** (Linux, loopback)
+
+- **C1.** `SendFlags::Queued` (or `NodeConfig::send_mode`): `send()` checks the peer, reserves budget, copies the message into a pooled buffer and pushes it on a queue; the network thread pops it and runs the same code as a direct send (compression, framing, sealing, syscalls, USO). The queue is a `std::deque` under a small mutex rather than a lock-free MPSC ring: the critical section is a pointer move, and `drain_mutex_` makes one thread at a time pop and process, which is what keeps the order. A lock-free ring is a possible later step if the mutex ever shows up in a profile. The loop drains at most 512 entries per pass and does not sleep while the queue is not empty.
+- **Order.** While anything is queued, a direct send is queued as well, so it cannot overtake an earlier queued message of the same thread. Once the queue is empty, direct sends are direct again.
+- **C2.** On Linux the wakeup is an `eventfd` (one `write(2)`, no socket pair, no loopback datagram), signalled only when the queue goes from empty to non-empty. Other platforms keep the loopback datagram. `NodeConfig::spin_before_sleep` (default 0, off) makes the loop poll with a zero timeout for that long before it sleeps. It is implemented and covered by a test, but not measured: it costs a core while idle, so it stays opt-in. IOCP on Windows is not done.
+- **C3.** `SendMode::Inline` (default, unchanged behaviour), `Queued`, `Auto` (inline below `queue_threshold` = 1 KiB, queued above), plus per-message `Queued` and `Inline` flags. The default stays `Inline` rather than the plan's "inline below 1 KiB, queued above": switching to `Auto` adds a thread hop to every large message, which is a latency regression for applications that did not ask for it.
+- **C4.** `WouldBlock` comes from the queue budget (`max_queued_bytes`, 16 MiB) and is immediate. `MessageTooLarge`, `PeerNotFound` and `PeerNotReady` are also returned at once. Errors found later by the network thread (peer gone, UDP backlog full) arrive as `on_error` events with the peer's endpoint.
+
+Measured (`zephyr_bench --quick --filter scene`, 240 FPS, two runs; send = time the render thread spends in `send_to` per frame; latency p50 = sender clock to receiver callback):
+
+| Case | Send cost, direct | Send cost, queued | Latency p50, direct | Latency p50, queued |
+|---|---|---|---|---|
+| UDP, 1 fragmented message, 1,000 objects | 176 / 49 µs | 18–21 µs | 289 / 88 µs | 112–132 µs |
+| UDP, 24 messages, 1,000 objects | 273 / 97 µs | 26 µs | 28 / 21 µs | 83–92 µs |
+| TCP, 1,000 objects | 33 / 47 µs | 18–20 µs | 79 / 77 µs | 97–105 µs |
+| UDP, 1 fragmented message, 100 objects | 72 / 12 µs | 4–5 µs | 177 / 43 µs | 71–97 µs |
+| UDP, 24 messages... 100 objects (`udp`) | 16 / 60 µs | 4–6 µs | 32 / 46 µs | 51–81 µs |
+
+The render thread cost is down by 2.5× to 10×, but the target of under 15 µs at 1,000 objects is not reached: what remains is the 32 KiB copy, the peer check under the node lock, and the pool. The end-to-end latency goes up by tens of microseconds, the thread hop the plan predicted (5–15 µs plus the cost of doing the work on one thread).
+
+Not done: D (the global recursive mutex still guards the peer check in `enqueue`). Not measured: the 40 B reliable flood with `Queued`.
+
+Tests: 56 (52 + 4: `queued_sends_keep_each_thread_in_order_on_both_transports`, `queued_sends_report_a_full_queue_and_reject_bad_requests_at_once`, `queued_sends_survive_disconnect_and_stop`, `auto_send_mode_keeps_order_between_inline_and_queued_messages`), all passing in Release, in Debug with ASan + UBSan (no leak report any more), and with ThreadSanitizer (`setarch -R`, needed on this kernel for TSan to start). TSan reports no race in library code; 3 reports remain in the test `scene_frame_larger_than_a_datagram_is_fragmented`, which reads a callback's state without a lock. The earlier `Probe` races and the 21-byte leak were test bugs (the probe was destroyed while the network thread still called it); `~Probe` now stops the node first.
+
 **Where to resume**
 
-0. Next: C1–C4 (hand sends to the I/O thread), which the B-lite result points to. Also phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
+0. Next: D1–D4 (remove the global mutex; `enqueue` still takes it for the peer check), then the 40 B flood with `Queued`. Also phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
 2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send, and take the lock once per received datagram instead of twice).
 3. Optional: K6 for UDP (see above).
@@ -416,7 +440,7 @@ Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitig
 
 After each phase:
 
-- run all tests (52 since phase 2 / B-lite) in Release and Debug;
+- run all tests (56 since phase 3 / C) in Release, in Debug with ASan + UBSan, and with TSan in Release and Debug;
 - run `zephyr_bench --repeat 3` against the previous phase;
 - run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
 

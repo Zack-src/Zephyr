@@ -212,6 +212,14 @@ struct Event {
     std::size_t size = 0;
 };
 
+struct QueuedSend {
+    PeerId peer{};
+    SendFlags flags = SendFlags::None;
+    std::uint8_t channel = 0;
+    PooledBuffer data;
+    std::size_t size = 0;
+};
+
 struct Callbacks {
     Node::PeerCallback connected;
     Node::DisconnectCallback disconnected;
@@ -303,6 +311,10 @@ public:
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options);
     void disconnect(PeerHandle handle);
     Result<void> send(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
+    Result<void> send_now(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
+    Result<void> enqueue(PeerHandle handle, std::span<const BufferView> parts, std::size_t total, SendFlags flags,
+                         std::uint8_t channel);
+    void drain_queue();
     std::size_t broadcast(std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
     void flush();
     std::size_t poll(std::size_t max_events);
@@ -438,6 +450,13 @@ private:
 
     mutable std::recursive_mutex mutex_;
     std::shared_mutex io_mutex_;
+    // Hand-off queue (C1). queue_mutex_ only guards the deque; drain_mutex_ makes one thread at a time pop and process,
+    // so entries are sent in the order they were queued. Lock order: drain_mutex_ before io_mutex_ and mutex_.
+    std::mutex queue_mutex_;
+    std::deque<QueuedSend> queue_;
+    std::mutex drain_mutex_;
+    std::atomic<std::size_t> queued_entries_{0};
+    std::atomic<std::size_t> queued_bytes_{0};
     std::mutex wake_mutex_;
     std::mutex lifecycle_mutex_;
     std::thread thread_;

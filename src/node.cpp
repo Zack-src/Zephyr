@@ -3,6 +3,11 @@
 
 #include "node_impl.hpp"
 
+#ifdef __linux__
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
+
 #ifdef _WIN32
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
@@ -197,6 +202,16 @@ Result<void> NodeImpl::start() {
         if (!bind_endpoint) return bind_endpoint.error();
         if (auto r = bind_sockets(bind_endpoint.value()); !r) return r;
 
+#ifdef __linux__
+        // An eventfd costs one write(2) to signal and no socket pair or loopback datagram.
+        const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd < 0) return Error::SocketFailure;
+        {
+            std::lock_guard wake_lock(wake_mutex_);
+            wake_socket_ = net::Socket(wake_fd);
+            wake_pending_ = false;
+        }
+#else
         auto wake = net::open_udp();
         if (!wake) return wake.error();
         if (auto r = net::set_nonblocking(wake.value()); !r) return r;
@@ -212,6 +227,7 @@ Result<void> NodeImpl::start() {
             wake_endpoint_.port = wake_port.value();
             wake_pending_ = false;
         }
+#endif
 
         running_ = true;
     }
@@ -234,8 +250,13 @@ void NodeImpl::stop() {
 void NodeImpl::wake() {
     std::lock_guard lock(wake_mutex_);
     if (!wake_socket_.valid() || wake_pending_.exchange(true)) return;
+#ifdef __linux__
+    const std::uint64_t one = 1;
+    [[maybe_unused]] const auto written = ::write(wake_socket_.get(), &one, sizeof(one));
+#else
     const Byte byte = 0;
     net::send_to(wake_socket_, &byte, 1, wake_endpoint_);
+#endif
 }
 
 // Serialized with wake(): otherwise a wake could set the flag, then lose its byte to this drain, and every later
@@ -243,14 +264,19 @@ void NodeImpl::wake() {
 void NodeImpl::drain_wake() {
     std::lock_guard lock(wake_mutex_);
     wake_pending_ = false;
+#ifdef __linux__
+    std::uint64_t counter = 0;
+    [[maybe_unused]] const auto bytes = ::read(wake_socket_.get(), &counter, sizeof(counter));
+#else
     std::array<Byte, 64> sink{};
     Endpoint from;
     while (net::recv_from(wake_socket_, sink.data(), sink.size(), from).status == net::IoStatus::Ok) {
     }
+#endif
 }
 
 int NodeImpl::poll_timeout(Clock::time_point now) const {
-    if (!deferred_.empty()) return 0;
+    if (!deferred_.empty() || queued_entries_.load(std::memory_order_relaxed) != 0) return 0;
     Clock::time_point next = now + 1s;
     const auto consider = [&](Clock::time_point at) { next = std::min(next, at); };
 
@@ -381,12 +407,23 @@ void NodeImpl::run() {
             timeout = poll_timeout(Clock::now());
         }
 
+        if (timeout > 0 && config_.spin_before_sleep.count() > 0) {
+            const auto until = Clock::now() + config_.spin_before_sleep;
+            while (Clock::now() < until) {
+                if (net::poll(fds.data(), fds.size(), 0) != 0) {
+                    timeout = 0;
+                    break;
+                }
+            }
+        }
+
         const auto polled = Clock::now();
         net::poll(fds.data(), fds.size(), timeout);
         const bool waited = timeout > 0 && Clock::now() - polled >= kPollWaited;
         if (!running_) break;
 
         if (fds[0].revents & POLLIN) drain_wake();
+        drain_queue();
         {
             std::lock_guard lock(mutex_);
             Scope scope(*this, loop_outbox_);
@@ -442,6 +479,12 @@ void NodeImpl::shutdown() {
     udp_peers_.clear();
     dead_.clear();
     deferred_.clear();
+    {
+        std::lock_guard queue_lock(queue_mutex_);
+        queue_.clear();
+        queued_entries_ = 0;
+        queued_bytes_ = 0;
+    }
     if (stun_) {
         stun_->promise.set_value(Error::NotRunning);
         stun_.reset();
@@ -692,6 +735,90 @@ Result<void> NodeImpl::send(PeerHandle handle, std::span<const BufferView> parts
                             std::uint8_t channel) {
     std::size_t total = 0;
     for (const BufferView part : parts) total += part.size();
+
+    bool queued = has_flag(flags, SendFlags::Queued);
+    if (!queued && !has_flag(flags, SendFlags::Inline)) {
+        queued = config_.send_mode == SendMode::Queued ||
+                 (config_.send_mode == SendMode::Auto && total >= config_.queue_threshold);
+    }
+    // While earlier messages wait in the queue, a direct send would overtake them.
+    if (queued || queued_entries_.load(std::memory_order_acquire) != 0) {
+        return enqueue(handle, parts, total, flags, channel);
+    }
+    return send_now(handle, parts, flags, channel);
+}
+
+Result<void> NodeImpl::enqueue(PeerHandle handle, std::span<const BufferView> parts, std::size_t total, SendFlags flags,
+                               std::uint8_t channel) {
+    if (total > config_.max_message_size) return Error::MessageTooLarge;
+    {
+        std::lock_guard lock(mutex_);
+        const Peer* peer = find_peer(handle.id);
+        if (peer == nullptr || peer->phase == Peer::Phase::Closing) return Error::PeerNotFound;
+        if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
+        ++stats_.messages_queued;
+    }
+    if (queued_bytes_.load(std::memory_order_relaxed) + total > config_.max_queued_bytes) return Error::WouldBlock;
+
+    QueuedSend item;
+    item.peer = handle.id;
+    item.flags = flags;
+    item.channel = channel;
+    item.size = total;
+    item.data = total <= datagram_pool_.block_size() ? datagram_pool_.acquire(total) : pool_.acquire(total);
+    std::size_t at = 0;
+    for (const BufferView part : parts) {
+        if (!part.empty()) std::memcpy(item.data.data() + at, part.data(), part.size());
+        at += part.size();
+    }
+
+    queued_bytes_.fetch_add(total, std::memory_order_relaxed);
+    bool was_empty = false;
+    {
+        std::lock_guard lock(queue_mutex_);
+        was_empty = queue_.empty();
+        queued_entries_.fetch_add(1, std::memory_order_release);
+        queue_.push_back(std::move(item));
+    }
+    if (was_empty) wake();
+    return {};
+}
+
+// Runs on the network thread, and on a thread calling flush(). The messages go through the same path as a direct send.
+void NodeImpl::drain_queue() {
+    if (queued_entries_.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard drain(drain_mutex_);
+    for (std::size_t budget = 0; budget < 512; ++budget) {
+        QueuedSend item;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (queue_.empty()) return;
+            item = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        const BufferView part(item.data.data(), item.size);
+        const auto result = send_now(PeerHandle{item.peer}, std::span<const BufferView>(&part, 1), item.flags,
+                                     item.channel);
+        queued_bytes_.fetch_sub(item.size, std::memory_order_relaxed);
+        queued_entries_.fetch_sub(1, std::memory_order_release);
+        if (!result) {
+            Event event;
+            event.kind = Event::Kind::Failed;
+            event.peer = PeerHandle{item.peer};
+            event.error = result.error();
+            {
+                std::lock_guard lock(mutex_);
+                if (const Peer* peer = find_peer(item.peer)) event.endpoint = peer->remote;
+            }
+            emit(std::move(event));
+        }
+    }
+}
+
+Result<void> NodeImpl::send_now(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags,
+                                std::uint8_t channel) {
+    std::size_t total = 0;
+    for (const BufferView part : parts) total += part.size();
     const MessageSource original(parts, total);
 
     // Compression runs outside the lock: only the decision to try and its outcome touch the peer.
@@ -755,6 +882,7 @@ std::size_t NodeImpl::broadcast(std::span<const BufferView> parts, SendFlags fla
 }
 
 void NodeImpl::flush() {
+    while (queued_entries_.load(std::memory_order_acquire) != 0 && running_) drain_queue();
     Outbox& box = local_outbox();
     {
         std::lock_guard lock(mutex_);

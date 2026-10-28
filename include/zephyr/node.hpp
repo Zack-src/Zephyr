@@ -26,6 +26,12 @@ class NodeImpl;
 #define ZEPHYR_DEFAULT_BIND_ADDRESS "0.0.0.0"
 #endif
 
+enum class SendMode : std::uint8_t {
+    Inline,  // the calling thread seals and sends (lowest latency for one message)
+    Queued,  // every send is handed to the network thread
+    Auto,    // inline below NodeConfig::queue_threshold bytes, queued above
+};
+
 struct NodeConfig {
     std::uint16_t port = 0;
     bool enable_compression = true;
@@ -46,6 +52,14 @@ struct NodeConfig {
     std::size_t buffer_size = 256 * 1024;
     std::size_t initial_buffers = 8;
     std::size_t max_send_queue_bytes = 64 * 1024 * 1024;
+    // Default for sends that do not pass SendFlags::Queued or SendFlags::Inline.
+    SendMode send_mode = SendMode::Inline;
+    std::size_t queue_threshold = 1024;
+    // Bytes waiting in the hand-off queue; past it send() returns WouldBlock.
+    std::size_t max_queued_bytes = 16 * 1024 * 1024;
+    // The network thread polls for this long before it sleeps, to catch a send or a packet without a wakeup (costs
+    // one core while idle). 0 turns it off.
+    std::chrono::microseconds spin_before_sleep{0};
     std::size_t max_pending_handshakes = 256;
 
     std::chrono::milliseconds handshake_timeout{10'000};
@@ -64,6 +78,7 @@ struct NodeStats {
     std::uint64_t offloaded_batches = 0;
     std::uint64_t acks_sent = 0;
     std::uint64_t acks_piggybacked = 0;
+    std::uint64_t messages_queued = 0;  // sends handed to the network thread
     std::uint64_t messages_packed = 0;  // small reliable messages added to a datagram already queued
     std::uint64_t acks_received = 0;
     std::uint64_t retransmissions = 0;

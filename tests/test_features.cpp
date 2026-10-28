@@ -537,3 +537,133 @@ ZTEST(small_reliable_messages_are_packed_and_stay_ordered_under_loss) {
         last[channel] = i;
     }
 }
+
+// Queued sends: the caller only copies; the network thread compresses, frames, seals and sends. Each thread's messages
+// keep their order even when it mixes queued, inline and deferred sends.
+ZTEST(queued_sends_keep_each_thread_in_order_on_both_transports) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        NodeConfig config;
+        config.udp_loss_simulation = transport == Transport::Udp ? 0.05 : 0.0;
+        Pair pair(config, config);
+        constexpr std::uint32_t threads = 4;
+        constexpr std::uint32_t count = 300;
+        const auto size_of = transport == Transport::Tcp ? tcp_size : udp_size;
+        const auto compressible_of = transport == Transport::Tcp ? tcp_compressible : udp_compressible;
+        Tally tally(threads);
+        pair.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+            tally.check(data, size_of, compressible_of);
+        });
+        ZCHECK(pair.open(transport));
+
+        std::atomic<std::uint32_t> failures{0};
+        std::vector<std::thread> senders;
+        for (std::uint32_t t = 0; t < threads; ++t) {
+            senders.emplace_back([&, t] {
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto message = tagged(t, i, size_of(i), compressible_of(i));
+                    SendFlags flags = transport == Transport::Udp ? SendFlags::Reliable : SendFlags::None;
+                    if (compressible_of(i)) flags |= SendFlags::Compress;
+                    flags |= std::array<SendFlags, 4>{SendFlags::Queued, SendFlags::Inline, SendFlags::Queued,
+                                                      SendFlags::Deferred}[i % 4];
+                    for (;;) {
+                        const auto sent = pair.client.send_to(pair.to_server, message, flags);
+                        if (sent) break;
+                        if (sent.error() != Error::WouldBlock) {
+                            ++failures;
+                            return;
+                        }
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        }
+        for (auto& sender : senders) sender.join();
+        pair.client.flush();
+        ZCHECK_EQ(failures.load(), 0u);
+        ZCHECK(ztest::wait_until([&] { return tally.received.load() == threads * count; }, std::chrono::seconds(60)));
+        {
+            std::lock_guard lock(tally.mutex);
+            ZCHECK(tally.ok);
+        }
+        ZCHECK(pair.client.stats().messages_queued > 0);
+    }
+}
+
+ZTEST(queued_sends_report_a_full_queue_and_reject_bad_requests_at_once) {
+    NodeConfig tight;
+    tight.max_queued_bytes = 1000;
+    Pair pair(tight, {});
+    ZCHECK(pair.open(Transport::Udp));
+
+    const std::vector<Byte> big(2000, 7);
+    ZCHECK(pair.client.send_to(pair.to_server, big, SendFlags::Queued).error() == Error::WouldBlock);
+    const std::vector<Byte> small(100, 7);
+    ZCHECK(pair.client.send_to(pair.to_server, small, SendFlags::Queued));
+    ZCHECK(pair.client.send_to(PeerHandle{PeerId{9999}}, small, SendFlags::Queued).error() == Error::PeerNotFound);
+
+    NodeConfig huge;
+    huge.max_message_size = 500;
+    Pair limited(huge, {});
+    ZCHECK(limited.open(Transport::Tcp));
+    ZCHECK(limited.client.send_to(limited.to_server, big, SendFlags::Queued).error() == Error::MessageTooLarge);
+}
+
+// The queue and a disconnect or stop race: nothing may crash or hang, and the sender keeps getting clean errors.
+ZTEST(queued_sends_survive_disconnect_and_stop) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        Pair pair;
+        std::atomic<std::uint32_t> errors{0};
+        pair.client.on_error([&](const Endpoint&, Error) { ++errors; });
+        ZCHECK(pair.open(transport));
+
+        std::atomic<bool> stop_senders{false};
+        std::vector<std::thread> senders;
+        for (std::uint32_t t = 0; t < 3; ++t) {
+            senders.emplace_back([&, t] {
+                std::uint32_t i = 0;
+                while (!stop_senders) {
+                    const auto message = tagged(t, i, 200 + (i % 7) * 100, false);
+                    ++i;
+                    (void)pair.client.send_to(pair.to_server, message, SendFlags::Queued);
+                }
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        pair.client.disconnect(pair.to_server);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        pair.client.stop();
+        stop_senders = true;
+        for (auto& sender : senders) sender.join();
+    }
+}
+
+// Auto mode sends small messages directly and large ones through the queue; a direct message must never overtake a
+// queued one sent earlier by the same thread.
+ZTEST(auto_send_mode_keeps_order_between_inline_and_queued_messages) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        NodeConfig config;
+        config.send_mode = SendMode::Auto;
+        config.queue_threshold = 300;
+        config.spin_before_sleep = std::chrono::microseconds(50);
+        Pair pair(config, {});
+        Inbox inbox;
+        inbox.attach(pair.server);
+        ZCHECK(pair.open(transport));
+
+        constexpr std::uint32_t kCount = 400;
+        const SendFlags flags = transport == Transport::Udp ? SendFlags::Reliable : SendFlags::None;
+        for (std::uint32_t i = 0; i < kCount; ++i) {
+            const auto message = numbered(i, i % 3 == 0 ? 900 : 40);  // 900 B is queued, 40 B is inline
+            while (pair.client.send_to(pair.to_server, message, flags).error() == Error::WouldBlock) {
+                std::this_thread::yield();
+            }
+        }
+        pair.client.flush();
+        ZCHECK(ztest::wait_until([&] { return inbox.size() == kCount; }, std::chrono::seconds(30)));
+        std::lock_guard lock(inbox.mutex);
+        for (std::uint32_t i = 0; i < kCount; ++i) {
+            ZCHECK(inbox.messages[i] == numbered(i, i % 3 == 0 ? 900 : 40));
+        }
+        ZCHECK(pair.client.stats().messages_queued >= kCount / 3);
+    }
+}

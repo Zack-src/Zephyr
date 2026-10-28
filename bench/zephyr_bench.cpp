@@ -836,6 +836,9 @@ const std::vector<Config>& feature_configs() {
         {"udp-frag", Transport::Udp, SendFlags::None, true, false},
         {"udp-frag+seq", Transport::Udp, SendFlags::Sequenced, true, false},
         {"udp-frag+deferred", Transport::Udp, SendFlags::Deferred, true, false},
+        {"udp-frag+queued", Transport::Udp, SendFlags::Queued, true, false},
+        {"tcp+queued", Transport::Tcp, SendFlags::Queued, false, false},
+        {"udp+queued", Transport::Udp, SendFlags::Queued, false, false},
         {"tcp+flush", Transport::Tcp, SendFlags::Deferred, false, true},
 #endif
     };
