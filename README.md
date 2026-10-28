@@ -92,10 +92,10 @@ Le message réassemblé vaut `[taille d'origine u32 si Compress]` suivi des donn
 Fiabilité UDP :
 
 - Les petits messages fiables ordonnés qui attendent dans la file (fenêtre pleine) sont regroupés dans un même datagramme quand ils sont consécutifs sur un canal (drapeau `kPacked`, `NodeStats::messages_packed`). Aucune latence ajoutée : un message qui peut partir tout de suite part tout de suite.
-- Détection de perte à la QUIC (RFC 9002) : un paquet est perdu s'il est en retard de 3 paquets sur le plus grand acquitté, ou s'il est derrière lui et plus vieux que 9/8 du RTT. Sinon, délai de sonde (PTO) = srtt + max(4·rttvar, 1 ms) + délai d'ack, initialisé par le handshake, avec backoff exponentiel. Plancher : `reliable_min_rto`, 1 ms par défaut. Les timers ont une précision de la microseconde sous Linux (`ppoll`) et de la milliseconde sous Windows (`WSAPoll`).
-- Réémission rapide quand 3 paquets plus récents sont acquittés.
-- Acks différés (1 ms ou tous les 16 paquets), immédiats en cas de trou, et joints aux données quand c'est possible.
-- Les minuteries de la boucle suivent la prochaine échéance réelle. Sous Windows, la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
+- Détection de perte à la QUIC (RFC 9002), sur l'ordre d'émission : un datagramme est perdu quand 3 datagrammes envoyés après lui sont acquittés, ou quand l'un d'eux l'est et qu'il est plus vieux que 9/8 du RTT (une minuterie de perte le réémet sans attendre l'ack suivant). Une réémission est jugée par rapport à ce qui a été envoyé après elle.
+- Sondes : si rien ne revient après le dernier envoi, une sonde de queue (`NodeStats::tail_probes`) réémet le dernier datagramme après 2·srtt + délai d'ack + 100 µs ; ensuite, délai de sonde (PTO) = srtt + max(4·rttvar, 1 ms) + délai d'ack, doublé à chaque expiration (plafond 2 s), et chaque sonde réémet aussi le datagramme envoyé le plus tôt. Plancher du PTO : `reliable_min_rto`, 1 ms par défaut. Une session dont un datagramme reste sans ack plus de `idle_timeout` est fermée (`Error::Timeout`).
+- Acks différés (250 µs ou tous les 16 paquets), immédiats en cas de trou ou de doublon mais regroupés : un seul ack par lot de datagrammes reçus (ou avant de livrer des messages), et joints aux données quand c'est possible.
+- Les minuteries de la boucle suivent la prochaine échéance réelle, en O(1) par pair (fenêtre en anneau, pas de parcours des paquets en vol). Un envoi fiable depuis un thread applicatif avance le réveil de la boucle si elle dort plus longtemps (timerfd sous Linux, réveil ordinaire ailleurs). Les timers ont une précision de la microseconde sous Linux (`ppoll`, marge du timer du thread réseau réduite à 1 µs) et de la milliseconde sous Windows (`WSAPoll`), où la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
 
 ## Exemples
 

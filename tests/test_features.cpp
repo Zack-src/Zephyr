@@ -2,14 +2,27 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "test.hpp"
 #include "zephyr/core/endian.hpp"
 #include "zephyr/crypto/cipher.hpp"
+#include "zephyr/pipeline/header.hpp"
 #include "zephyr/zephyr.hpp"
 
 using namespace zephyr;
@@ -823,3 +836,327 @@ ZTEST(queued_sends_and_queries_race_with_connect_and_disconnect) {
     ZCHECK(echoed.load() > 0);
     ZCHECK(server.stats().messages_queued > 0);
 }
+
+// Reliability under deterministic loss and reordering (workstream E). A relay on 127.0.0.1 sits between a client and a
+// server and decides the fate of each datagram from its kind and its rank, so a test can drop exactly the datagram it
+// is about. POSIX sockets only: these tests are not built on Windows.
+#ifndef _WIN32
+namespace {
+
+class Relay {
+public:
+    enum class Action { Forward, Drop, Hold };
+
+    struct Packet {
+        bool to_server = false;
+        PacketKind kind = PacketKind::Data;
+        std::uint8_t flags = 0;
+        // Rank among the reliable data datagrams, or the standalone acks, of the same direction; npos otherwise.
+        std::size_t reliable = std::string::npos;
+        std::size_t ack = std::string::npos;
+    };
+    using Rule = std::function<Action(const Packet&)>;
+
+    Relay(std::uint16_t server_port, Rule rule) : rule_(std::move(rule)) {
+        fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in local = address(0);
+        ::bind(fd_, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
+        socklen_t length = sizeof(local);
+        ::getsockname(fd_, reinterpret_cast<sockaddr*>(&local), &length);
+        port_ = ntohs(local.sin_port);
+        server_ = address(server_port);
+        thread_ = std::thread([this] { run(); });
+    }
+    ~Relay() {
+        stop_ = true;
+        thread_.join();
+        ::close(fd_);
+    }
+    Relay(const Relay&) = delete;
+    Relay& operator=(const Relay&) = delete;
+
+    std::uint16_t port() const noexcept { return port_; }
+    std::size_t dropped() const noexcept { return dropped_.load(); }
+
+private:
+    static sockaddr_in address(std::uint16_t port) {
+        sockaddr_in out{};
+        out.sin_family = AF_INET;
+        out.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        out.sin_port = htons(port);
+        return out;
+    }
+
+    void forward(const std::vector<Byte>& bytes, const sockaddr_in& to) {
+        ::sendto(fd_, bytes.data(), bytes.size(), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+    }
+
+    void run() {
+        std::array<std::size_t, 2> reliable{};
+        std::array<std::size_t, 2> acks{};
+        std::array<std::optional<std::vector<Byte>>, 2> held;
+        std::optional<sockaddr_in> client;
+        std::vector<Byte> buffer(65536);
+        while (!stop_) {
+            pollfd entry{fd_, POLLIN, 0};
+            if (::poll(&entry, 1, 10) <= 0) continue;
+            sockaddr_in from{};
+            socklen_t length = sizeof(from);
+            const auto got = ::recvfrom(fd_, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr*>(&from), &length);
+            if (got <= 0) continue;
+            const bool to_server = from.sin_port != server_.sin_port;
+            if (to_server) {
+                client = from;
+            } else if (!client) {
+                continue;
+            }
+            const std::size_t direction = to_server ? 0 : 1;
+            std::vector<Byte> bytes(buffer.begin(), buffer.begin() + got);
+
+            Packet packet;
+            packet.to_server = to_server;
+            if (const auto header = decode_header(BufferView(bytes.data(), bytes.size()))) {
+                packet.kind = header->kind;
+                packet.flags = header->flags;
+                if (header->kind == PacketKind::Data && (header->flags & header_flags::kReliable) != 0) {
+                    packet.reliable = reliable[direction]++;
+                } else if (header->kind == PacketKind::Ack) {
+                    packet.ack = acks[direction]++;
+                }
+            }
+            const sockaddr_in to = to_server ? server_ : *client;
+            switch (rule_(packet)) {
+                case Action::Drop:
+                    ++dropped_;
+                    continue;
+                case Action::Hold:
+                    if (held[direction]) forward(*held[direction], to);
+                    held[direction] = std::move(bytes);
+                    continue;
+                case Action::Forward:
+                    forward(bytes, to);
+                    if (held[direction]) {
+                        forward(*held[direction], to);
+                        held[direction].reset();
+                    }
+                    continue;
+            }
+        }
+    }
+
+    Rule rule_;
+    int fd_ = -1;
+    std::uint16_t port_ = 0;
+    sockaddr_in server_{};
+    std::atomic<bool> stop_{false};
+    std::atomic<std::size_t> dropped_{0};
+    std::thread thread_;
+};
+
+// A client connected to a server through a relay.
+struct RelayLink {
+    explicit RelayLink(Relay::Rule relay_rule, NodeConfig client_config = {}, NodeConfig server_config = {})
+        : rule(std::move(relay_rule)), client(client_config), server(server_config) {}
+    ~RelayLink() {
+        client.stop();
+        server.stop();
+    }
+
+    bool open() {
+        std::atomic<bool> client_ready{false};
+        std::atomic<bool> server_ready{false};
+        client.on_peer_connected([&](PeerHandle) { client_ready = true; });
+        server.on_peer_connected([&](PeerHandle) { server_ready = true; });
+        if (!server.start() || !client.start()) return false;
+        relay = std::make_unique<Relay>(server.port(), rule);
+        ConnectOptions options;
+        options.transport = Transport::Udp;
+        const auto handle = client.connect(loopback(relay->port()), options);
+        if (!handle) return false;
+        to_server = handle.value();
+        const bool ready = ztest::wait_until([&] { return client_ready && server_ready; }, std::chrono::seconds(20));
+        client.on_peer_connected(nullptr);
+        server.on_peer_connected(nullptr);
+        // Let both network threads settle into a long sleep, as between two frames of an application.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        return ready;
+    }
+
+    Relay::Rule rule;
+    std::unique_ptr<Relay> relay;
+    Node client;
+    Node server;
+    PeerHandle to_server;
+};
+
+bool in_order(Inbox& inbox, std::uint32_t count, std::size_t size) {
+    std::lock_guard lock(inbox.mutex);
+    if (inbox.messages.size() != count) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (inbox.messages[i] != numbered(i, size)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+ZTEST(udp_lost_last_datagram_of_a_burst_is_resent_by_a_tail_probe) {
+    RelayLink link([](const Relay::Packet& p) {
+        return p.to_server && p.reliable == 3 ? Relay::Action::Drop : Relay::Action::Forward;
+    });
+    Inbox inbox;
+    inbox.attach(link.server);
+    ZCHECK(link.open());
+
+    for (std::uint32_t i = 0; i < 4; ++i) ZCHECK(link.client.send_to(link.to_server, numbered(i, 100), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == 4; }));
+    ZCHECK(in_order(inbox, 4, 100));
+    ZCHECK_EQ(link.relay->dropped(), 1u);
+    // Nothing was sent after the lost datagram, so only a probe can resend it, and the first probe is a tail probe.
+    const NodeStats stats = link.client.stats();
+    ZCHECK(stats.tail_probes >= 1);
+    ZCHECK(stats.retransmissions >= 1);
+}
+
+ZTEST(udp_loss_is_repaired_when_the_sender_hears_nothing_after_a_burst) {
+    // The last datagram and the only ack of the burst are lost. The client's network thread fell asleep before the
+    // burst with nothing in flight, so its own probe timer is the only way out: the send must have armed it.
+    RelayLink link([](const Relay::Packet& p) {
+        if (p.to_server && p.reliable == 2) return Relay::Action::Drop;
+        if (!p.to_server && p.ack == 0) return Relay::Action::Drop;
+        return Relay::Action::Forward;
+    });
+    Inbox inbox;
+    inbox.attach(link.server);
+    ZCHECK(link.open());
+
+    const auto started = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0; i < 3; ++i) ZCHECK(link.client.send_to(link.to_server, numbered(i, 100), SendFlags::Reliable));
+    // Without the timer, the repair waits for the 5 s keepalive.
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == 3; }, std::chrono::seconds(3)));
+    ZCHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+    ZCHECK(in_order(inbox, 3, 100));
+    ZCHECK(link.client.stats().tail_probes >= 1);
+}
+
+ZTEST(udp_hole_is_repaired_by_loss_detection_without_a_probe) {
+    // Only one datagram follows the lost one, so the packet threshold (3) is not met: the time threshold must resend
+    // it, from the loss timer, without waiting for another ack.
+    RelayLink link([](const Relay::Packet& p) {
+        return p.to_server && p.reliable == 0 ? Relay::Action::Drop : Relay::Action::Forward;
+    });
+    Inbox inbox;
+    inbox.attach(link.server);
+    ZCHECK(link.open());
+
+    for (std::uint32_t i = 0; i < 2; ++i) ZCHECK(link.client.send_to(link.to_server, numbered(i, 100), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == 2; }));
+    ZCHECK(in_order(inbox, 2, 100));
+    ZCHECK(link.client.stats().fast_retransmissions >= 1);
+}
+
+ZTEST(udp_burst_behind_a_hole_is_acknowledged_once_per_receive_batch) {
+    // The server's network thread stalls in its first callback, so the burst that follows queues up in its socket and
+    // is read as one batch. The first datagram of the burst is lost: every other one is out of order and asks for an
+    // immediate ack, which used to mean one ack per datagram.
+    RelayLink link([](const Relay::Packet& p) {
+        return p.to_server && p.reliable == 1 ? Relay::Action::Drop : Relay::Action::Forward;
+    });
+    std::atomic<bool> stalled{false};
+    Inbox inbox;
+    link.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        if (!stalled.exchange(true)) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::lock_guard lock(inbox.mutex);
+        inbox.messages.emplace_back(data.begin(), data.end());
+    });
+    ZCHECK(link.open());
+
+    const std::uint64_t acks_before = link.server.stats().acks_sent;
+    ZCHECK(link.client.send_to(link.to_server, numbered(0, 100), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return stalled.load(); }));
+    constexpr std::uint32_t count = 65;
+    for (std::uint32_t i = 1; i < count; ++i) {
+        ZCHECK(link.client.send_to(link.to_server, numbered(i, 100), SendFlags::Reliable));
+    }
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == count; }));
+    ZCHECK(in_order(inbox, count, 100));
+    const std::uint64_t acks = link.server.stats().acks_sent - acks_before;
+    ZCHECK(acks >= 1);
+    ZCHECK(acks <= 16);
+}
+
+ZTEST(udp_reliable_delivery_survives_a_fixed_pattern_of_loss_and_reordering) {
+    // Every 11th reliable datagram to the server is dropped, every 7th is overtaken by the next one, and every 5th
+    // standalone ack back is dropped. Enough messages to wrap the window ring many times and fill the backlog.
+    RelayLink link([](const Relay::Packet& p) {
+        if (p.to_server && p.reliable != std::string::npos) {
+            if (p.reliable % 11 == 3) return Relay::Action::Drop;
+            if (p.reliable % 7 == 5) return Relay::Action::Hold;
+        }
+        if (!p.to_server && p.ack != std::string::npos && p.ack % 5 == 2) return Relay::Action::Drop;
+        return Relay::Action::Forward;
+    });
+    std::mutex mutex;
+    std::vector<std::uint32_t> ordered;
+    std::vector<std::uint32_t> unordered;
+    bool intact = true;
+    const auto size_of = [](std::uint32_t i) -> std::size_t { return i % 97 == 0 ? 3000 : 8 + (i * 37) % 300; };
+    link.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo info) {
+        std::lock_guard lock(mutex);
+        const std::uint32_t value = data.size() >= 4 ? load_le32(data.data()) : 0xFFFFFFFF;
+        const auto expected = numbered(value, size_of(value));
+        if (!std::equal(data.begin(), data.end(), expected.begin(), expected.end())) intact = false;
+        (info.channel == 2 ? ordered : unordered).push_back(value);
+    });
+    ZCHECK(link.open());
+
+    constexpr std::uint32_t count = 3000;
+    std::uint32_t sent_unordered = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const bool loose = i % 5 == 4;
+        const SendFlags flags = loose ? SendFlags::Reliable | SendFlags::Unordered : SendFlags::Reliable;
+        while (true) {
+            const auto result = link.client.send_to(link.to_server, numbered(i, size_of(i)), flags, loose ? 4 : 2);
+            if (result) break;
+            ZCHECK(result.error() == Error::WouldBlock);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (loose) ++sent_unordered;
+    }
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(mutex);
+        return ordered.size() + unordered.size() >= count;
+    }, std::chrono::seconds(30)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::lock_guard lock(mutex);
+    ZCHECK(intact);
+    ZCHECK_EQ(ordered.size() + unordered.size(), static_cast<std::size_t>(count));
+    ZCHECK_EQ(unordered.size(), static_cast<std::size_t>(sent_unordered));
+    for (std::size_t k = 1; k < ordered.size(); ++k) ZCHECK(ordered[k] > ordered[k - 1]);
+    std::set<std::uint32_t> loose(unordered.begin(), unordered.end());
+    ZCHECK_EQ(loose.size(), unordered.size());
+    ZCHECK(link.relay->dropped() > 0);
+}
+
+ZTEST(udp_sender_backs_off_and_times_out_when_nothing_comes_back) {
+    std::atomic<bool> blackhole{false};
+    NodeConfig client_config;
+    client_config.idle_timeout = std::chrono::milliseconds(1000);
+    RelayLink link([&](const Relay::Packet&) { return blackhole ? Relay::Action::Drop : Relay::Action::Forward; },
+                   client_config);
+    std::atomic<int> timeouts{0};
+    link.client.on_peer_disconnected([&](PeerHandle, Error error) {
+        if (error == Error::Timeout) ++timeouts;
+    });
+    ZCHECK(link.open());
+
+    blackhole = true;
+    ZCHECK(link.client.send_to(link.to_server, numbered(0, 100), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return timeouts.load() == 1; }, std::chrono::seconds(5)));
+    // Probe timeouts double: about 25 probes fit in one second, against one every millisecond without backoff.
+    const NodeStats stats = link.client.stats();
+    ZCHECK(stats.retransmissions >= 3);
+    ZCHECK(stats.retransmissions <= 60);
+    ZCHECK_EQ(stats.tail_probes, 1u);
+}
+#endif

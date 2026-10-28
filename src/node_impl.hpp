@@ -50,6 +50,8 @@ inline constexpr std::size_t kUdpReadBudget = 256;
 inline constexpr std::size_t kPipelineChunk = 8;
 inline constexpr std::size_t kDatagramPoolCache = kReliableBacklog + kReliableWindow + 1024;
 inline constexpr auto kAckDelay = 250us;
+// Added to 2 srtt + kAckDelay for the tail probe, to absorb scheduling jitter.
+inline constexpr auto kTailProbeSlack = 100us;
 inline constexpr auto kInitialRto = 200ms;
 inline constexpr auto kMaxRto = 1000ms;
 inline constexpr auto kAssemblyTimeout = 1000ms;
@@ -80,12 +82,63 @@ struct Datagram {
     std::uint16_t packed = 0;  // messages inside when flags has kPacked
 };
 
-struct Inflight {
+struct SentPacket {
+    static constexpr std::uint16_t kNone = 0xFFFF;
+
     Datagram datagram;
     Clock::time_point first_sent;
     Clock::time_point last_sent;
-    unsigned retries = 0;
-    unsigned timeouts = 0;
+    std::uint64_t order = 0;        // transmission number of the last send, counted per peer
+    std::uint64_t first_order = 0;  // transmission number of the first send
+    std::uint32_t sequence = 0;
+    std::uint16_t retries = 0;
+    std::uint16_t prev = kNone;
+    std::uint16_t next = kNone;
+    bool live = false;
+};
+
+// Reliable datagrams in flight. A ring indexed by sequence number (the window keeps every live sequence within
+// kReliableWindow of the oldest), whose live slots are also linked in transmission order: the list head is the
+// datagram sent longest ago, the tail the one sent last. Acks, loss detection and probes therefore touch only the
+// datagrams they act on, never the whole window.
+class SentWindow {
+public:
+    bool empty() const noexcept { return count_ == 0; }
+    std::size_t size() const noexcept { return count_; }
+    std::uint32_t oldest() const noexcept { return oldest_; }
+    std::uint32_t next() const noexcept { return next_; }
+    bool can_launch() const noexcept { return next_ - oldest_ < kReliableWindow; }
+
+    SentPacket* find(std::uint32_t sequence) noexcept {
+        if (sequence - oldest_ >= next_ - oldest_) return nullptr;
+        SentPacket& slot = (*slots_)[sequence % kReliableWindow];
+        return slot.live && slot.sequence == sequence ? &slot : nullptr;
+    }
+    SentPacket* head() noexcept { return at(head_); }
+    SentPacket* tail() noexcept { return at(tail_); }
+    const SentPacket* tail() const noexcept { return tail_ == SentPacket::kNone ? nullptr : &(*slots_)[tail_]; }
+    SentPacket* after(const SentPacket& packet) noexcept { return at(packet.next); }
+
+    // Takes the next sequence number; the caller must have checked can_launch().
+    SentPacket& launch(Datagram&& datagram);
+    // Moves a packet to the tail with a new transmission number, before it is sent (again).
+    void sent(SentPacket& packet, Clock::time_point now) noexcept;
+    void release(SentPacket& packet) noexcept;
+
+private:
+    static constexpr std::uint16_t index_of(std::uint32_t sequence) noexcept {
+        return static_cast<std::uint16_t>(sequence % kReliableWindow);
+    }
+    SentPacket* at(std::uint16_t index) noexcept { return index == SentPacket::kNone ? nullptr : &(*slots_)[index]; }
+    void unlink(SentPacket& packet) noexcept;
+
+    std::unique_ptr<std::array<SentPacket, kReliableWindow>> slots_;
+    std::uint32_t oldest_ = 0;
+    std::uint32_t next_ = 0;
+    std::uint64_t transmissions_ = 0;
+    std::size_t count_ = 0;
+    std::uint16_t head_ = SentPacket::kNone;
+    std::uint16_t tail_ = SentPacket::kNone;
 };
 
 struct Assembly {
@@ -109,18 +162,25 @@ struct ChannelRx {
 };
 
 struct Reliability {
-    std::uint32_t next_rseq = 0;
     std::array<std::uint32_t, 256> next_ordered{};
     std::array<std::uint32_t, 256> next_unordered{};
-    std::map<std::uint32_t, Inflight> inflight;
+    SentWindow sent;
     std::deque<Datagram> backlog;
-    std::uint32_t largest_acked = 0;
+    // Transmission number of the last-sent datagram that was acknowledged: loss detection compares send order, so a
+    // retransmission is judged against what was sent after it, as a new packet number would be in QUIC.
+    std::uint64_t largest_acked_order = 0;
     bool any_acked = false;
     bool has_rtt = false;
     Clock::duration srtt{};
     Clock::duration rttvar{};
     Clock::duration latest_rtt{};
     Clock::duration rto = kInitialRto;
+    // Loss timer: the earliest time a datagram behind the largest acknowledged one passes the time threshold.
+    bool loss_armed = false;
+    Clock::time_point loss_time;
+    // Probes sent since the last ack that acknowledged something: the first is a tail probe, the next ones wait for
+    // the full probe timeout, doubled each time.
+    unsigned probes = 0;
 
     std::uint32_t floor = 0;
     std::set<std::uint32_t> above;
@@ -128,6 +188,8 @@ struct Reliability {
     bool any_received = false;
     Clock::time_point largest_received_at;
     bool ack_pending = false;
+    // An ack is due now, and is sent once the current receive batch has been processed.
+    bool ack_now = false;
     unsigned unacked = 0;
     Clock::time_point ack_deadline;
     std::unordered_map<std::uint8_t, ChannelRx> channels;
@@ -234,6 +296,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> acks_received{0};
     std::atomic<std::uint64_t> retransmissions{0};
     std::atomic<std::uint64_t> fast_retransmissions{0};
+    std::atomic<std::uint64_t> tail_probes{0};
     std::atomic<std::uint64_t> messages_delivered{0};
 
     NodeStats load() const noexcept;
@@ -386,6 +449,8 @@ private:
     void drain_wake();
     // Microseconds until the next timer.
     int poll_timeout(Clock::time_point now) const;
+    // Under mutex_, from a thread other than the loop: makes the loop wake up by deadline if it sleeps longer.
+    void advance_wakeup(Clock::time_point deadline);
     bool on_loop_thread() const noexcept { return std::this_thread::get_id() == loop_thread_id_.load(); }
 
     void update_callbacks(const std::function<void(Callbacks&)>& change);
@@ -461,16 +526,20 @@ private:
     void drain_deferred();
     std::size_t write_ack_block(Peer& peer, Byte* out);
     void launch_reliable(Peer& peer, Datagram&& datagram, bool allow_ack);
-    void transmit_reliable(Peer& peer, Inflight& entry, bool allow_ack);
+    void transmit_reliable(Peer& peer, SentPacket& packet, bool allow_ack);
     bool can_launch(const Reliability& rel) const;
     bool try_pack(Reliability& rel, std::uint8_t channel, std::uint8_t flags, std::uint32_t cseq,
                   const MessageSource& source);
     void pump_backlog(Peer& peer);
     void send_ack(Peer& peer);
     void schedule_ack(Peer& peer, bool immediate);
+    void flush_acks();
     void update_rtt(Peer& peer, Clock::duration sample);
-    Clock::duration retransmit_timeout(const Peer& peer, const Inflight& entry) const;
-    void retransmit_due(Peer& peer, Clock::time_point now);
+    Clock::duration probe_delay(const Reliability& rel) const;
+    // Earliest timer of a UDP peer's reliability state (ack delay, loss timer, probe), or time_point::max().
+    Clock::time_point reliability_deadline(const Peer& peer) const;
+    void detect_losses(Peer& peer, Clock::time_point now);
+    void reliability_timers(Peer& peer, Clock::time_point now);
     void receive_fragment(Assembly& assembly, std::uint16_t index, std::uint16_t count, const Byte* chunk,
                           std::size_t size, std::uint8_t flags, std::uint8_t channel, std::uint64_t sequence);
     void expire_assemblies(Peer& peer, Clock::time_point now);
@@ -501,6 +570,10 @@ private:
     net::Socket udp_;
     net::Socket wake_socket_;
     Endpoint wake_endpoint_;
+    // Linux: a timerfd in the loop's poll set, armed by senders whose new deadline is earlier than loop_wake_at_, the
+    // time the loop planned to wake up (both under mutex_). Elsewhere such a sender wakes the loop instead.
+    net::Socket timer_socket_;
+    Clock::time_point loop_wake_at_{};
     net::SegmentedSender segmented_;
     std::uint64_t io_generation_ = 0;
 
@@ -519,6 +592,9 @@ private:
     std::array<Byte, 2048> udp_rx_{};
     std::array<Byte, 2048> udp_tx_{};
     UdpBatch batch_;
+    // Set by the loop thread while it processes a receive batch: acks due during it are sent once at its end.
+    bool rx_batch_ = false;
+    std::vector<PeerId> ack_now_;
     bool sending_deferred_ = false;
     std::vector<OutBatch> deferred_;
     std::optional<StunPending> stun_;
