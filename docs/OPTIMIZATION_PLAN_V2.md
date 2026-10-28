@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4, A8 partly; see "Phase 1 progress"). E and later phases are proposed, not applied.
+Status: **phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4 and A8; ARM64 AES not done; see "Phase 1 progress" and "Phase 1 progress, A8"). E and later phases are proposed, not applied.
 
 Sources:
 
@@ -73,7 +73,7 @@ Each item lists what to do, the expected gain, the risk, and how to check it.
 - [ ] **A5. Add `seal_batch()` / `open_batch()`** that skip per-call setup. Low priority: it mostly helps 32 B messages, about 50 → 20 ns.
 - [ ] **A6. Optional: AEGIS-128L as suite `0x03`.** It is the fastest cipher measured. It needs a 128-bit nonce, which means a wire change, and it is still a CFRG draft.
 - [ ] **A7. Later: a VAES/AVX-512 path.** Either from SymCrypt (MIT) or written with intrinsics. Estimated 130–160 ns at 1,400 B.
-- [~] **A8. Security requirements, all mandatory** (partly done, see "Phase 1 progress"):
+- [x] **A8. Security requirements, all mandatory** (done, see "Phase 1 progress, A8"; the rekey uses a 2^22 epoch, the integrity limit is RFC 9001's):
   - Nonce = 32 bits of zero, or a direction tag, followed by the 64-bit counter. Separate keys per direction.
   - Never reuse a counter. A retransmission gets a new counter.
   - When the counter wraps, rekey or close the session.
@@ -336,7 +336,8 @@ Done:
 - **A3.** CPUID check at run time (AES, PCLMULQDQ, SSSE3, SSE4.1); only the functions of `aes_gcm.cpp` carry `__attribute__((target(...)))`, no global `-maes`. There is no software fallback: without hardware AES, `supported_suites()` offers ChaCha20-Poly1305 only. ARM64 is not implemented yet (stubs, so ChaCha is used there).
 - **A4.** `CipherState::init` expands the key and the powers of H once per session. ChaCha still re-initializes its context per packet.
 - **A8, done:** nonce is 4 zero bytes + 64-bit counter, one key per direction, a retransmission gets a new counter; the tag is checked in constant time before any plaintext is written; no software AES.
-- **A8, not done:** rekeying (HKDF/BLAKE2b ratchet). Instead a session is closed (`Error::Closed`) once 2^32 packets were sealed under one key (`CipherState::exhausted`, checked in the maintenance pass). Counting failed decryptions toward an integrity limit is not done.
+- **A8, done since:** rekeying (BLAKE2b ratchet) and counting failed decryptions against the integrity limit; see "Phase 1 progress, A8" below. Until then a session was closed (`Error::Closed`) once 2^32 packets were sealed under one key.
+- **A3 on ARM64, not done:** `aes_gcm.cpp` has no ARMv8 Crypto Extensions path (no ARM64 hardware here to test it on), so ARM64 machines negotiate ChaCha20-Poly1305. To do: `vaeseq`/`vaesmcq` + `vmull_p64` GHASH, detected with `getauxval(AT_HWCAP) & HWCAP_AES` / `HWCAP_PMULL` on Linux and `PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE` on Windows, checked against the same OpenSSL vectors.
 
 Measured (*measured*, `zephyr_bench --quick`, single run each, same machine, loopback; noise is large, so read the order of magnitude):
 
@@ -356,6 +357,72 @@ Linux notes:
 - `bench/zephyr_bench.cpp` did not compile with GCC 13 (`-Werror=range-loop-construct`); fixed.
 - Tests and the benchmark now listen on `127.0.0.1` only (`ZEPHYR_DEFAULT_BIND_ADDRESS`, set by the Makefile for `tests/` and `bench/`). The library default stays `0.0.0.0`. The single-socket CCD pinning has no effect on this machine (one L3 domain).
 - Tests: 51 (46 + 5), all passing in Release, and in Debug with ASan + UBSan. LeakSanitizer reports 21 bytes in `Probe` (`tests/test_node.cpp`); the same report exists on the commit before this work.
+
+**Phase 1 progress, A8: key update and integrity limit** (Linux, i7-11390H, loopback only; protocol version 4)
+
+Design: **the key epoch is implied by the sequence number**, and each epoch's key comes from the previous one through a one-way ratchet.
+
+- Each direction's 64-bit sequence space is cut into epochs of 2^22 *sequence units*. Epoch *e* is sealed with K(e), and K(e+1) = BLAKE2b(key = K(e), `"zephyr/ku"` ‖ e+1 ‖ suite). K(0) is the handshake's directional key. The header does not change shape: the sequence is already in it, in the nonce, and in the associated data.
+- A frame takes `1 + length / 64 KiB` units, so one key protects at most about 2^22 frames and 2^38 bytes (2^22 × 64 KiB, plus one frame). That stays under the AES-GCM limits: RFC 9001's 2^23 packets, and about 2^-60 confidentiality advantage by draft-irtf-cfrg-aead-limits. Without the units, a TCP session of 16 MiB messages would put 2^46 bytes under one key. UDP datagrams always take one unit. ChaCha20-Poly1305 rekeys on the same schedule; it does not need it for its limits, but one rule for both suites is simpler and gives both forward secrecy within a session.
+- **Why not an explicit key-update message or a key-phase bit (QUIC)?** Both need a state machine: when the sender may update again (QUIC waits for an ack in the new phase), and how the receiver tells a late packet of the old phase from one of the next phase. A message can be lost, reordered or replayed. With the epoch implied by the authenticated sequence there is nothing to lose or forge, and both sides switch at the same packet without talking. The cost: the epoch length is a protocol constant, hence the version bump. A one-bit key phase would also not handle the byte limit on TCP, where the receiver must know the next sequence exactly; the units do.
+- **Sender.** The sequence is reserved under the node lock (K1) and the frame is sealed later, outside it, possibly by another thread. Each epoch's key is therefore an immutable, reference-counted `CipherState`. `SendKeys::next_sequence` ratchets when a frame starts a new epoch (one predictable branch per frame). A UDP batch captures the keys it needs (current, plus previous only when one of its frames is older) when it is closed, still under the lock that reserved its sequences; a TCP send captures the current key with its sequence. A key is wiped when the last holder drops it. The batch already took one reference count per batch (the peer), so this adds one more; nothing per datagram.
+- **Receiver UDP.** `ReceiveKeys` holds the current epoch's key, the next one (derived in advance), and the previous one. The previous key is kept only while the replay window can still accept one of its sequences, then wiped. With epochs at least as long as the window (512, enforced), a datagram the window accepts is never older than the previous epoch. The ratchet moves forward only when a packet of the next epoch authenticates; a packet two epochs ahead is refused without trying. So a forged "key update" (a packet claiming the next epoch) fails authentication and moves nothing, and the ratchet never goes back.
+- **Receiver TCP.** The sequence must equal the expected one, which now advances by the frame's units. A large frame can jump over whole epochs; the receiver derives the skipped keys on the way, which cannot be abused because the sequence was fixed in advance.
+- **Replay.** The window and the stream counter run over the global sequence, which never restarts, so anti-replay works across epochs unchanged. A packet from an old epoch is refused by the window before any key is tried. There is no negotiation in the rekey, so nothing to downgrade, and protocol 3 peers are refused by the header check.
+- **Wrap.** A session that reaches 2^62 units (centuries at any rate) is closed with `Error::Closed`, never wrapped.
+- **No lost or duplicated reliable messages.** A retransmission takes a new sequence, so it is sealed with whatever key is current. The reliability layer never sees the epoch change.
+- **Limitation.** A UDP receiver that loses a whole epoch in a row (2^22 consecutive datagrams) cannot open the next one. The session then stops receiving and ends at the idle timeout. On a real path that means minutes of total loss, after which the idle timeout (30 s by default) has already closed it.
+
+Failed decryptions:
+
+- `NodeStats::decryption_failures` counts received packets of established sessions that fail authentication: forged, corrupted, or for a key the session no longer holds. Packets refused by the replay window are not counted (no key was tried).
+- **Policy.** A TCP session is closed at the first failure, as before: a stream cannot lose a frame. A UDP session is closed with `Error::DecryptionFailed` once its count exceeds the integrity limit of its suite, over the session's lifetime and across all keys: 2^52 for AES-GCM and 2^36 for ChaCha20-Poly1305 (RFC 9001, section 6.6). Lower thresholds were rejected on purpose. A forged datagram only needs the peer's address and port, so a threshold of a few hundred would let an off-path attacker cut any session cheaply. Below the integrity limit, forgeries have negligible odds and are simply dropped. Rate limiting the opens is left out for the same reason: it would drop the legitimate packets too.
+
+Test hook: `zephyr::testing::set_rekey_shift()` and `set_integrity_limit()` in `zephyr/crypto/cipher.hpp`. They are process-wide, read when a session installs its keys, and only for tests: both ends must use the same epoch length, which holds in one process. Tests use epochs of 512 packets.
+
+Tests (12 new, in `tests/test_rekey.cpp`; 70 in all). The network tests run through a UDP relay on 127.0.0.1 that can drop, delay (reorder), record and inject datagrams.
+
+- Key schedule:
+  - both sides ratchet in step over 20 epochs;
+  - each epoch's key is distinct and deterministic;
+  - a packet sealed under the old key and claiming the next epoch is refused without moving the receiver;
+  - the previous key is kept exactly while the window needs it;
+  - a packet two epochs ahead is refused;
+  - a stream follows frames that skip epochs;
+  - keys captured before a ratchet still seal their epoch;
+  - integrity limits and the hook, and a protocol 3 header is refused.
+- `udp_rekey_under_loss_and_reordering_keeps_reliable_messages_in_order`: 6,000 reliable messages, 5% loss and reordering both ways, at least 11 key updates, order and content checked, no failed decryption.
+- `udp_rekey_with_reordering_loses_no_datagram_late_across_an_epoch`: 5,000 unreliable datagrams with reordering and no loss. All of them arrive, including the ones delayed past an epoch boundary (the relay counts them, more than 0), so the previous key works.
+- `tcp_rekey_keeps_order_with_frames_that_skip_whole_epochs`: small frames, 70 KiB, 1 MiB and one 36 MiB frame (577 units, jumps an epoch), in both directions.
+- `concurrent_senders_keep_their_order_across_rekeys_on_both_transports`: 4 threads mixing queued, inline and deferred sends, TCP and UDP with 5% loss. This is the sealing-outside-the-lock case, also run under TSan.
+- `replayed_and_forged_packets_after_rekey_are_rejected`. After 5 or more key updates:
+  - every recorded datagram is replayed: nothing is delivered and nothing is counted as failed;
+  - a forged next-epoch packet and an epoch-0 packet moved into the current epoch both fail, and are counted;
+  - the session goes on in order.
+- `udp_session_is_closed_past_the_integrity_limit`: with a limit of 8, eight forged datagrams leave the session up, and the ninth closes it with `DecryptionFailed`.
+
+Hot-path cost. The hot path gains one compare and branch per frame on each side (the epoch check), plus one reference-count increment per UDP batch or TCP message for the captured key. A ratchet costs one BLAKE2b and one AES key expansion per epoch.
+
+Measured with `zephyr_bench --quick --filter micro|rtt`: 6 passes of each binary, interleaved (3 with the old one first, 3 with the new one first), under the shared bench lock. Another agent was using the machine meanwhile (load average 3–4), so the medians spread by up to 1.5×. Even `raw-udp`, which runs identical code in both binaries, moved by 4–8% between them. The minimum is the uncontended run:
+
+| Metric | Before, min / median | After, min / median |
+|---|---|---|
+| seal 32 B, ChaCha20-Poly1305 | 389 / 637 ns | 370 / 574 ns |
+| seal 32 B, AES-256-GCM | 68 / 104 ns | 67 / 97 ns |
+| seal 1,400 B, AES-256-GCM | 435 / 660 ns | 423 / 699 ns |
+| raw UDP round trip 40 B (no Zephyr) | 6.8 / 9.8 µs | 6.9 / 10.6 µs |
+| UDP round trip 40 B, loop | 9.0 / 13.7 µs | 9.0 / 16.8 µs |
+| UDP reliable round trip 40 B, loop | 13.0 / 14.5 µs | 9.5 / 16.2 µs |
+| TCP round trip 40 B, app | 13.7 / 20.6 µs | 13.7 / 21.8 µs |
+| TCP round trip 1,200 B, loop | 15.6 / 20.0 µs | 12.2 / 24.6 µs |
+
+The minima are equal. The medians are higher by about as much as the raw socket baseline moved, so on this machine the two cannot be told apart. A cost below about 5% of a round trip cannot be ruled out. Rerun on a quiet machine before trusting the medians.
+
+Not done for A8:
+
+- A **UDP receiver that loses a whole epoch** in a row cannot catch up (see the limitation above). Deriving up to a few epochs ahead on a valid tag would fix it, at the cost of letting forged packets buy a few extra key derivations.
+- **ARM64 hardware AES** (see A3 above).
+- **Windows**: the test relay in `tests/test_rekey.cpp` uses Winsock under `_WIN32`, but it was only compiled and run on Linux.
 
 **Phase 1 progress, workstream E** (Linux, loopback, no wire change)
 

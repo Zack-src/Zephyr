@@ -243,6 +243,7 @@ Result<void> NodeImpl::stage_tcp(Peer& peer, const MessageSource& source, bool c
     out.frame = out.ticket->block->buffer.data() + out.ticket->begin;
     out.size = size;
     out.sequence = encode_sealed(peer, PacketKind::Data, compressed ? header_flags::kCompressed : 0, 0, out.frame, size);
+    out.keys = peer.tx.keys_for(out.sequence);
     out.peer = peer.shared_from_this();
     return {};
 }
@@ -252,10 +253,10 @@ void NodeImpl::finish_tcp(TcpSend& job, const MessageSource& source, SendFlags f
     Byte* body = job.frame + kHeaderSize;
     const BufferView header(job.frame, kHeaderSize);
     if (const auto single = source.contiguous(); single && single->data() != nullptr) {
-        peer.tx.seal(job.sequence, header, single->data(), job.size, body, body + job.size);
+        job.keys.seal(job.sequence, header, single->data(), job.size, body, body + job.size);
     } else {
         source.copy(0, job.size, body);
-        peer.tx.seal(job.sequence, header, body, job.size, body, body + job.size);
+        job.keys.seal(job.sequence, header, body, job.size, body, body + job.size);
     }
 
     std::lock_guard lock(mutex_);

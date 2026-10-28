@@ -84,6 +84,11 @@ struct NodeStats {
     std::uint64_t retransmissions = 0;
     std::uint64_t fast_retransmissions = 0;
     std::uint64_t messages_delivered = 0;
+    // Packets of established sessions that failed authentication (forged, corrupted, or for a key the session no
+    // longer holds). A UDP session is closed with Error::DecryptionFailed once they exceed the integrity limit of its
+    // cipher suite; a TCP session at the first one.
+    std::uint64_t decryption_failures = 0;
+    std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
 };
 
 struct ConnectOptions {
