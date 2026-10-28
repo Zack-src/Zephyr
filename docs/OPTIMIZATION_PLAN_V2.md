@@ -283,7 +283,7 @@ Small costs: `Clock::now` takes 17 ns, under 1% everywhere; `std::function` 1 ns
 - [x] **K5. Size the datagram pool to the backlog,** or keep tiny payloads inline in a slab ring. This removes the 28% of heap work and page faults on the application thread.
   - *Done:* the datagram pool caches up to backlog + window + 1,024 blocks.
 - [x] **K6. Seal straight from the user buffer into the TX frame, and decrypt straight into the event buffer.** About 3–4% on TCP.
-  - *Done for TCP,* in both directions, for uncompressed single-part messages.
+  - *Done for TCP,* in both directions, for uncompressed single-part messages. Not done for UDP: datagrams are still copied into the batch buffer before sealing, and reliable fragments are still reassembled by copy.
 - [x] **K7. Read the clock once per loop pass or per send call.** Under 1%.
   - *Done:* the clock is read once each time the lock is taken (`now_`).
 
@@ -311,6 +311,31 @@ Caveats:
 - Pitfall met during K1: once `wake()` no longer takes the node lock, `drain_wake()` must still be serialized with it (`wake_mutex_`). Otherwise a wakeup can be lost, and the loop sleeps until its 1 s poll timeout. This stalled TCP floods in about a third of the runs before it was fixed.
 - `zephyr_compare` has not been rerun yet.
 
+Behaviour changes visible to users (documented in the README):
+
+- `Deferred` on UDP now leaves sealing to the loop thread as well as the syscall. On TCP the caller still seals, and only the write is deferred.
+- `send()`, `send_to()` and `broadcast()` may be called from several threads at once. On TCP each thread's messages stay in order; `broadcast()` no longer holds the lock while sending to each peer.
+- Closing a TCP peer no longer resets its socket at once: the last queued frames are flushed (`final_flush`), and the socket closes when the `Peer` is destroyed.
+
+Tests: the suite now has 46 tests (43 + 3), all passing in Release and Debug. The new ones in `tests/test_features.cpp` cover concurrency: `tcp_concurrent_senders_keep_each_thread_in_order`, `udp_concurrent_reliable_senders_with_loss_and_echo` (5% loss, echo) and `disconnect_and_stop_while_threads_are_sending`.
+
+Locking model after phase 0 (also in the comment block of `src/node_impl.hpp`):
+
+- `mutex_` (recursive) guards protocol state only. Code holding it stages I/O into an `Outbox` through a `Scope`, and `execute()` seals and sends after the lock is released.
+- `io_mutex_` (shared) is held shared by other threads while they use the UDP socket, and exclusively by `shutdown()`; `io_generation_` drops batches staged before a shutdown.
+- `wake_mutex_` serializes `wake()` and `drain_wake()`.
+- Lock order: `io_mutex_` → `mutex_` → pools, events, wake.
+- The loop thread owns the receive state (rx buffers, window, reassembly) and is the only thread that reaps peers.
+
+**Where to resume**
+
+1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
+2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send, and take the lock once per received datagram instead of twice).
+3. Optional: K6 for UDP (see above).
+4. Then phase 1 (A1–A4, A8, E1–E5). The p99 under 1% loss has not improved yet; E is what addresses it.
+
+Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitignore`. The `--ccd` option of `zephyr_compare` (`bench/compare/main.cpp`) and the raw phase 0 CSVs therefore exist only on this machine and are not in the repository.
+
 ### Measurement protocol
 
 - [x] Pin threads to the same CCD (`SetThreadAffinityMask`, the same for every stack) in `zephyr_bench` and `zephyr_compare`. Otherwise the ±30% spread hides gains of that size.
@@ -330,7 +355,7 @@ Caveats:
 
 After each phase:
 
-- run all 43 tests in Release and Debug;
+- run all tests (46 since phase 0) in Release and Debug;
 - run `zephyr_bench --repeat 3` against the previous phase;
 - run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
 
