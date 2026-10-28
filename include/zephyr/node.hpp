@@ -51,7 +51,7 @@ struct NodeConfig {
     std::chrono::milliseconds handshake_timeout{10'000};
     std::chrono::milliseconds idle_timeout{30'000};
     std::chrono::milliseconds keepalive_interval{5'000};
-    std::chrono::milliseconds reliable_min_rto{5};
+    std::chrono::microseconds reliable_min_rto{1000};
     bool high_resolution_timers = true;
 
     double udp_loss_simulation = 0.0;

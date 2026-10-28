@@ -135,19 +135,19 @@ Risk: a large refactor. It should land after C, with the full test suite as the 
 
 ### E. QUIC-style loss detection and acknowledgments
 
-- [ ] **E1. Declare a packet lost on either condition:**
+- [x] **E1. Declare a packet lost on either condition:**
   - it is 3 or more packets behind the largest acknowledged packet;
   - it is older than `9/8 · max(srtt, latest_rtt)`.
 
   Drop the "since last send" condition.
-- [ ] **E2. PTO instead of a minimum RTO.**
+- [~] **E2. PTO instead of a minimum RTO.**
   - `PTO = srtt + max(4·rttvar, 1 ms) + peer_max_ack_delay`, doubling on each expiry.
   - On expiry, send a tail probe: the newest unacknowledged frame, or a PING.
   - Remove the 5 ms floor as the main recovery mechanism.
-- [ ] **E3. Faster acknowledgments.**
+- [~] **E3. Faster acknowledgments.**
   - The ack delay goes down to about 0.25 ms, or one ack every 2 packets.
   - Send one ack per receive batch, not a synchronous `send_ack` for each packet.
-- [ ] **E4. Precise timers.**
+- [~] **E4. Precise timers.**
   - A high-resolution waitable timer (`CreateWaitableTimerEx` with the `HIGH_RESOLUTION` flag) on Windows, timerfd on Linux.
   - A min-heap or timer wheel, instead of millisecond WSAPoll timeouts.
 - [ ] **E5. Stop scanning the whole in-flight `std::map`** on every ack and in every `poll_timeout`. Use a ring indexed by sequence number, plus a heap of deadlines.
@@ -357,9 +357,28 @@ Linux notes:
 - Tests and the benchmark now listen on `127.0.0.1` only (`ZEPHYR_DEFAULT_BIND_ADDRESS`, set by the Makefile for `tests/` and `bench/`). The library default stays `0.0.0.0`. The single-socket CCD pinning has no effect on this machine (one L3 domain).
 - Tests: 51 (46 + 5), all passing in Release, and in Debug with ASan + UBSan. LeakSanitizer reports 21 bytes in `Probe` (`tests/test_node.cpp`); the same report exists on the commit before this work.
 
+**Phase 1 progress, workstream E** (Linux, loopback, no wire change)
+
+- **E1 done.** `on_ack` marks a packet lost when it is 3 or more packets behind the largest acknowledged one, or behind it at all and older than `9/8 · max(srtt, latest_rtt)` (+50 µs). The "since last send" guard of `srtt·1.25 + 1 ms` is gone; a packet already resent waits for the time threshold again, so one ack cannot trigger it twice.
+- **E2 partly.** The timeout is now `srtt + max(4·rttvar, 1 ms) + ack delay` with the floor `reliable_min_rto` lowered from 5 ms to 1 ms (now a `std::chrono::microseconds`). Expired packets are still all resent; there is no dedicated tail probe or PING.
+- **E3 partly.** Ack delay 1 ms → 250 µs. Acks are still sent per received packet rather than once per receive batch (that comes with G3).
+- **E4 partly.** Timers are in microseconds: `net::poll` takes microseconds and uses `ppoll` on Linux. Windows still rounds up to the millisecond (`WSAPoll`); the high-resolution waitable timer is not done. No heap or timer wheel.
+- **E5 not done.** The in-flight `std::map` is still scanned on every ack and every `poll_timeout`.
+
+Measured (`zephyr_bench --quick --filter scene-loss`, 100 objects @ 240 FPS, three runs after, one run before; p99 is bimodal so read the range):
+
+| Metric | Before | After |
+|---|---|---|
+| udp-rel, 1% loss, p99 | 4.4 ms | 0.2–1.6 ms |
+| udp-rel, 5% loss, p99 | 8.4 ms | 1.7–3.3 ms |
+| udp-rel, 1% loss, late frames | 3.2% | 0.0% |
+| udp-rel, 5% loss, late frames | 11.3% | 0.2–0.9% |
+
+The 1.7 ms target at 1% loss is reached on this machine. The remaining tail comes from a lost last packet of a frame, which only the timeout can recover (about 1.3 ms).
+
 **Where to resume**
 
-0. Phase 1: E1–E5 (loss detection, PTO, faster acks, precise timers) are next; then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
+0. Phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
 2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send, and take the lock once per received datagram instead of twice).
 3. Optional: K6 for UDP (see above).

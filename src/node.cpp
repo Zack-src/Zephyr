@@ -272,8 +272,8 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
         if (!peer->unreliable.assemblies.empty()) consider(now + 250ms);
     }
 
-    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now).count();
-    return static_cast<int>(std::clamp<long long>(wait, 0, 1000));
+    const auto wait = std::chrono::ceil<std::chrono::microseconds>(next - now).count();
+    return static_cast<int>(std::clamp<long long>(wait, 0, 1'000'000));
 }
 
 void NodeImpl::emit(Event&& event) {

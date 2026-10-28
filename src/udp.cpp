@@ -485,6 +485,7 @@ void NodeImpl::pump_backlog(Peer& peer) {
 
 void NodeImpl::update_rtt(Peer& peer, Clock::duration sample) {
     Reliability& rel = peer.reliability;
+    rel.latest_rtt = sample;
     if (!rel.has_rtt) {
         rel.srtt = sample;
         rel.rttvar = sample / 2;
@@ -494,6 +495,7 @@ void NodeImpl::update_rtt(Peer& peer, Clock::duration sample) {
         rel.rttvar = (rel.rttvar * 3 + delta) / 4;
         rel.srtt = (rel.srtt * 7 + sample) / 8;
     }
+    // Probe timeout (RFC 9002): srtt + max(4 rttvar, 1 ms) + the peer's ack delay.
     const Clock::duration variance = std::max<Clock::duration>(1ms, rel.rttvar * 4);
     rel.rto = std::clamp<Clock::duration>(rel.srtt + variance + kAckDelay, config_.reliable_min_rto, kMaxRto);
 }
@@ -534,13 +536,18 @@ void NodeImpl::on_ack(Peer& peer, const Byte* block) {
         rel.largest_acked = largest;
     }
 
-    const Clock::duration guard = rel.has_rtt ? rel.srtt + rel.srtt / 4 + 1ms : kInitialRto;
+    // A packet is lost when it is behind the largest acknowledged one by 3 packets, or when it is behind it at all and
+    // older than 9/8 of the round trip (QUIC, RFC 9002). A packet that was already resent waits for the time threshold
+    // again, so one ack cannot trigger it twice.
+    const Clock::duration loss_delay =
+        rel.has_rtt ? std::max(rel.srtt, rel.latest_rtt) * 9 / 8 + 50us : 10ms;
     sending_deferred_ = false;
     for (auto& [sequence, entry] : rel.inflight) {
-        if (static_cast<std::int32_t>(rel.largest_acked - sequence) < static_cast<std::int32_t>(kFastRetransmitThreshold)) {
-            continue;
-        }
-        if (now - entry.last_sent < guard) continue;
+        const auto behind = static_cast<std::int32_t>(rel.largest_acked - sequence);
+        if (behind <= 0) continue;
+        const bool elapsed = now - entry.last_sent >= loss_delay;
+        const bool by_count = behind >= static_cast<std::int32_t>(kFastRetransmitThreshold);
+        if (!elapsed && !(by_count && entry.retries == 0)) continue;
         ++entry.retries;
         ++stats_.fast_retransmissions;
         transmit_reliable(peer, entry, false);

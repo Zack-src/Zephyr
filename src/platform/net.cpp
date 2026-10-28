@@ -350,11 +350,14 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
     return {IoStatus::Ok, sent};
 }
 
-int poll(PollFd* fds, std::size_t count, int timeout_ms) {
+int poll(PollFd* fds, std::size_t count, int timeout_us) {
 #ifdef _WIN32
-    return ::WSAPoll(fds, static_cast<ULONG>(count), timeout_ms);
+    return ::WSAPoll(fds, static_cast<ULONG>(count), (timeout_us + 999) / 1000);
 #else
-    return ::poll(fds, static_cast<nfds_t>(count), timeout_ms);
+    timespec limit{};
+    limit.tv_sec = timeout_us / 1000000;
+    limit.tv_nsec = static_cast<long>(timeout_us % 1000000) * 1000;
+    return ::ppoll(fds, static_cast<nfds_t>(count), &limit, nullptr);
 #endif
 }
 

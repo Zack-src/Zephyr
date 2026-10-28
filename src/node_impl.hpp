@@ -49,7 +49,7 @@ inline constexpr std::size_t kHandshakeMaxBody = 256;
 inline constexpr std::size_t kUdpReadBudget = 256;
 inline constexpr std::size_t kPipelineChunk = 8;
 inline constexpr std::size_t kDatagramPoolCache = kReliableBacklog + kReliableWindow + 1024;
-inline constexpr auto kAckDelay = 1ms;
+inline constexpr auto kAckDelay = 250us;
 inline constexpr auto kInitialRto = 200ms;
 inline constexpr auto kMaxRto = 1000ms;
 inline constexpr auto kAssemblyTimeout = 1000ms;
@@ -118,6 +118,7 @@ struct Reliability {
     bool has_rtt = false;
     Clock::duration srtt{};
     Clock::duration rttvar{};
+    Clock::duration latest_rtt{};
     Clock::duration rto = kInitialRto;
 
     std::uint32_t floor = 0;
@@ -344,6 +345,7 @@ private:
     void shutdown();
     void wake();
     void drain_wake();
+    // Microseconds until the next timer.
     int poll_timeout(Clock::time_point now) const;
     bool on_loop_thread() const noexcept { return std::this_thread::get_id() == loop_thread_id_.load(); }
 

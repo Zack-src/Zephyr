@@ -102,7 +102,8 @@ private:
     std::atomic<bool> offload_{true};
 };
 
-int poll(PollFd* fds, std::size_t count, int timeout_ms);
+// Timeout in microseconds. Linux waits with that precision (ppoll); WSAPoll only knows milliseconds, so it rounds up.
+int poll(PollFd* fds, std::size_t count, int timeout_us);
 PollFd make_poll(const Socket& socket, short events);
 
 }  // namespace zephyr::net
