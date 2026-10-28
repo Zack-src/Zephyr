@@ -132,6 +132,28 @@ zephyr_bench --compare bench/results/before.csv bench/results/after.csv
 
 Mesure les primitives (AEAD, LZ4, handshake), l'établissement de connexion, l'aller-retour (comparé aux sockets bruts), le débit, et la synchronisation d'une scène 3D (N objets × FPS, sous perte, bidirectionnelle). La référence est dans `bench/results/baseline.*`, l'analyse et le plan d'amélioration dans `docs/PERFORMANCE_PLAN.md`. `tests/test_scenario.cpp` illustre l'architecture cible : serveur de rendez-vous, puis échange direct entre pairs.
 
+## Test réel entre deux machines
+
+```
+zephyr_probe_server --port 9000 --name machine-distante          # sur la machine distante
+zephyr_probe 192.168.1.42:9000                                   # en local, 35 vérifications
+```
+
+`make probe` construit les deux binaires (`build/make/release/bin/`), ou `-DZEPHYR_BUILD_PROBES=ON` avec CMake. Sous
+Windows, CMake (MSVC) ou `make OS=Windows_NT probe` produisent les mêmes binaires en `.exe`, autonomes (seules les DLL
+système sont nécessaires). Le serveur écoute en TCP et en UDP sur le même port et journalise chaque étape ; le testeur
+se connecte, mesure la latence (p50/p90/p99), vérifie l'intégrité octet pour octet de 32 o à 4 Mio, mesure le débit
+montant et descendant, contrôle la compression LZ4, puis teste la fiabilité UDP sous perte simulée. Il termine par
+`PASS`/`FAIL`, un code de sortie `0`/`1`, et peut écrire un rapport `--json` ou `--csv`.
+
+```
+zephyr_probe HOST:PORT [--tcp|--udp|--both] [--quick] [--duration MS] [--rtt N] [--loss PCT]
+                       [--no-reverse] [--queued] [--expect-key HEX] [--seed HEX] [--json FILE] [--csv FILE]
+```
+
+Guide complet (déploiement, pare-feu et NAT, options, lecture des colonnes, sécurité, dépannage) :
+`docs/TEST_REEL.md`.
+
 ## Limites actuelles
 
 - IPv4 uniquement.

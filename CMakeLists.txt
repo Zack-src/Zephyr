@@ -11,6 +11,7 @@ endif()
 option(ZEPHYR_BUILD_TESTS "Build the test suite" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_EXAMPLES "Build the examples" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_BENCHMARKS "Build the benchmark" ${ZEPHYR_IS_TOP_LEVEL})
+option(ZEPHYR_BUILD_PROBES "Build the real-world test probe binaries" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
 option(ZEPHYR_INSTALL "Generate install rules" ${ZEPHYR_IS_TOP_LEVEL})
 
@@ -95,6 +96,10 @@ endif()
 
 if(ZEPHYR_BUILD_BENCHMARKS)
     add_subdirectory(bench)
+endif()
+
+if(ZEPHYR_BUILD_PROBES)
+    add_subdirectory(probe)
 endif()
 
 if(ZEPHYR_INSTALL)

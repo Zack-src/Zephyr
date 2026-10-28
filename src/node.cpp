@@ -12,7 +12,9 @@
 
 #ifdef _WIN32
 #include <timeapi.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "winmm.lib")
+#endif
 #endif
 
 namespace zephyr {

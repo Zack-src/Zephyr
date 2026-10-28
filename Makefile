@@ -17,7 +17,7 @@ endif
 
 ifeq ($(OS),Windows_NT)
     EXE     := .exe
-    SYSLIBS := -lws2_32 -lbcrypt -lwinmm
+    SYSLIBS := -lws2_32 -lbcrypt -lwinmm -static
 else
     EXE     :=
     SYSLIBS := -pthread
@@ -57,26 +57,33 @@ TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/
 EXAMPLE_CHAT    := examples/chat.cpp
 EXAMPLE_FILE    := examples/file_transfer.cpp
 BENCH_SOURCES   := bench/zephyr_bench.cpp
+PROBE_CLIENT    := probe/probe_client.cpp
+PROBE_SERVER    := probe/probe_server.cpp
 
 LIB_OBJECTS  := $(LIB_CXX_SOURCES:%.cpp=$(OBJ_DIR)/%.o) $(LIB_C_SOURCES:%.c=$(OBJ_DIR)/%.o)
 TEST_OBJECTS := $(TEST_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
 CHAT_OBJECTS := $(EXAMPLE_CHAT:%.cpp=$(OBJ_DIR)/%.o)
 FILE_OBJECTS := $(EXAMPLE_FILE:%.cpp=$(OBJ_DIR)/%.o)
 BENCH_OBJECTS := $(BENCH_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
+PROBE_CLIENT_OBJECTS := $(PROBE_CLIENT:%.cpp=$(OBJ_DIR)/%.o)
+PROBE_SERVER_OBJECTS := $(PROBE_SERVER:%.cpp=$(OBJ_DIR)/%.o)
 
 TEST_BIN := $(BIN_DIR)/zephyr_tests$(EXE)
 CHAT_BIN := $(BIN_DIR)/zephyr_chat$(EXE)
 FILE_BIN := $(BIN_DIR)/zephyr_filetransfer$(EXE)
 BENCH_BIN := $(BIN_DIR)/zephyr_bench$(EXE)
+PROBE_CLIENT_BIN := $(BIN_DIR)/zephyr_probe$(EXE)
+PROBE_SERVER_BIN := $(BIN_DIR)/zephyr_probe_server$(EXE)
 
-.PHONY: all lib tests examples bench benchmark test clean install
+.PHONY: all lib tests examples bench benchmark probe test clean install
 
-all: lib tests examples bench
+all: lib tests examples bench probe
 
 lib: $(LIB)
 tests: $(TEST_BIN)
 examples: $(CHAT_BIN) $(FILE_BIN)
 bench: $(BENCH_BIN)
+probe: $(PROBE_CLIENT_BIN) $(PROBE_SERVER_BIN)
 
 test: $(TEST_BIN)
 	$(TEST_BIN)
@@ -112,9 +119,21 @@ $(BENCH_BIN): $(BENCH_OBJECTS) $(LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) $(BENCH_OBJECTS) $(LIB) $(SYSLIBS) -o $@
 
+$(PROBE_CLIENT_BIN): $(PROBE_CLIENT_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(PROBE_CLIENT_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
+$(PROBE_SERVER_BIN): $(PROBE_SERVER_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(PROBE_SERVER_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
 $(OBJ_DIR)/bench/%.o: bench/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -Isrc -c $< -o $@
+
+$(OBJ_DIR)/probe/%.o: probe/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -c $< -o $@
 
 $(OBJ_DIR)/examples/%.o: examples/%.cpp
 	@mkdir -p $(dir $@)
@@ -132,4 +151,4 @@ install: $(LIB)
 clean:
 	rm -rf build/make
 
--include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d)
+-include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d) $(PROBE_CLIENT_OBJECTS:.o=.d) $(PROBE_SERVER_OBJECTS:.o=.d)
