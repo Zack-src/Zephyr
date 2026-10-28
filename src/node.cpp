@@ -90,6 +90,8 @@ NodeStats AtomicStats::load() const noexcept {
     out.retransmissions = get(retransmissions);
     out.fast_retransmissions = get(fast_retransmissions);
     out.messages_delivered = get(messages_delivered);
+    out.decryption_failures = get(decryption_failures);
+    out.key_updates = get(key_updates);
     return out;
 }
 
@@ -675,7 +677,7 @@ void NodeImpl::housekeeping(Clock::time_point now) {
             close_peer(*peer, Error::Timeout);
             continue;
         }
-        // No rekeying yet: a session that used up its packet budget under one key is closed rather than weakened.
+        // Keys are ratcheted every epoch; a session that reaches the end of its sequence space is closed, never wrapped.
         if (peer->tx.exhausted()) {
             close_peer(*peer, Error::Closed);
             continue;

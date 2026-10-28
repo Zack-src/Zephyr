@@ -326,7 +326,7 @@ ZTEST(cipher_suites_are_independent_and_chacha_is_always_available) {
     CipherState chacha;
     chacha.init(key, CipherSuite::ChaCha20Poly1305);
     ZCHECK(chacha.ready());
-    ZCHECK(!chacha.exhausted());
+    ZCHECK(chacha.epoch() == 0);
     if (!suite_available(CipherSuite::Aes256Gcm)) return;
 
     CipherState aes;

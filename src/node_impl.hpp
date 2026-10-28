@@ -170,10 +170,11 @@ struct Peer : std::enable_shared_from_this<Peer> {
 
     std::optional<Handshake> handshake;
     std::vector<Byte> handshake_packet;
-    CipherState tx;
-    CipherState rx;
+    SendKeys tx;
+    ReceiveKeys rx;
     ReplayWindow window;
     std::uint64_t rx_expected = 0;
+    std::uint64_t failed_opens = 0;  // packets that failed authentication, over the session (integrity limit)
 
     net::Socket socket;
     PooledBuffer rx_buffer;
@@ -235,6 +236,8 @@ struct AtomicStats {
     std::atomic<std::uint64_t> retransmissions{0};
     std::atomic<std::uint64_t> fast_retransmissions{0};
     std::atomic<std::uint64_t> messages_delivered{0};
+    std::atomic<std::uint64_t> decryption_failures{0};
+    std::atomic<std::uint64_t> key_updates{0};
 
     NodeStats load() const noexcept;
 };
@@ -264,6 +267,7 @@ struct StagedFrame {
 // the size of the first, so a chunk of them goes out in one segmentation-offload call.
 struct OutBatch {
     std::shared_ptr<Peer> peer;
+    SealKeys keys;  // captured under the lock, together with the frames' sequences
     Endpoint to;
     PooledBuffer buffer;
     std::size_t used = 0;
@@ -370,6 +374,7 @@ private:
 
     struct TcpSend {
         std::shared_ptr<Peer> peer;
+        SealKeys keys;
         TxTicket* ticket = nullptr;
         Byte* frame = nullptr;
         std::size_t size = 0;

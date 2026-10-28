@@ -92,7 +92,9 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
 }
 
 // Runs on the loop thread without the lock: keys, replay window and stream counter belong to that thread.
-// The body is opened in place, or into plain when given.
+// The body is opened in place, or into plain when given. The key is the one of the epoch the sequence falls in
+// (see ReceiveKeys): a replayed packet is refused by the window or the stream counter before any key is tried, and
+// the previous epoch's key is wiped as soon as the window no longer accepts any of its sequences.
 Opened NodeImpl::open_sealed(Peer& peer, const PacketHeader& header, Byte* frame, Byte* plain) {
     if (!peer.keys_ready || header.length < kTagSize) return Opened::Violation;
     const bool stream = peer.transport == Transport::Tcp;
@@ -104,14 +106,16 @@ Opened NodeImpl::open_sealed(Peer& peer, const PacketHeader& header, Byte* frame
     Byte* body = frame + kHeaderSize;
     const std::size_t size = header.length - kTagSize;
     if (!peer.rx.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
-                      plain != nullptr ? plain : body)) {
+                      plain != nullptr ? plain : body, stream)) {
         return Opened::Failed;
     }
 
     if (stream) {
-        ++peer.rx_expected;
+        peer.rx_expected += sequence_units(header.length);
+        peer.rx.retire(peer.rx_expected);
     } else {
         peer.window.commit(header.sequence);
+        peer.rx.retire(peer.window.lowest_acceptable());
     }
     return Opened::Ok;
 }
@@ -121,7 +125,12 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
     const bool stream = peer.transport == Transport::Tcp;
     if (opened == Opened::Violation) return violation(peer);
     if (opened == Opened::Failed) {
-        if (stream) close_peer(peer, Error::DecryptionFailed);
+        // A forged datagram costs an attacker nothing and may come from a spoofed address, so a UDP session is only
+        // closed past the integrity limit of its suite, where forgeries could start to succeed. A stream cannot lose
+        // a frame, so TCP closes at once.
+        bump(stats_.decryption_failures);
+        ++peer.failed_opens;
+        if (stream || peer.failed_opens > integrity_limit(peer.rx.suite())) close_peer(peer, Error::DecryptionFailed);
         return;
     }
 
@@ -434,7 +443,9 @@ std::uint64_t NodeImpl::encode_sealed(Peer& peer, PacketKind kind, std::uint8_t 
     header.flags = flags;
     header.channel = channel;
     header.length = static_cast<std::uint32_t>(body_size + kTagSize);
-    header.sequence = peer.tx.next_sequence();
+    const std::uint64_t epoch = peer.tx.epoch();
+    header.sequence = peer.tx.next_sequence(sequence_units(header.length));
+    if (peer.tx.epoch() != epoch) [[unlikely]] bump(stats_.key_updates, peer.tx.epoch() - epoch);
     encode_header(header, frame);
     peer.last_tx = now_;
     return header.sequence;

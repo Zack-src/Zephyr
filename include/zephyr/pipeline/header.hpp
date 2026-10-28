@@ -9,7 +9,7 @@
 namespace zephyr {
 
 inline constexpr std::uint16_t kMagic = 0x5A50;
-inline constexpr std::uint8_t kProtocolVersion = 3;
+inline constexpr std::uint8_t kProtocolVersion = 4;
 inline constexpr std::size_t kHeaderSize = 18;
 
 enum class PacketKind : std::uint8_t {

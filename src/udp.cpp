@@ -229,6 +229,7 @@ void NodeImpl::reset_batch() noexcept {
     batch_.deferred = false;
     batch_.sealed_short = false;
     batch_.out.peer.reset();
+    batch_.out.keys = {};
     batch_.out.used = 0;
     batch_.out.segment = 0;
     batch_.out.count = 0;
@@ -241,6 +242,12 @@ void NodeImpl::batch_flush() {
         return;
     }
     batch_.out.peer = batch_.peer->shared_from_this();
+    // Still under the lock that reserved the sequences: the frames are the peer's latest, within two epochs.
+    if (batch_.peer->tx.ready()) {
+        std::size_t first = 0;
+        while (first + 1 < batch_.out.count && !batch_.out.frames[first].seal) ++first;
+        batch_.out.keys = batch_.peer->tx.keys_for(batch_.out.frames[first].sequence);
+    }
     batch_.out.to = batch_.peer->remote;
     batch_.out.generation = io_generation_;
     account(batch_.out);
@@ -281,7 +288,7 @@ void NodeImpl::account(OutBatch& batch) {
 // sealed, so the receiver starts opening the first ones while the rest are still being sealed.
 void NodeImpl::transmit(OutBatch& batch) {
     Byte* base = batch.buffer.data();
-    const CipherState& cipher = batch.peer->tx;
+    const SealKeys& cipher = batch.keys;
     for (std::size_t first = 0; first < batch.count; first += kPipelineChunk) {
         const std::size_t last = std::min(batch.count, first + kPipelineChunk);
         for (std::size_t i = first; i < last; ++i) {

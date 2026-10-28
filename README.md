@@ -68,7 +68,11 @@ node.send_to(peer.value(), payload, zephyr::SendFlags::Compress | zephyr::SendFl
 
 ### Sécurité
 
-Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée à chaque démarrage). Le handshake échange des clés X25519 éphémères signées par les identités (transcript complet signé), dérive deux clés directionnelles via BLAKE2b, puis tout le trafic passe en AEAD (nonce de 96 bits construit à partir du compteur de paquets) avec l'en-tête comme donnée associée. La suite est négociée : l'initiateur offre un masque de suites, le répondeur choisit la plus forte en commun, et offre et choix sont signés et mêlés aux clés (pas de downgrade possible). AES-256-GCM (AES-NI + PCLMULQDQ, détectés à l'exécution, jamais émulés en logiciel) est utilisé quand les deux côtés ont l'AES matériel, sinon ChaCha20-Poly1305. `NodeConfig::enable_aes_gcm = false` force ChaCha20-Poly1305. Une session AES-GCM est fermée après 2^32 paquets (pas encore de rekeying). Compteurs stricts sur TCP, fenêtre anti-rejeu de 512 paquets sur UDP.
+Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée à chaque démarrage). Le handshake échange des clés X25519 éphémères signées par les identités (transcript complet signé), dérive deux clés directionnelles via BLAKE2b, puis tout le trafic passe en AEAD (nonce de 96 bits construit à partir du compteur de paquets) avec l'en-tête comme donnée associée. La suite est négociée : l'initiateur offre un masque de suites, le répondeur choisit la plus forte en commun, et offre et choix sont signés et mêlés aux clés (pas de downgrade possible). AES-256-GCM (AES-NI + PCLMULQDQ, détectés à l'exécution, jamais émulés en logiciel) est utilisé quand les deux côtés ont l'AES matériel, sinon ChaCha20-Poly1305. `NodeConfig::enable_aes_gcm = false` force ChaCha20-Poly1305. Compteurs stricts sur TCP, fenêtre anti-rejeu de 512 paquets sur UDP.
+
+Rekeying : l'espace des numéros de séquence de chaque sens est découpé en époques de 2^22 unités (une trame compte `1 + longueur / 64 Kio` unités), et chaque époque a sa propre clé, dérivée de la précédente par un cliquet à sens unique (`K(e+1) = BLAKE2b(clé = K(e), "zephyr/ku" ‖ e+1 ‖ suite)`). L'époque d'un paquet se déduit de son numéro de séquence, déjà authentifié : aucun message de mise à jour n'existe, donc rien à perdre, à rejouer ou à falsifier. Une clé protège au plus ~2^22 paquets et ~2^38 octets, sous les limites d'AES-GCM (RFC 9001). Le récepteur UDP garde la clé de l'époque précédente tant que la fenêtre anti-rejeu peut encore accepter un de ses paquets (paquets en retard), puis l'efface ; il ne passe à l'époque suivante que sur un paquet authentifié. `NodeStats::key_updates` compte les changements de clé d'envoi.
+
+Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decryption_failures`). Une session TCP est fermée au premier (`Error::DecryptionFailed`) ; une session UDP l'est au-delà de la limite d'intégrité de sa suite (RFC 9001 : 2^52 pour AES-GCM, 2^36 pour ChaCha20-Poly1305), pas avant, pour qu'un tiers qui usurpe l'adresse du pair ne puisse pas couper la session avec quelques paquets forgés. Une session qui atteindrait 2^62 unités de séquence est fermée plutôt que de reboucler.
 
 - `SecurityLevel::Standard` : accepte tout pair authentifié cryptographiquement.
 - `SecurityLevel::Strict` : n'accepte que `trusted_peers`, ou ce que valide `on_authenticate`. Sans liste ni callback, tout est refusé.
@@ -76,7 +80,7 @@ Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée �
 
 ### Format de trame
 
-Version 3 du protocole, incompatible avec les versions précédentes (le handshake porte la négociation de suite).
+Version 4 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP). L'en-tête ne change pas de forme.
 
 `magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag AEAD (16).
 
