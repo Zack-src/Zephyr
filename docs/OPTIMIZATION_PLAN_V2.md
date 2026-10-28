@@ -1,0 +1,360 @@
+# Zephyr optimization plan v2 and feature roadmap
+
+Status: **proposed, not applied**. Nothing in the library has been changed for this plan.
+
+Sources:
+
+- the comparison in `docs/COMPARISON.md` (`bench/results/compare/median.csv`);
+- four analyses: AEAD speed, msquic and ENet internals, a profile of Zephyr's hot paths (section J), and a feature gap review.
+
+Every gain below is an **estimate** unless it is marked *measured*.
+
+## 1. Goal and limits
+
+The goal is to beat ENet, QUIC (msquic), WebRTC and TCP + TLS on every metric of `zephyr_compare`, while keeping encryption and mutual authentication on by default.
+
+Limits to keep in mind:
+
+- **ENet encrypts nothing.** Where its cost is just a syscall plus a copy, as in the 40 B unreliable round trip (20.5 µs, against 21.0 µs for Zephyr), Zephyr can at best tie. With AES-GCM at about 50 ns per small message, a tie is realistic.
+- **Loopback figures are dominated by the OS.** Below about 20 µs round trip, the cost is mostly `sendto`, `poll` and thread wakeups. Further gains come from batching and avoiding wakeups, not from protocol logic.
+- **The 1,000-object frame target is QUIC's 104 µs.** The analyses project 100–140 µs after workstreams A to D. Going clearly below needs receive batching (G) and zero-copy (H) as well.
+
+## 2. Why the others are faster
+
+| Metric where Zephyr loses | Best | Zephyr | Main cause | Workstream |
+|---|---|---|---|---|
+| Scene, 1,000 objects, p50 | QUIC 104 µs | 272 µs | Each of the 24 datagrams is sealed and opened with scalar ChaCha20-Poly1305: about 89 µs to seal (*measured*), the same again to open, plus one syscall per datagram. | A, B, D |
+| Bulk, 64 KiB reliable | QUIC 475 MiB/s | 167 MiB/s | Two causes. The cipher caps every Zephyr path at about 400 MiB/s: TCP spends 94% of its time in the AEAD (*measured*). UDP stays well below that cap because of per-datagram costs: copies, the lock, one syscall per datagram, acks. | A, B, D, G, H |
+| Reliable 40 B throughput | QUIC 3.6 M/s | 208 K/s | One datagram, one AEAD and one syscall per message. QUIC packs about 29 messages into each packet. | B |
+| Send cost on the caller, 1,000 objects | QUIC 18 µs | 169 µs | The caller does compression, framing, sealing and the syscall itself. msquic only queues the data. | C, D |
+| Reliable, 1% loss, p99 | QUIC 1.7 ms | 4.3 ms | Fast retransmit requires `srtt·1.25 + 1 ms` since the last send, so at 240 FPS it practically never triggers. Recovery then waits for the 5 ms minimum RTO, rounded to WSAPoll's millisecond timeout. | E |
+| Scene, 100 objects | ENet 41 µs | 53 µs | Locks (4 per message), 3 copies, and the cipher's fixed cost of about 264 ns per message (*measured*). | A, C, D, H |
+| Unreliable 5% loss, p99 | ENet 90 µs | 111 µs | Same causes as the row above. | A, D |
+| Connection | ENet 912 µs | 983 µs | Handshake round trips and the cost of the signatures. ENet has no cryptography to do. | I |
+
+**Correction to `docs/COMPARISON.md`:** it said AES-NI explains the gap with TLS. That is wrong.
+
+- Mbed TLS AES-GCM measured 2.2 ns/B, the same as Monocypher (*measured*). That is why Zephyr TCP and TLS are level, at 372 and 357 MiB/s.
+- QUIC uses a fast AES-GCM, so the cipher does explain the gap with QUIC.
+- Zephyr UDP also loses to per-datagram costs.
+
+## 3. Workstreams
+
+Each item lists what to do, the expected gain, the risk, and how to check it.
+
+### A. Fast AEAD with cipher suite negotiation
+
+| Cipher | Seal 32 B | Seal 1,400 B | Bulk |
+|---|---|---|---|
+| Monocypher ChaCha20-Poly1305 (today) | 401 ns | 3,403 ns | 420 MiB/s |
+| libsodium AES-256-GCM, state cached | 51 ns | 287 ns | 6,055 MiB/s |
+| libsodium AEGIS-128L | 42 ns | 200 ns | 8,238 MiB/s |
+| BCrypt AES-128-GCM | 103 ns | 212 ns | 14,170 MiB/s |
+
+*Measured* in a standalone benchmark on the 7900X3D, sealing only.
+
+- [ ] **A1. Negotiate a cipher suite in the handshake.**
+  - `0x01`: ChaCha20-Poly1305. Always available, and the fallback.
+  - `0x02`: AES-256-GCM, offered only when the CPU has hardware AES.
+  - Each side sends an ordered list. The chosen suite is the first entry of the initiator's list that the responder supports.
+  - Mix the chosen id into the signed transcript so it cannot be downgraded.
+  - The protocol version goes up to 3.
+- [ ] **A2. Vendor libsodium 1.0.20's AES-GCM code** (ISC licence, C intrinsics, builds with MSVC):
+  - `aead_aes256gcm_aesni.c` for x86-64, and `aead_aes256gcm_armcrypto.c` for ARM64;
+  - replace sodium's internal helpers with Zephyr's own;
+  - do not use Mbed TLS GCM, which is no faster than what Zephyr has today.
+- [ ] **A3. Detect CPU features at runtime.**
+  - x86: CPUID for AES and PCLMUL; VAES and VPCLMULQDQ, confirmed with XGETBV.
+  - ARM64: `IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)` on Windows; `getauxval(AT_HWCAP) & HWCAP_AES` on Linux.
+  - With GCC and Clang, mark only the relevant functions with `__attribute__((target("aes,pclmul,ssse3")))`. Never pass `-maes` globally.
+- [ ] **A4. Prepare cipher state once per session.**
+  - Expand the AES key and precompute the powers of H in `CipherState::init`, and wipe them in the destructor. Gain: about 50 ns per message (*measured*).
+  - For ChaCha, stop copying and re-initializing the context for every packet.
+- [ ] **A5. Add `seal_batch()` / `open_batch()`** that skip per-call setup. Low priority: it mostly helps 32 B messages, about 50 → 20 ns.
+- [ ] **A6. Optional: AEGIS-128L as suite `0x03`.** It is the fastest cipher measured. It needs a 128-bit nonce, which means a wire change, and it is still a CFRG draft.
+- [ ] **A7. Later: a VAES/AVX-512 path.** Either from SymCrypt (MIT) or written with intrinsics. Estimated 130–160 ns at 1,400 B.
+- [ ] **A8. Security requirements, all mandatory:**
+  - Nonce = 32 bits of zero, or a direction tag, followed by the 64-bit counter. Separate keys per direction.
+  - Never reuse a counter. A retransmission gets a new counter.
+  - When the counter wraps, rekey or close the session.
+  - Rekey with an HKDF/BLAKE2b ratchet before 2^23 packets on AES-GCM (RFC 9001 limit). At 100 K packets per second, that is reached in about 84 s.
+  - Count failed decryptions, and close the session past the integrity limit.
+  - Never fall back to software AES or table-based GHASH. Without hardware AES, use ChaCha20.
+  - Check the tag in constant time before releasing any plaintext.
+
+Expected gain: the 1,200 B round trip goes from 34 to about 22 µs, and sealing a 32 KiB frame from 89 to about 7 µs (*measured* for sealing alone). The 1,000-object frame should drop to about 110–130 µs.
+
+### B. Pack several messages into each datagram
+
+- [ ] **B1. New packet format.**
+  - A packet is the header followed by one AEAD over a list of frames.
+  - A frame is `type, channel, flags, varint length, [rseq/cseq], payload`.
+  - ACK becomes a frame type too.
+- [ ] **B2. Reliability per packet number** instead of per datagram.
+  - A ring of sent packets records which frames each packet carried.
+  - Lost frames go back into the queue and are sent again inside new packets. Old datagrams are never resent as-is.
+- [ ] **B3. One open packet per peer.**
+  - It closes when it reaches the MTU, on `flush()` or on a new `end_frame()`, or at the end of `send()`.
+  - Closing at the end of `send()` keeps today's latency as the default. `Deferred` keeps the packet open.
+- [ ] **B4. Fragments fill the MTU.** Fragments of a large message share packets with small messages.
+- [ ] **B5. PMTU discovery.** Start at 1,200 B and probe up to the path MTU, with 1,472 B the maximum on IPv4 Ethernet.
+
+Expected gain: 40 B reliable throughput from 208 K to over 2 M msg/s, and the receiver decrypts once for about 25 messages.
+
+Risk: one lost packet loses several messages, and retransmission logic gets more complex.
+
+### C. Hand sends off to the I/O thread
+
+- [ ] **C1. `send()` copies into a pooled buffer and pushes onto a queue.**
+  - The queue is an MPSC queue, or one SPSC ring per producing thread.
+  - The I/O thread is woken only when the queue goes from empty to non-empty.
+  - Compression, framing, sealing and USO all move to the I/O thread.
+- [ ] **C2. A lighter wakeup.**
+  - Replace the loopback wake socket with `PostQueuedCompletionStatus` (IOCP) on Windows and eventfd on Linux.
+  - Spin for a short time before blocking.
+- [ ] **C3. Two send modes.**
+  - Queued, to protect the render thread.
+  - Inline, for the lowest single-message latency, as today.
+  - Choose a default per message size: inline below about 1 KiB, queued above.
+- [ ] **C4. Backpressure becomes asynchronous.**
+  - `WouldBlock` is reported from the queue budget.
+  - Peer errors arrive as events.
+
+Expected gain: the cost on the render thread drops from 35–169 µs to 1–5 µs, mostly the 32 KiB memcpy.
+
+Risk: 5–15 µs of thread wakeup if the loop is sleeping, which C2 and the spin are meant to hide.
+
+### D. Remove the global recursive mutex
+
+- [ ] **D1. The I/O thread owns all peer state.** `connect`, `disconnect` and `send` become queued commands.
+- [ ] **D2. Statistics and peer state are read through atomics or snapshots.**
+- [ ] **D3. Events go out through an SPSC ring,** replacing the `events_`/`inbox_` deques and the `events_mutex_` and `callbacks_mutex_` locks.
+- [ ] **D4. Never decrypt a receive batch while holding a lock that `send()` needs.** This removes the send p99 spikes.
+
+Risk: a large refactor. It should land after C, with the full test suite as the safety net.
+
+### E. QUIC-style loss detection and acknowledgments
+
+- [ ] **E1. Declare a packet lost on either condition:**
+  - it is 3 or more packets behind the largest acknowledged packet;
+  - it is older than `9/8 · max(srtt, latest_rtt)`.
+
+  Drop the "since last send" condition.
+- [ ] **E2. PTO instead of a minimum RTO.**
+  - `PTO = srtt + max(4·rttvar, 1 ms) + peer_max_ack_delay`, doubling on each expiry.
+  - On expiry, send a tail probe: the newest unacknowledged frame, or a PING.
+  - Remove the 5 ms floor as the main recovery mechanism.
+- [ ] **E3. Faster acknowledgments.**
+  - The ack delay goes down to about 0.25 ms, or one ack every 2 packets.
+  - Send one ack per receive batch, not a synchronous `send_ack` for each packet.
+- [ ] **E4. Precise timers.**
+  - A high-resolution waitable timer (`CreateWaitableTimerEx` with the `HIGH_RESOLUTION` flag) on Windows, timerfd on Linux.
+  - A min-heap or timer wheel, instead of millisecond WSAPoll timeouts.
+- [ ] **E5. Stop scanning the whole in-flight `std::map`** on every ack and in every `poll_timeout`. Use a ring indexed by sequence number, plus a heap of deadlines.
+
+Expected gain: p99 at 1% loss from 4.3 to about 1.2–1.8 ms.
+
+Risk: spurious retransmissions when packets are reordered.
+
+### F. Congestion control and pacing
+
+- [ ] **F1. A congestion window**, Cubic or BBR-lite, replacing the fixed window of 256 packets.
+- [ ] **F2. Pacing, turned off when srtt is under 1 ms** (msquic does the same, which covers loopback and LAN).
+- [ ] **F3. Bandwidth estimation exposed in `PeerStats`:** RTT, loss, cwnd, estimated rate.
+- [ ] **F4. Never drop unreliable packets silently** the way ENet throttles them. Signal backpressure to the application instead.
+
+### G. Receive in batches
+
+- [ ] **G1. Windows:** URO with `WSARecvMsg` and `UDP_COALESCED_INFO`, or RIO.
+- [ ] **G2. Linux:** `recvmmsg` with `UDP_GRO`. Keep a fallback to one datagram per call.
+- [ ] **G3. Process a whole batch, then acknowledge once, then dispatch.** This works together with E3.
+
+Expected gain: 2–3× unreliable throughput, with little effect on round trip.
+
+### H. Fewer copies
+
+Today reliable payloads are copied twice, into `Datagram.inner` and then into the batch buffer. Delivery adds a third copy in `deliver`.
+
+- [ ] **H1. `Node::acquire_buffer()`** so the application writes directly into a send buffer.
+- [ ] **H2. Keep plaintext frames for retransmission** (works with B2) instead of copies of whole `Datagram`s.
+- [ ] **H3. Deliver views straight into the receive buffer** in callback mode. In manual mode, hand over refcounted receive buffers.
+
+Expected gain: 2–5 µs per 32 KiB frame.
+
+### I. Faster connection setup
+
+- [ ] **I1. Measure the handshake step by step:** round trips, signatures and verifications.
+- [ ] **I2. Ed25519 verification:** use a faster implementation, or verify on the I/O thread in parallel with the next step.
+- [ ] **I3. Optional: session resumption** from a ticket, with 0.5 RTT of data.
+
+### J. Results from profiling Zephyr
+
+**Method:**
+
+- VSDiagnostics sampling at 4 kHz with kernel stacks, on a `/O2 /Ob2` build.
+- rdtsc timers around the AEAD, syscalls, copies, the pool and the mutex.
+- Microbenchmarks, plus a raw UDP ping-pong to give a floor.
+
+Sampling and instrumentation agree within about 10%. Absolute values vary by about ±30% between runs.
+
+The 7900X3D has two CCDs, and which one a thread runs on changes results a lot: a scene send takes 236 µs on CCD0 and 151 µs on CCD1. Two busy threads sharing a core double the TCP AEAD cost.
+
+**A. Scene, 32 KiB in 24 fragments**
+
+| Thread | Time per frame | Breakdown |
+|---|---|---|
+| Sender | 150–180 µs | Seal 93.5 µs (54%). One `WSASendMsg` with USO, 78 µs (45%). Copies, pool and clock under 2 µs. |
+| Receiver | 121 µs | Open 95.5 µs (79%). 25 `recvfrom`, 18.3 µs. Everything else under 3 µs. |
+
+There is no pipelining: the sender seals all 24 fragments, then sends one USO burst, then the receiver decrypts them one after another.
+
+**B. Flood of 40 B reliable messages, 140–212 K msg/s**
+
+The client network thread is at 99% of a core, about 6.8 µs per message:
+
+- `WSASendMsg`: 4.2 µs. Each ack makes `pump_backlog` send about 4 datagrams.
+- AEAD: 0.96 µs.
+- `on_ack`: 0.85 µs, mostly two scans of the whole `std::map`.
+
+On the server:
+
+- standalone acks (`kAckEvery = 4`) cost 1.9 µs per message, 36% of its time;
+- `recvfrom` and the AEAD cost about 1 µs each.
+
+Two further costs:
+
+- The application thread waits 6.4 µs per message on `mutex_`, because the network thread holds it 99% of the time, including during syscalls.
+- 28% of the application thread's samples are heap work and page faults. The pool caches 1,024 blocks of 1,464 B, but the backlog can reach 8,192.
+
+**C. Unreliable 1,200 B ping-pong, p50 33.5–40 µs**
+
+The floor with raw sockets and the same thread layout is 18 µs. About 80% of the 15.5 µs above that floor is the AEAD (4 × 3–5 µs).
+
+The other costs:
+
+- the mutex is contended on 99% of sends, about 1.5 µs;
+- half of the `recvfrom` calls return WouldBlock.
+
+**D. TCP bulk, 64 KiB messages, 210–370 MB/s**
+
+- The AEAD takes 94% of the time on both sides.
+- The client network thread waits **271 µs per message** on the mutex, because the application thread holds it through the whole seal.
+
+**Top 10 hotspots, mapped to the workstreams**
+
+| # | Hotspot | Location | Workstream |
+|---|---|---|---|
+| 1 | Monocypher ChaCha20-Poly1305: 380–440 MB/s, and 449 ns even for 46 B | `src/crypto/cipher.cpp:26–44`, `session.cpp:118` and `:413` | A |
+| 2 | Loopback send syscalls | `net.cpp:284` and `:314` | B, C |
+| 3 | One datagram, one AEAD and one syscall per small reliable message | `udp.cpp:282–306` | B |
+| 4 | A standalone ack every 4 packets | `udp.cpp:360–367`, `session.cpp:441` | E3, K3 |
+| 5 | The global `recursive_mutex` held during AEAD and syscalls | `node.cpp:363` and `:619` | K1, D |
+| 6 | O(window) work on `std::map`: 2 scans per ack, 1 scan per loop pass, one allocation per insert | `udp.cpp:389` and `:453–478`, `node.cpp:250` | E5 |
+| 7 | One `recvfrom` per datagram, plus an extra WouldBlock call | `udp.cpp:35–51` | G, K4 |
+| 8 | Fragments are not pipelined | `udp.cpp:313–334` | K2 |
+| 9 | Pool too small for the backlog | `buffer_pool.cpp:60–69`, `node.cpp:92` | K5 |
+| 10 | Extra copies, under 3% everywhere | `node.cpp:73`, `session.cpp:346` | H |
+
+Small costs: `Clock::now` takes 17 ns, under 1% everywhere; `std::function` 1 ns; the event queue 0.1–0.4 µs per message; an uncontended lock 6 ns.
+
+**What the profile changes in the plan**
+
+- AES-GCM goes through BCrypt in 254 ns for 1,366 B (*measured*). BCrypt's ChaCha20-Poly1305 is only 1.45× faster than Monocypher, so it is not an option. libsodium's AES-GCM (A2) stays the choice, because it has no per-call cost on the CNG side.
+- Phase 1 gets a set of quick wins, workstream K below, that need no protocol change.
+
+### K. Quick wins from the profile, no wire change
+
+- [ ] **K1. Take the AEAD and syscalls out of the global lock.**
+  - Reserve the sequence number and the window slot under the lock, then seal and send outside it.
+  - Hold per-peer TX state under its own small lock.
+  - This removes the 271 µs per message wait on TCP, the 6.4 µs per message wait in the flood, and about 1.5 µs per round trip. It is the first step before C and D.
+- [ ] **K2. Pipeline fragmented sends.**
+  - Flush the USO batch every 6–8 fragments so the receiver starts decrypting while the sender seals the rest.
+  - Estimated: −30% scene latency even with today's cipher.
+- [ ] **K3. Fewer standalone acks during floods.**
+  - Ack every 16 packets, or once per RTT, and piggyback acks on data more often.
+  - Keep immediate acks on holes so E stays fast.
+  - Estimated: −25% CPU in the flood.
+- [ ] **K4. Skip the extra `recvfrom` that only returns WouldBlock.**
+- [ ] **K5. Size the datagram pool to the backlog,** or keep tiny payloads inline in a slab ring. This removes the 28% of heap work and page faults on the application thread.
+- [ ] **K6. Seal straight from the user buffer into the TX frame, and decrypt straight into the event buffer.** About 3–4% on TCP.
+- [ ] **K7. Read the clock once per loop pass or per send call.** Under 1%.
+
+### Measurement protocol
+
+- Pin threads to the same CCD (`SetThreadAffinityMask`, the same for every stack) in `zephyr_bench` and `zephyr_compare`. Otherwise the ±30% spread hides gains of that size.
+- Report which CCD each run used.
+
+## 4. Order of work
+
+| Phase | Content | Why first |
+|---|---|---|
+| 0 | Measurement protocol (CCD pinning), then K1–K7 | No protocol change, low risk. Removes the lock waits and makes the following gains measurable. |
+| 1 | A1–A4 and A8, then E1–E5 | Biggest measured gain. Independent of the rest. Fixes the 1% loss p99. |
+| 2 | B1–B4 together with H2 | Unlocks small-message throughput. The protocol changes once, together with A. |
+| 3 | C1–C4, then D1–D4 | Render-thread cost and p99 spikes. The riskiest refactor. |
+| 4 | G, H1, H3, F | Bulk and unreliable throughput, and behaviour on real networks. |
+| 5 | B5, I, A5–A7 | Refinements. |
+
+After each phase:
+
+- run all 43 tests in Release and Debug;
+- run `zephyr_bench --repeat 3` against the previous phase;
+- run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
+
+Add these tests along the way:
+
+- AEAD test vectors;
+- negotiation and downgrade attempts;
+- rekeying;
+- wrapping of packet numbers;
+- packing with loss;
+- the send queue under backpressure.
+
+## 5. Feature roadmap
+
+Priorities come from the friend's use case (central server, then direct exchange between peers) and from what would make Zephyr usable in other kinds of projects.
+
+| # | Feature | Purpose |
+|---|---|---|
+| F1 | UDP rendezvous plus a reference signaling server (`zephyr_rendezvous`). It brokers the exchange of public addresses and coordinates `connect` timing. | Makes hole punching usable without writing a signaling layer. |
+| F2 | Relay fallback, DERP-style. The relay only forwards encrypted traffic. | Connects peers when hole punching fails, behind symmetric NAT or CGNAT. |
+| F3 | IPv6 and dual-stack, with Happy Eyeballs. | Many mobile and CGNAT networks need it. |
+| F4 | Built-in network conditioner: latency, jitter, loss, duplication, reordering, bandwidth. | Testing games under real conditions. It extends `udp_loss_simulation`. |
+| F5 | Congestion control, pacing, bandwidth estimation and `PeerStats` (workstream F). | Behaviour on the internet, and adapting quality. |
+| F6 | Channel priorities and weights ("lanes"). | Voice and input ahead of bulk transfers. |
+| F7 | Message packing and PMTU discovery (workstream B). | Performance. |
+| F8 | Stable C ABI, plus C#/Unity, Python and Rust bindings. | Use outside C++. |
+| F9 | Signed, expiring access tokens issued by the central server; rekeying; TOFU and revocation. | Lets the auth server control who can connect to whom. |
+| F10 | LAN discovery and connection migration (address change, Wi-Fi to 4G). | Usability on LAN and on mobile. |
+
+Just outside the top 10:
+
+- **Streams and file transfer** with resume and flow control.
+- **Lightweight RPC** with request IDs and timeouts.
+- **Clock synchronization** between peers, for interpolation and lag compensation.
+- **An AES-GCM backend.** Covered by workstream A.
+- **A WebRTC or WebTransport gateway** to reach browsers.
+- **Coroutine adapters** (`co_await node.receive()`).
+- **An optional `zephyr/extras` module:** quantization of positions and rotations, delta compression against the last acknowledged state, snapshot interpolation.
+- **Quality:**
+  - fuzzing of the parsers (header, fragments, acks, handshake);
+  - Linux and macOS CI, and checking the Makefile there;
+  - sanitizers.
+
+## 6. Success criteria
+
+Each metric in `docs/COMPARISON.md` should beat the best competitor, measured with the same protocol: median of 3 passes, same machine, same relay.
+
+For rows where the leader is ENet, which does not encrypt, a tie within measurement noise counts as reached.
+
+| Metric | Target |
+|---|---|
+| Scene, 1,000 objects, p50 | under 100 µs |
+| Send cost on the caller, 1,000 objects | under 15 µs |
+| Reliable 40 B throughput | over 3.6 M msg/s |
+| Bulk, 64 KiB | over 475 MiB/s |
+| Reliable, 1% loss, p99 | under 1.7 ms |
+| Scene, 100 objects, p50 | 41 µs or less |
+| Unreliable, 5% loss, p99 | 90 µs or less |
+| Connection | 912 µs or less |

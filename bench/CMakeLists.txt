@@ -1,0 +1,7 @@
+add_executable(zephyr_bench zephyr_bench.cpp)
+target_link_libraries(zephyr_bench PRIVATE Zephyr::Zephyr)
+target_include_directories(zephyr_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if(WIN32)
+    target_link_libraries(zephyr_bench PRIVATE winmm)
+endif()
+zephyr_apply_warnings(zephyr_bench)

@@ -1,0 +1,121 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(Zephyr VERSION 0.1.0 DESCRIPTION "Secure, zero-copy peer-to-peer messaging" LANGUAGES C CXX)
+
+if(PROJECT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(ZEPHYR_IS_TOP_LEVEL ON)
+else()
+    set(ZEPHYR_IS_TOP_LEVEL OFF)
+endif()
+
+option(ZEPHYR_BUILD_TESTS "Build the test suite" ${ZEPHYR_IS_TOP_LEVEL})
+option(ZEPHYR_BUILD_EXAMPLES "Build the examples" ${ZEPHYR_IS_TOP_LEVEL})
+option(ZEPHYR_BUILD_BENCHMARKS "Build the benchmark" ${ZEPHYR_IS_TOP_LEVEL})
+option(ZEPHYR_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
+option(ZEPHYR_INSTALL "Generate install rules" ${ZEPHYR_IS_TOP_LEVEL})
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(Threads REQUIRED)
+
+function(zephyr_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+        if(ZEPHYR_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+        if(ZEPHYR_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+endfunction()
+
+set(ZEPHYR_THIRD_PARTY_SOURCES
+    third_party/monocypher/monocypher.c
+    third_party/lz4/lz4.c)
+
+set(ZEPHYR_SOURCES
+    src/core/buffer_pool.cpp
+    src/crypto/cipher.cpp
+    src/crypto/handshake.cpp
+    src/crypto/identity.cpp
+    src/pipeline/compression.cpp
+    src/pipeline/header.cpp
+    src/platform/net.cpp
+    src/transport/endpoint.cpp
+    src/node.cpp
+    src/session.cpp
+    src/tcp.cpp
+    src/udp.cpp)
+
+add_library(zephyr STATIC ${ZEPHYR_SOURCES} ${ZEPHYR_THIRD_PARTY_SOURCES})
+add_library(Zephyr::Zephyr ALIAS zephyr)
+
+set_target_properties(zephyr PROPERTIES OUTPUT_NAME zephyr)
+target_compile_features(zephyr PUBLIC cxx_std_20)
+set_target_properties(zephyr PROPERTIES CXX_EXTENSIONS OFF C_STANDARD 99)
+
+target_include_directories(zephyr
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
+
+target_link_libraries(zephyr PUBLIC Threads::Threads)
+if(WIN32)
+    target_link_libraries(zephyr PUBLIC ws2_32 bcrypt winmm)
+endif()
+
+zephyr_apply_warnings(zephyr)
+foreach(source IN LISTS ZEPHYR_THIRD_PARTY_SOURCES)
+    if(MSVC)
+        set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "/W0;/WX-")
+    else()
+        set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+endforeach()
+
+if(ZEPHYR_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(ZEPHYR_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
+
+if(ZEPHYR_BUILD_BENCHMARKS)
+    add_subdirectory(bench)
+endif()
+
+if(ZEPHYR_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS zephyr EXPORT ZephyrTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(DIRECTORY include/zephyr DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(EXPORT ZephyrTargets
+        NAMESPACE Zephyr::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Zephyr)
+
+    configure_package_config_file(cmake/ZephyrConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/ZephyrConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Zephyr)
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/ZephyrConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion)
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/ZephyrConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/ZephyrConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Zephyr)
+endif()

@@ -1,0 +1,130 @@
+CXX      ?= c++
+CC       ?= cc
+AR       ?= ar
+BUILD    ?= release
+PREFIX   ?= /usr/local
+
+BUILD_DIR := build/make/$(BUILD)
+OBJ_DIR   := $(BUILD_DIR)/obj
+BIN_DIR   := $(BUILD_DIR)/bin
+LIB       := $(BUILD_DIR)/libzephyr.a
+
+ifeq ($(BUILD),debug)
+    OPT := -O0 -g
+else
+    OPT := -O2 -DNDEBUG
+endif
+
+ifeq ($(OS),Windows_NT)
+    EXE     := .exe
+    SYSLIBS := -lws2_32 -lbcrypt -lwinmm
+else
+    EXE     :=
+    SYSLIBS := -pthread
+endif
+
+WARNINGS := -Wall -Wextra -Werror
+override CXXFLAGS += -std=c++20 $(OPT) $(WARNINGS) -pthread -MMD -MP
+override CFLAGS += -std=c99 $(OPT) -w -MMD -MP
+
+LIB_INCLUDES := -Iinclude -Isrc -Ithird_party/monocypher -Ithird_party/lz4
+APP_INCLUDES := -Iinclude
+
+LIB_CXX_SOURCES := \
+    src/core/buffer_pool.cpp \
+    src/crypto/cipher.cpp \
+    src/crypto/handshake.cpp \
+    src/crypto/identity.cpp \
+    src/pipeline/compression.cpp \
+    src/pipeline/header.cpp \
+    src/platform/net.cpp \
+    src/transport/endpoint.cpp \
+    src/node.cpp \
+    src/session.cpp \
+    src/tcp.cpp \
+    src/udp.cpp
+
+LIB_C_SOURCES := \
+    third_party/monocypher/monocypher.c \
+    third_party/lz4/lz4.c
+
+TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp
+EXAMPLE_CHAT    := examples/chat.cpp
+EXAMPLE_FILE    := examples/file_transfer.cpp
+BENCH_SOURCES   := bench/zephyr_bench.cpp
+
+LIB_OBJECTS  := $(LIB_CXX_SOURCES:%.cpp=$(OBJ_DIR)/%.o) $(LIB_C_SOURCES:%.c=$(OBJ_DIR)/%.o)
+TEST_OBJECTS := $(TEST_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
+CHAT_OBJECTS := $(EXAMPLE_CHAT:%.cpp=$(OBJ_DIR)/%.o)
+FILE_OBJECTS := $(EXAMPLE_FILE:%.cpp=$(OBJ_DIR)/%.o)
+BENCH_OBJECTS := $(BENCH_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
+
+TEST_BIN := $(BIN_DIR)/zephyr_tests$(EXE)
+CHAT_BIN := $(BIN_DIR)/zephyr_chat$(EXE)
+FILE_BIN := $(BIN_DIR)/zephyr_filetransfer$(EXE)
+BENCH_BIN := $(BIN_DIR)/zephyr_bench$(EXE)
+
+.PHONY: all lib tests examples bench benchmark test clean install
+
+all: lib tests examples bench
+
+lib: $(LIB)
+tests: $(TEST_BIN)
+examples: $(CHAT_BIN) $(FILE_BIN)
+bench: $(BENCH_BIN)
+
+test: $(TEST_BIN)
+	$(TEST_BIN)
+
+benchmark: $(BENCH_BIN)
+	$(BENCH_BIN) --csv $(BUILD_DIR)/bench.csv
+
+$(LIB): $(LIB_OBJECTS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(TEST_BIN): $(TEST_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(TEST_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
+$(CHAT_BIN): $(CHAT_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CHAT_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
+$(FILE_BIN): $(FILE_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(FILE_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
+$(OBJ_DIR)/src/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(LIB_INCLUDES) -c $< -o $@
+
+$(OBJ_DIR)/tests/%.o: tests/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -c $< -o $@
+
+$(BENCH_BIN): $(BENCH_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(BENCH_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
+$(OBJ_DIR)/bench/%.o: bench/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -Isrc -c $< -o $@
+
+$(OBJ_DIR)/examples/%.o: examples/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -c $< -o $@
+
+$(OBJ_DIR)/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LIB_INCLUDES) -c $< -o $@
+
+install: $(LIB)
+	install -d $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include
+	install -m 644 $(LIB) $(DESTDIR)$(PREFIX)/lib/libzephyr.a
+	cp -R include/zephyr $(DESTDIR)$(PREFIX)/include/
+
+clean:
+	rm -rf build/make
+
+-include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d)

@@ -1,0 +1,7 @@
+build/
+.vs/
+vs/
+*.user
+*.suo
+CMakeUserPresets.json
+bench/*/
