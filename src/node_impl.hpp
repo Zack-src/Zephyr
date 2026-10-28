@@ -12,6 +12,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -40,23 +41,35 @@ inline constexpr std::uint32_t kReliableWindow = 256;
 inline constexpr std::size_t kReliableBacklog = 8192;
 inline constexpr std::size_t kMaxAssemblies = 32;
 inline constexpr unsigned kFastRetransmitThreshold = 3;
-inline constexpr unsigned kAckEvery = 4;
+inline constexpr unsigned kAckEvery = 16;
 inline constexpr std::size_t kMinCompressSize = 128;
 inline constexpr std::size_t kFrameOverhead = 64;
 inline constexpr std::size_t kMaxGather = 16;
 inline constexpr std::size_t kHandshakeMaxBody = 256;
-inline constexpr std::size_t kUdpReadBatch = 32;
 inline constexpr std::size_t kUdpReadBudget = 256;
+inline constexpr std::size_t kPipelineChunk = 8;
+inline constexpr std::size_t kDatagramPoolCache = kReliableBacklog + kReliableWindow + 1024;
 inline constexpr auto kAckDelay = 1ms;
 inline constexpr auto kInitialRto = 200ms;
 inline constexpr auto kMaxRto = 1000ms;
 inline constexpr auto kAssemblyTimeout = 1000ms;
 inline constexpr auto kDirectFlushSpacing = 50us;
+inline constexpr auto kPollWaited = 10us;
 
+// A TCP send block. Bytes [0, ready) are sealed and may be written, [ready, used) are reserved by senders that
+// are still sealing outside the lock, [0, sent) are already written to the socket.
 struct TxBlock {
     PooledBuffer buffer;
     std::size_t used = 0;
+    std::size_t ready = 0;
     std::size_t sent = 0;
+};
+
+struct TxTicket {
+    TxBlock* block = nullptr;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    bool done = false;
 };
 
 struct Datagram {
@@ -125,7 +138,9 @@ struct Unreliable {
     std::bitset<256> has_sequenced;
 };
 
-struct Peer {
+// Peers are shared so that a thread sealing or writing outside the node lock keeps its peer alive. The loop
+// thread alone erases peers (reap) and alone touches the receive state (rx, window, rx_*).
+struct Peer : std::enable_shared_from_this<Peer> {
     enum class Phase : std::uint8_t { Connecting, Handshaking, Established, Closing };
 
     Peer(PeerId peer_id, Transport peer_transport, const Endpoint& peer_remote, bool is_initiator)
@@ -136,7 +151,7 @@ struct Peer {
     Endpoint remote;
     bool initiator;
     bool punch = false;
-    Phase phase = Phase::Handshaking;
+    std::atomic<Phase> phase{Phase::Handshaking};
     bool announced = false;
     bool keys_ready = false;
     Error close_reason = Error::Closed;
@@ -164,7 +179,11 @@ struct Peer {
     std::size_t rx_end = 0;
     std::size_t rx_need = 0;
     std::deque<TxBlock> tx_queue;
+    std::deque<TxTicket> tx_tickets;
     std::size_t queued_bytes = 0;
+    std::size_t ready_bytes = 0;
+    bool flushing = false;
+    bool final_flush = false;
     Clock::time_point last_direct_flush{};
 
     unsigned compress_failures = 0;
@@ -177,11 +196,6 @@ struct Peer {
 struct StunPending {
     std::array<Byte, 12> transaction{};
     std::promise<Result<Endpoint>> promise;
-};
-
-struct Built {
-    std::size_t size = 0;
-    std::uint8_t flags = 0;
 };
 
 struct Event {
@@ -203,22 +217,46 @@ struct Callbacks {
     Node::ErrorCallback error;
 };
 
-struct Outgoing {
+// A datagram written under the lock: its header is encoded and its body is still plaintext when seal is set.
+struct StagedFrame {
+    std::uint32_t offset = 0;
+    std::uint16_t size = 0;
+    std::uint16_t body = 0;
+    std::uint64_t sequence = 0;
+    bool seal = false;
+    bool drop = false;
+};
+
+// Consecutive datagrams to one peer, sealed and sent after the lock is released. Every frame but the last has
+// the size of the first, so a chunk of them goes out in one segmentation-offload call.
+struct OutBatch {
+    std::shared_ptr<Peer> peer;
     Endpoint to;
-    PooledBuffer data;
-    std::size_t size = 0;
+    PooledBuffer buffer;
+    std::size_t used = 0;
     std::size_t segment = 0;
+    std::size_t count = 0;
+    std::uint64_t generation = 0;
+    bool lossy = false;
+    std::array<StagedFrame, kMaxFragments> frames;
 };
 
 struct UdpBatch {
     Peer* peer = nullptr;
     bool deferred = false;
-    PooledBuffer buffer;
-    std::size_t used = 0;
-    std::size_t segment = 0;
-    std::size_t count = 0;
     bool sealed_short = false;
+    OutBatch out;
 };
+
+// I/O staged by a thread while it holds the node lock, run by the same thread once the lock is released.
+struct Outbox {
+    std::vector<OutBatch> datagrams;
+    std::vector<std::shared_ptr<Peer>> flushes;
+
+    bool empty() const noexcept { return datagrams.empty() && flushes.empty(); }
+};
+
+enum class Opened : std::uint8_t { Ok, Violation, Failed };
 
 class MessageSource {
 public:
@@ -240,6 +278,11 @@ private:
     std::size_t size_ = 0;
 };
 
+// Locking model. mutex_ guards the protocol state: the peer tables and every Peer field except the receive state,
+// which only the loop thread touches. A thread holding mutex_ never seals, opens or calls the socket API for data:
+// it stages that work into its Outbox (Scope installs it) and runs it with execute() once the lock is released.
+// io_mutex_ is held shared by other threads while they write to udp_, and exclusively by shutdown() before it
+// closes the socket. Lock order: io_mutex_, then mutex_, then the pool, event and wake mutexes.
 class NodeImpl {
 public:
     explicit NodeImpl(NodeConfig config);
@@ -271,6 +314,31 @@ public:
     NodeStats stats() const;
 
 private:
+    // Installs an outbox and refreshes now_ for code running under mutex_. Leaving the scope closes the open
+    // datagram batch into that outbox.
+    class Scope {
+    public:
+        Scope(NodeImpl& node, Outbox& box) noexcept;
+        ~Scope();
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+
+    private:
+        NodeImpl& node_;
+        Outbox* previous_;
+    };
+
+    struct TcpSend {
+        std::shared_ptr<Peer> peer;
+        TxTicket* ticket = nullptr;
+        Byte* frame = nullptr;
+        std::size_t size = 0;
+        std::uint64_t sequence = 0;
+        bool idle = false;
+    };
+
+    static Outbox& local_outbox();
+
     Result<void> bind_sockets(const Endpoint& base);
     void run();
     void shutdown();
@@ -296,44 +364,53 @@ private:
     void housekeeping(Clock::time_point now);
     void seed_rtt(Peer& peer, Clock::duration sample);
 
+    void execute(Outbox& box);
+    void transmit(OutBatch& batch);
+    void account(OutBatch& batch);
+
     void start_handshake(Peer& peer);
     void on_handshake(Peer& peer, const PacketHeader& header, const Byte* body);
-    void on_sealed(Peer& peer, const PacketHeader& header, Byte* frame);
-    void on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size);
+    Opened open_sealed(Peer& peer, const PacketHeader& header, Byte* frame, Byte* plain);
+    void on_opened(Peer& peer, const PacketHeader& header, Opened opened, Byte* body, PooledBuffer* owned);
+    void on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size, PooledBuffer* owned);
     void on_ack(Peer& peer, const Byte* block);
-    void dispatch(Peer& peer, Byte* frame, const PacketHeader& header);
     void violation(Peer& peer);
     void deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std::uint64_t sequence, const Byte* data,
-                 std::size_t size);
+                 std::size_t size, PooledBuffer* owned = nullptr);
 
-    std::optional<std::size_t> try_compress(Peer& peer, const MessageSource& source, SendFlags flags, Byte* out,
-                                            std::size_t capacity);
-    Result<Built> build_inner(Peer& peer, std::span<const BufferView> parts, SendFlags flags, Byte* out,
-                              std::size_t capacity);
+    bool compress_gate(Peer& peer);
+    void compress_feedback(Peer& peer, bool packed);
+    std::optional<std::size_t> compress_message(const MessageSource& source, Byte* out, std::size_t capacity);
     void send_plain(Peer& peer, PacketKind kind, const Byte* body, std::size_t size);
     void send_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, const Byte* body, std::size_t size);
-    std::size_t seal_in_place(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, Byte* frame,
-                              std::size_t body_size);
+    std::uint64_t encode_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, Byte* frame,
+                                std::size_t body_size);
     void transmit_datagram(Peer& peer, const Byte* data, std::size_t size);
 
     void accept_tcp();
     void service_tcp(Peer& peer, short events);
     void read_tcp(Peer& peer);
     void process_frames(Peer& peer);
+    void handle_frame(Peer& peer, Byte* frame, const PacketHeader& header);
     void ensure_rx_space(Peer& peer);
-    Byte* reserve_tx(Peer& peer, std::size_t size);
-    void commit_tx(Peer& peer, std::size_t size);
-    void flush_tcp(Peer& peer, bool final_attempt = false);
-    Result<void> send_tcp(Peer& peer, std::span<const BufferView> parts, SendFlags flags);
+    TxTicket& reserve_tx(Peer& peer, std::size_t size);
+    void complete_tx(Peer& peer, TxTicket& ticket);
+    void request_flush(Peer& peer);
+    void drive_flush(Peer& peer, Outbox& box);
+    void consume_tx(Peer& peer, std::size_t bytes);
+    Result<void> stage_tcp(Peer& peer, const MessageSource& source, bool compressed, TcpSend& out);
+    void finish_tcp(TcpSend& job, const MessageSource& source, SendFlags flags, Outbox& box);
 
-    std::size_t read_udp(std::size_t max_datagrams);
+    void read_udp(bool waited);
     void handle_datagram(Byte* data, std::size_t size, const Endpoint& from);
     void handle_stun(const Byte* data, std::size_t size);
-    Result<void> send_udp(Peer& peer, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
+    Result<void> send_udp(Peer& peer, const MessageSource& source, std::size_t original_size, bool compressed,
+                          SendFlags flags, std::uint8_t channel);
     Byte* batch_slot(Peer& peer, bool deferred);
     void batch_commit(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, std::size_t plain_size);
+    void batch_stage(Peer& peer, std::size_t size, std::size_t body, std::uint64_t sequence, bool seal);
     void batch_flush();
-    void send_outgoing(Outgoing& outgoing);
+    void reset_batch() noexcept;
     void drain_deferred();
     std::size_t write_ack_block(Peer& peer, Byte* out);
     void launch_reliable(Peer& peer, Datagram&& datagram, bool allow_ack);
@@ -355,6 +432,8 @@ private:
     BufferPool datagram_pool_;
 
     mutable std::recursive_mutex mutex_;
+    std::shared_mutex io_mutex_;
+    std::mutex wake_mutex_;
     std::mutex lifecycle_mutex_;
     std::thread thread_;
     std::atomic<std::thread::id> loop_thread_id_{};
@@ -367,25 +446,28 @@ private:
     net::Socket wake_socket_;
     Endpoint wake_endpoint_;
     net::SegmentedSender segmented_;
+    std::uint64_t io_generation_ = 0;
 
-    std::unordered_map<PeerId, std::unique_ptr<Peer>> peers_;
+    std::unordered_map<PeerId, std::shared_ptr<Peer>> peers_;
     std::map<Endpoint, PeerId> udp_peers_;
     std::vector<PeerId> dead_;
     std::vector<PeerId> id_scratch_;
     std::mt19937 loss_rng_;
     std::uint64_t next_peer_id_ = 1;
 
+    Outbox* outbox_ = nullptr;
+    Clock::time_point now_{};
+    Outbox loop_outbox_;
+
     std::array<Byte, 2048> udp_rx_{};
     std::array<Byte, 2048> udp_tx_{};
-    PooledBuffer gather_scratch_;
-    PooledBuffer message_scratch_;
     UdpBatch batch_;
     bool sending_deferred_ = false;
-    std::vector<Outgoing> deferred_;
+    std::vector<OutBatch> deferred_;
     std::optional<StunPending> stun_;
 
     NodeStats stats_;
-    bool udp_drained_ = false;
+    bool udp_single_ = false;
     std::atomic<bool> events_pending_{false};
     std::mutex events_mutex_;
     std::vector<Event> events_;

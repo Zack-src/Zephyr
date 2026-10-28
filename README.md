@@ -51,10 +51,11 @@ node.send_to(peer.value(), payload, zephyr::SendFlags::Compress | zephyr::SendFl
   - `Unordered` (avec `Reliable`) : garanti, livré dès réception, sans attendre les messages précédents.
   - `Sequenced` (UDP non fiable) : le récepteur ignore tout message plus ancien que le dernier livré sur le canal. C'est la bonne sémantique pour des positions.
   - `LowLatency` : écriture immédiate.
-  - `Deferred` : le message est chiffré et mis en file ; l'appel système est fait par le thread réseau, ou par `flush()`.
+  - `Deferred` : le message est mis en file et l'appel système est fait par le thread réseau, ou par `flush()`. En UDP, le chiffrement est aussi laissé au thread réseau ; en TCP, il est fait par l'appelant.
 - `channel` (0 à 255) : canaux indépendants pour l'ordre (UDP fiable) et la séquence (UDP `Sequenced`).
-- Les messages UDP vont jusqu'à `NodeConfig::max_udp_message_size` (64 Kio par défaut). Au-delà d'un datagramme, ils sont fragmentés et réassemblés ; en non fiable, un message dont un fragment manque est abandonné en entier. Les fragments partent en un seul appel système quand le système le permet (USO sous Windows, `UDP_SEGMENT` sous Linux).
+- Les messages UDP vont jusqu'à `NodeConfig::max_udp_message_size` (64 Kio par défaut). Au-delà d'un datagramme, ils sont fragmentés et réassemblés ; en non fiable, un message dont un fragment manque est abandonné en entier. Les fragments partent par groupes de 8, un appel système par groupe quand le système le permet (USO sous Windows, `UDP_SEGMENT` sous Linux) : chaque groupe part dès qu'il est chiffré, et le récepteur commence à déchiffrer pendant que l'émetteur chiffre la suite.
 - `flush()` envoie tout ce qui attend (TCP, envois `Deferred`). Par défaut en TCP, un message isolé part tout de suite, et une rafale est regroupée par la boucle réseau.
+- `send_to` peut être appelé depuis plusieurs threads à la fois. Le verrou interne ne protège que l'état du protocole : le chiffrement, la compression et les appels système se font en dehors, si bien qu'un gros envoi ne bloque ni le thread réseau ni les autres émetteurs. En TCP, les messages de threads différents gardent chacun leur ordre.
 - `Result<T>` / `Error` pour toutes les erreurs ; `send_to` renvoie `Error::WouldBlock` quand la file d'envoi dépasse `max_send_queue_bytes` (ou la file fiable UDP).
 - Callbacks :
   - Par défaut, ils s'exécutent sur le thread réseau, **en dehors du verrou interne** : un callback lent ne bloque plus les `send_to` des autres threads. Ils peuvent appeler `send_to`, `connect`, `disconnect`.
@@ -90,7 +91,7 @@ Fiabilité UDP :
 
 - Délai de réémission calculé à partir du RTT mesuré (RFC 6298), initialisé par le handshake. Plancher : `reliable_min_rto`, 5 ms par défaut.
 - Réémission rapide quand 3 paquets plus récents sont acquittés.
-- Acks différés (1 ms ou tous les 4 paquets), immédiats en cas de trou, et joints aux données quand c'est possible.
+- Acks différés (1 ms ou tous les 16 paquets), immédiats en cas de trou, et joints aux données quand c'est possible.
 - Les minuteries de la boucle suivent la prochaine échéance réelle. Sous Windows, la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
 
 ## Exemples
@@ -106,12 +107,14 @@ zephyr_filetransfer send 127.0.0.1:9100 gros_fichier.bin [--compress]
 ## Benchmark
 
 ```
-zephyr_bench [--quick] [--repeat N] [--csv FILE]
+zephyr_bench [--quick] [--repeat N] [--csv FILE] [--ccd N|none]
              [--filter micro|connect|rtt|throughput|recv|repair|peers|scene|scene-loss|scene-duplex]
 zephyr_bench --compare bench/results/before.csv bench/results/after.csv
 ```
 
 `--repeat N` garde la médiane de N passages pour chaque mesure.
+
+`--ccd N` (0 par défaut) épingle tout le processus sur un seul CCD, c'est-à-dire un domaine de cache L3. Sur un processeur à plusieurs CCD, comme le 7900X3D, l'écart entre deux passages atteint sinon ±30 %. Le CCD utilisé est affiché et noté dans le CSV (`meta,affinity,ccd`). `zephyr_compare` accepte la même option. `--ccd none` désactive l'épinglage.
 
 `bench/compare/` compare Zephyr à ENet, QUIC (msquic), WebRTC (libdatachannel) et TCP + TLS 1.3 (Mbed TLS) sur les mêmes scénarios. Ses dépendances sont téléchargées par CMake, et il ne tourne que sous Windows pour l'instant. Méthode et résultats : `docs/COMPARISON.md`.
 

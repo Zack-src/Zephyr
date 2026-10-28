@@ -85,11 +85,26 @@ void MessageSource::copy(std::size_t offset, std::size_t length, Byte* out) cons
     }
 }
 
+NodeImpl::Scope::Scope(NodeImpl& node, Outbox& box) noexcept : node_(node), previous_(node.outbox_) {
+    node_.outbox_ = &box;
+    node_.now_ = Clock::now();
+}
+
+NodeImpl::Scope::~Scope() {
+    node_.batch_flush();
+    node_.outbox_ = previous_;
+}
+
+Outbox& NodeImpl::local_outbox() {
+    thread_local Outbox box;
+    return box;
+}
+
 NodeImpl::NodeImpl(NodeConfig config)
     : config_(std::move(config)),
       identity_(config_.identity ? *config_.identity : Identity()),
       pool_(config_.buffer_size, config_.initial_buffers),
-      datagram_pool_(kMaxDatagram + 64, 64) {
+      datagram_pool_(kMaxDatagram + 64, 64, kDatagramPoolCache) {
     std::array<Byte, 4> seed{};
     random_bytes(seed);
     std::uint32_t value = 0;
@@ -184,16 +199,19 @@ Result<void> NodeImpl::start() {
 
         auto wake = net::open_udp();
         if (!wake) return wake.error();
-        wake_socket_ = std::move(wake.value());
-        if (auto r = net::set_nonblocking(wake_socket_); !r) return r;
+        if (auto r = net::set_nonblocking(wake.value()); !r) return r;
         Endpoint loopback;
         loopback.address = {127, 0, 0, 1};
-        if (auto r = net::bind(wake_socket_, loopback); !r) return r;
-        const auto wake_port = net::local_port(wake_socket_);
+        if (auto r = net::bind(wake.value(), loopback); !r) return r;
+        const auto wake_port = net::local_port(wake.value());
         if (!wake_port) return wake_port.error();
-        wake_endpoint_ = loopback;
-        wake_endpoint_.port = wake_port.value();
-        wake_pending_ = false;
+        {
+            std::lock_guard wake_lock(wake_mutex_);
+            wake_socket_ = std::move(wake.value());
+            wake_endpoint_ = loopback;
+            wake_endpoint_.port = wake_port.value();
+            wake_pending_ = false;
+        }
 
         running_ = true;
     }
@@ -214,13 +232,16 @@ void NodeImpl::stop() {
 }
 
 void NodeImpl::wake() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(wake_mutex_);
     if (!wake_socket_.valid() || wake_pending_.exchange(true)) return;
     const Byte byte = 0;
     net::send_to(wake_socket_, &byte, 1, wake_endpoint_);
 }
 
+// Serialized with wake(): otherwise a wake could set the flag, then lose its byte to this drain, and every later
+// wake would be skipped while the loop sleeps.
 void NodeImpl::drain_wake() {
+    std::lock_guard lock(wake_mutex_);
     wake_pending_ = false;
     std::array<Byte, 64> sink{};
     Endpoint from;
@@ -332,7 +353,7 @@ void NodeImpl::run() {
     if (config_.high_resolution_timers) timeBeginPeriod(1);
 #endif
     std::vector<net::PollFd> fds;
-    std::vector<PeerId> owners;
+    std::vector<Peer*> owners;
 
     while (running_) {
         int timeout = 0;
@@ -344,56 +365,56 @@ void NodeImpl::run() {
             fds.push_back(net::make_poll(listener_, POLLIN));
             fds.push_back(net::make_poll(udp_, POLLIN));
             for (const auto& [id, peer] : peers_) {
-                if (peer->transport != Transport::Tcp || !peer->socket.valid()) continue;
+                if (peer->transport != Transport::Tcp || !peer->socket.valid() ||
+                    peer->phase == Peer::Phase::Closing) {
+                    continue;
+                }
                 short events = POLLIN;
                 if (peer->phase == Peer::Phase::Connecting) {
                     events = POLLOUT;
-                } else if (!peer->tx_queue.empty()) {
+                } else if (peer->ready_bytes > 0 && !peer->flushing) {
                     events |= POLLOUT;
                 }
                 fds.push_back(net::make_poll(peer->socket, events));
-                owners.push_back(id);
+                owners.push_back(peer.get());
             }
             timeout = poll_timeout(Clock::now());
         }
 
+        const auto polled = Clock::now();
         net::poll(fds.data(), fds.size(), timeout);
+        const bool waited = timeout > 0 && Clock::now() - polled >= kPollWaited;
+        if (!running_) break;
 
+        if (fds[0].revents & POLLIN) drain_wake();
         {
-            std::unique_lock lock(mutex_);
-            if (!running_) break;
-            if (fds[0].revents & POLLIN) drain_wake();
+            std::lock_guard lock(mutex_);
+            Scope scope(*this, loop_outbox_);
             drain_deferred();
             if (fds[1].revents & POLLIN) accept_tcp();
-            const auto hand_off = [&] {
-                if (!events_pending_.load(std::memory_order_relaxed)) return;
-                lock.unlock();
-                dispatch_events();
-                lock.lock();
-            };
-            if (fds[2].revents & POLLIN) {
-                std::size_t budget = 0;
-                while (running_ && budget < kUdpReadBudget) {
-                    udp_drained_ = false;
-                    budget += read_udp(kUdpReadBatch);
-                    hand_off();
-                    if (udp_drained_) break;
-                }
-            }
-            for (std::size_t i = 0; i < owners.size(); ++i) {
-                if (Peer* peer = find_peer(owners[i])) service_tcp(*peer, fds[i + 3].revents);
-                hand_off();
-            }
-            housekeeping(Clock::now());
+        }
+        execute(loop_outbox_);
+
+        if (fds[2].revents & POLLIN) read_udp(waited);
+        for (std::size_t i = 0; i < owners.size() && running_; ++i) {
+            service_tcp(*owners[i], fds[i + 3].revents);
+            if (events_pending_.load(std::memory_order_relaxed)) dispatch_events();
+        }
+
+        {
+            std::lock_guard lock(mutex_);
+            Scope scope(*this, loop_outbox_);
+            housekeeping(now_);
+        }
+        execute(loop_outbox_);
+        {
+            std::lock_guard lock(mutex_);
             reap();
         }
         dispatch_events();
     }
 
-    {
-        std::lock_guard lock(mutex_);
-        shutdown();
-    }
+    shutdown();
     dispatch_events();
 #ifdef _WIN32
     if (config_.high_resolution_timers) timeEndPeriod(1);
@@ -401,13 +422,22 @@ void NodeImpl::run() {
 }
 
 void NodeImpl::shutdown() {
-    drain_deferred();
-    id_scratch_.clear();
-    for (const auto& [id, peer] : peers_) id_scratch_.push_back(id);
-    for (const PeerId id : id_scratch_) {
-        if (Peer* peer = find_peer(id)) close_peer(*peer, Error::Closed);
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, loop_outbox_);
+        drain_deferred();
+        id_scratch_.clear();
+        for (const auto& [id, peer] : peers_) id_scratch_.push_back(id);
+        for (const PeerId id : id_scratch_) {
+            if (Peer* peer = find_peer(id)) close_peer(*peer, Error::Closed);
+        }
     }
-    batch_ = UdpBatch{};
+    execute(loop_outbox_);
+
+    std::unique_lock io(io_mutex_);
+    std::lock_guard lock(mutex_);
+    ++io_generation_;
+    reset_batch();
     peers_.clear();
     udp_peers_.clear();
     dead_.clear();
@@ -418,12 +448,34 @@ void NodeImpl::shutdown() {
     }
     listener_.reset();
     udp_.reset();
-    wake_socket_.reset();
+    {
+        std::lock_guard wake_lock(wake_mutex_);
+        wake_socket_.reset();
+    }
     running_ = false;
 }
 
+void NodeImpl::execute(Outbox& box) {
+    const bool loop = on_loop_thread();
+    while (!box.empty()) {
+        if (!box.datagrams.empty()) {
+            std::shared_lock<std::shared_mutex> io;
+            if (!loop) io = std::shared_lock(io_mutex_);
+            for (OutBatch& batch : box.datagrams) {
+                if (batch.generation == io_generation_) transmit(batch);
+            }
+            box.datagrams.clear();
+        }
+        while (!box.flushes.empty()) {
+            const std::shared_ptr<Peer> peer = std::move(box.flushes.back());
+            box.flushes.pop_back();
+            drive_flush(*peer, box);
+        }
+    }
+}
+
 Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool initiator) {
-    auto owned = std::make_unique<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
+    auto owned = std::make_shared<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
     Peer& peer = *owned;
     if (transport == Transport::Tcp) peer.rx_buffer = pool_.acquire();
     if (transport == Transport::Udp) udp_peers_[remote] = peer.id;
@@ -454,12 +506,16 @@ void NodeImpl::close_peer(Peer& peer, Error reason) {
     if (batch_.peer == &peer) batch_flush();
     if (peer.transport == Transport::Udp && peer.phase == Peer::Phase::Established && reason != Error::Timeout) {
         send_sealed(peer, PacketKind::Close, 0, nullptr, 0);
+        batch_flush();
     }
-    if (peer.transport == Transport::Tcp && peer.phase == Peer::Phase::Established) flush_tcp(peer, true);
+    if (peer.transport == Transport::Tcp && peer.phase == Peer::Phase::Established) {
+        peer.final_flush = true;
+        request_flush(peer);
+    }
 
+    // A TCP socket closes with its Peer, once the last thread writing to it lets go.
     peer.phase = Peer::Phase::Closing;
     peer.close_reason = reason;
-    peer.socket.reset();
     dead_.push_back(peer.id);
 
     Event event;
@@ -479,7 +535,7 @@ void NodeImpl::reap() {
     for (const PeerId id : dead_) {
         const auto it = peers_.find(id);
         if (it == peers_.end()) continue;
-        if (batch_.peer == it->second.get()) batch_ = UdpBatch{};
+        if (batch_.peer == it->second.get()) reset_batch();
         if (it->second->transport == Transport::Udp) {
             const auto mapped = udp_peers_.find(it->second->remote);
             if (mapped != udp_peers_.end() && mapped->second == id) udp_peers_.erase(mapped);
@@ -501,7 +557,7 @@ void NodeImpl::establish(Peer& peer) {
     peer.phase = Peer::Phase::Established;
     peer.handshake.reset();
     peer.handshake_packet.clear();
-    peer.last_rx = Clock::now();
+    peer.last_rx = now_;
     if (peer.handshake_rtt) seed_rtt(peer, *peer.handshake_rtt);
     announce(peer);
 }
@@ -523,9 +579,8 @@ void NodeImpl::housekeeping(Clock::time_point now) {
         Peer* peer = find_peer(id);
         if (peer == nullptr || peer->phase == Peer::Phase::Closing) continue;
 
-        if (peer->transport == Transport::Tcp && !peer->tx_queue.empty() && peer->phase != Peer::Phase::Connecting) {
-            flush_tcp(*peer);
-            if (peer->phase == Peer::Phase::Closing) continue;
+        if (peer->transport == Transport::Tcp && peer->ready_bytes > 0 && peer->phase != Peer::Phase::Connecting) {
+            request_flush(*peer);
         }
 
         if (peer->phase != Peer::Phase::Established) {
@@ -566,68 +621,126 @@ void NodeImpl::seed_rtt(Peer& peer, Clock::duration sample) {
 }
 
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {
-    std::lock_guard lock(mutex_);
-    if (!running_) return Error::NotRunning;
+    Outbox& box = local_outbox();
+    Result<PeerHandle> result = Error::NotRunning;
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
+        result = [&]() -> Result<PeerHandle> {
+            if (!running_) return Error::NotRunning;
 
-    if (options.transport == Transport::Udp) {
-        if (Peer* existing = find_udp_peer(endpoint)) {
-            if (existing->phase == Peer::Phase::Established || existing->initiator) return Error::AlreadyConnected;
-            existing->punch = options.hole_punch;
-            existing->expected_key = options.expected_key;
-            return PeerHandle{existing->id};
-        }
-        Peer& peer = create_peer(Transport::Udp, endpoint, true);
-        peer.punch = options.hole_punch;
-        peer.expected_key = options.expected_key;
-        start_handshake(peer);
-        wake();
-        return PeerHandle{peer.id};
+            if (options.transport == Transport::Udp) {
+                if (Peer* existing = find_udp_peer(endpoint)) {
+                    if (existing->phase == Peer::Phase::Established || existing->initiator) {
+                        return Error::AlreadyConnected;
+                    }
+                    existing->punch = options.hole_punch;
+                    existing->expected_key = options.expected_key;
+                    return PeerHandle{existing->id};
+                }
+                Peer& peer = create_peer(Transport::Udp, endpoint, true);
+                peer.punch = options.hole_punch;
+                peer.expected_key = options.expected_key;
+                start_handshake(peer);
+                wake();
+                return PeerHandle{peer.id};
+            }
+
+            auto opened = net::open_tcp();
+            if (!opened) return opened.error();
+            net::Socket socket = std::move(opened.value());
+            if (auto r = net::set_nonblocking(socket); !r) return r.error();
+            (void)net::set_nodelay(socket);
+
+            auto state = net::connect(socket, endpoint);
+            if (!state) return state.error();
+
+            Peer& peer = create_peer(Transport::Tcp, endpoint, true);
+            peer.expected_key = options.expected_key;
+            peer.socket = std::move(socket);
+            if (state.value() == net::ConnectState::Connected) {
+                peer.phase = Peer::Phase::Handshaking;
+                start_handshake(peer);
+            } else {
+                peer.phase = Peer::Phase::Connecting;
+            }
+            wake();
+            return PeerHandle{peer.id};
+        }();
     }
-
-    auto opened = net::open_tcp();
-    if (!opened) return opened.error();
-    net::Socket socket = std::move(opened.value());
-    if (auto r = net::set_nonblocking(socket); !r) return r.error();
-    (void)net::set_nodelay(socket);
-
-    auto state = net::connect(socket, endpoint);
-    if (!state) return state.error();
-
-    Peer& peer = create_peer(Transport::Tcp, endpoint, true);
-    peer.expected_key = options.expected_key;
-    peer.socket = std::move(socket);
-    if (state.value() == net::ConnectState::Connected) {
-        peer.phase = Peer::Phase::Handshaking;
-        start_handshake(peer);
-    } else {
-        peer.phase = Peer::Phase::Connecting;
-    }
-    wake();
-    return PeerHandle{peer.id};
+    execute(box);
+    return result;
 }
 
 void NodeImpl::disconnect(PeerHandle handle) {
+    Outbox& box = local_outbox();
     {
         std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
         if (Peer* peer = find_peer(handle.id)) close_peer(*peer, Error::Closed);
     }
+    execute(box);
     wake();
 }
 
 Result<void> NodeImpl::send(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags,
                             std::uint8_t channel) {
-    std::lock_guard lock(mutex_);
-    Peer* peer = find_peer(handle.id);
-    if (peer == nullptr || peer->phase == Peer::Phase::Closing) return Error::PeerNotFound;
-    if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
-    return peer->transport == Transport::Tcp ? send_tcp(*peer, parts, flags) : send_udp(*peer, parts, flags, channel);
+    std::size_t total = 0;
+    for (const BufferView part : parts) total += part.size();
+    const MessageSource original(parts, total);
+
+    // Compression runs outside the lock: only the decision to try and its outcome touch the peer.
+    PooledBuffer packed;
+    std::optional<std::size_t> packed_size;
+    bool attempted = false;
+    if (has_flag(flags, SendFlags::Compress) && config_.enable_compression && total >= kMinCompressSize &&
+        total <= config_.max_message_size) {
+        {
+            std::lock_guard lock(mutex_);
+            Peer* peer = find_peer(handle.id);
+            attempted = peer != nullptr && compress_gate(*peer);
+        }
+        if (attempted) {
+            packed = total + 4 <= datagram_pool_.block_size() ? datagram_pool_.acquire(total + 4) : pool_.acquire(total + 4);
+            packed_size = compress_message(original, packed.data(), total + 4);
+        }
+    }
+    const MessageSource compressed(BufferView(packed.data(), packed_size.value_or(0)));
+    const MessageSource& source = packed_size ? compressed : original;
+
+    Outbox& box = local_outbox();
+    Result<void> result;
+    TcpSend tcp;
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
+        Peer* peer = find_peer(handle.id);
+        if (peer == nullptr || peer->phase == Peer::Phase::Closing) {
+            result = Error::PeerNotFound;
+        } else if (peer->phase != Peer::Phase::Established) {
+            result = Error::PeerNotReady;
+        } else {
+            if (attempted) compress_feedback(*peer, packed_size.has_value());
+            if (peer->transport == Transport::Tcp) {
+                result = total > config_.max_message_size ? Result<void>(Error::MessageTooLarge)
+                                                          : stage_tcp(*peer, source, packed_size.has_value(), tcp);
+            } else {
+                result = send_udp(*peer, source, total, packed_size.has_value(), flags, channel);
+            }
+        }
+    }
+    if (tcp.ticket != nullptr) finish_tcp(tcp, source, flags, box);
+    execute(box);
+    return result;
 }
 
 std::size_t NodeImpl::broadcast(std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel) {
-    std::lock_guard lock(mutex_);
     std::vector<PeerId> targets;
-    for (const auto& [id, peer] : peers_) {
-        if (peer->phase == Peer::Phase::Established) targets.push_back(id);
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& [id, peer] : peers_) {
+            if (peer->phase == Peer::Phase::Established) targets.push_back(id);
+        }
     }
     std::size_t delivered = 0;
     for (const PeerId id : targets) {
@@ -637,15 +750,20 @@ std::size_t NodeImpl::broadcast(std::span<const BufferView> parts, SendFlags fla
 }
 
 void NodeImpl::flush() {
-    std::lock_guard lock(mutex_);
-    if (!running_) return;
-    drain_deferred();
-    for (const auto& [id, peer] : peers_) {
-        if (peer->transport == Transport::Tcp && !peer->tx_queue.empty() && peer->phase != Peer::Phase::Connecting &&
-            peer->phase != Peer::Phase::Closing) {
-            flush_tcp(*peer);
+    Outbox& box = local_outbox();
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_) return;
+        Scope scope(*this, box);
+        drain_deferred();
+        for (const auto& [id, peer] : peers_) {
+            if (peer->transport == Transport::Tcp && peer->ready_bytes > 0 &&
+                peer->phase != Peer::Phase::Connecting && peer->phase != Peer::Phase::Closing) {
+                request_flush(*peer);
+            }
         }
     }
+    execute(box);
 }
 
 std::vector<PeerHandle> NodeImpl::peers() const {

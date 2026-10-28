@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **proposed, not applied**. Nothing in the library has been changed for this plan.
+Status: **phase 0 applied** (measurement protocol, K1–K7). Later phases are proposed, not applied.
 
 Sources:
 
@@ -264,26 +264,58 @@ Small costs: `Clock::now` takes 17 ns, under 1% everywhere; `std::function` 1 ns
 
 ### K. Quick wins from the profile, no wire change
 
-- [ ] **K1. Take the AEAD and syscalls out of the global lock.**
+- [x] **K1. Take the AEAD and syscalls out of the global lock.**
   - Reserve the sequence number and the window slot under the lock, then seal and send outside it.
   - Hold per-peer TX state under its own small lock.
   - This removes the 271 µs per message wait on TCP, the 6.4 µs per message wait in the flood, and about 1.5 µs per round trip. It is the first step before C and D.
-- [ ] **K2. Pipeline fragmented sends.**
+  - *Done (phase 0).* The lock now only guards protocol state. A thread that holds it stages its I/O into an outbox (datagrams with their header and nonce, TCP frames reserved in the send queue) and seals and sends after releasing it. The loop thread opens packets and calls `recvfrom`/`recv` without the lock, since the receive state is its own. TCP frames become writable in reservation order, so concurrent senders keep the stream ordered, and one thread at a time owns the socket for writing. Peers are `shared_ptr`s so a thread sealing outside the lock keeps its peer alive. No per-peer lock was needed.
+- [x] **K2. Pipeline fragmented sends.**
   - Flush the USO batch every 6–8 fragments so the receiver starts decrypting while the sender seals the rest.
   - Estimated: −30% scene latency even with today's cipher.
-- [ ] **K3. Fewer standalone acks during floods.**
+  - *Done:* batches are sealed and sent in chunks of 8 datagrams (`kPipelineChunk`).
+- [x] **K3. Fewer standalone acks during floods.**
   - Ack every 16 packets, or once per RTT, and piggyback acks on data more often.
   - Keep immediate acks on holes so E stays fast.
   - Estimated: −25% CPU in the flood.
-- [ ] **K4. Skip the extra `recvfrom` that only returns WouldBlock.**
-- [ ] **K5. Size the datagram pool to the backlog,** or keep tiny payloads inline in a slab ring. This removes the 28% of heap work and page faults on the application thread.
-- [ ] **K6. Seal straight from the user buffer into the TX frame, and decrypt straight into the event buffer.** About 3–4% on TCP.
-- [ ] **K7. Read the clock once per loop pass or per send call.** Under 1%.
+  - *Done:* `kAckEvery` = 16, and messages launched from the backlog may carry an ack. Holes are still acked at once.
+- [x] **K4. Skip the extra `recvfrom` that only returns WouldBlock.**
+  - *Done:* when a blocking poll was woken by a single datagram and the previous wakeup held only one too, the loop goes back to poll instead of probing.
+- [x] **K5. Size the datagram pool to the backlog,** or keep tiny payloads inline in a slab ring. This removes the 28% of heap work and page faults on the application thread.
+  - *Done:* the datagram pool caches up to backlog + window + 1,024 blocks.
+- [x] **K6. Seal straight from the user buffer into the TX frame, and decrypt straight into the event buffer.** About 3–4% on TCP.
+  - *Done for TCP,* in both directions, for uncompressed single-part messages.
+- [x] **K7. Read the clock once per loop pass or per send call.** Under 1%.
+  - *Done:* the clock is read once each time the lock is taken (`now_`).
+
+**Phase 0 results** (*measured*, `zephyr_bench`, pinned to CCD 0, three before/after pairs run interleaved, median of each side; raw files in `bench/results/phase0/`, which git ignores):
+
+| Metric | Before | After | Change |
+|---|---|---|---|
+| TCP 1,200 B flood | 130 K msg/s | 164 K msg/s | +26% |
+| TCP 16 KiB flood | 12.3 K msg/s | 14.8 K msg/s | +21% |
+| TCP 40 B flood | 778 K msg/s | 879 K msg/s | +13% |
+| UDP unreliable 1,200 B flood | 75.9 K msg/s | 84.0 K msg/s | +11% |
+| UDP reliable 40 B flood | 112 K msg/s | 119 K msg/s | +7% |
+| Scene duplex UDP, p50 / p99 | 125 / 306 µs | 31 / 134 µs | −75% / −56% |
+| Scene duplex TCP, p50 / p99 | 124 / 305 µs | 68 / 176 µs | −45% / −42% |
+| Scene 1,000 objects, one fragmented message (`udp-frag`), p50 | 384 µs | 301 µs | −22% |
+| `udp-frag+deferred`, render-thread cost | 247 µs | 35 µs | −86% |
+| Connection, p50 | 918 / 884 µs (TCP / UDP) | 801 / 829 µs | −13% / −6% |
+| UDP round trip, p50 | | | +1 to +4% |
+
+Caveats:
+
+- Run-to-run noise stays large even when pinned: the machine alternates between a fast and a slow state, about 60% apart, and p99 values under loss are bimodal (about 4 ms or 16 ms). Single runs are not enough to judge a p99.
+- `udp-frag+deferred` now seals on the loop thread, so its latency went up (p50 +21%) while the render-thread cost fell by 86%. That is the intended trade-off of `Deferred`.
+- An interleaved A/B on round trips alone shows p50 1–4% slower on UDP. With no contention, the new structure only adds fixed cost: two lock acquisitions per datagram, the outbox, `shared_ptr` reference counts, and a pooled batch buffer per send. Reusing the batch buffer and taking the lock once per received datagram are the obvious next steps.
+- Pitfall met during K1: once `wake()` no longer takes the node lock, `drain_wake()` must still be serialized with it (`wake_mutex_`). Otherwise a wakeup can be lost, and the loop sleeps until its 1 s poll timeout. This stalled TCP floods in about a third of the runs before it was fixed.
+- `zephyr_compare` has not been rerun yet.
 
 ### Measurement protocol
 
-- Pin threads to the same CCD (`SetThreadAffinityMask`, the same for every stack) in `zephyr_bench` and `zephyr_compare`. Otherwise the ±30% spread hides gains of that size.
-- Report which CCD each run used.
+- [x] Pin threads to the same CCD (`SetThreadAffinityMask`, the same for every stack) in `zephyr_bench` and `zephyr_compare`. Otherwise the ±30% spread hides gains of that size.
+- [x] Report which CCD each run used.
+- *Done:* `--ccd N|none` (default 0) in both tools pins the whole process to one L3 domain (`bench/affinity.hpp`), so every thread, including those of the other stacks, inherits it. The CCD is printed, and `zephyr_bench` writes it to the CSV as `meta,affinity,ccd`.
 
 ## 4. Order of work
 

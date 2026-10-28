@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "affinity.hpp"
 #include "platform/net.hpp"
 #include "zephyr/core/endian.hpp"
 #include "zephyr/crypto/cipher.hpp"
@@ -37,6 +38,7 @@ namespace {
 struct Options {
     bool quick = false;
     int repeat = 1;
+    int ccd = 0;
     std::string csv;
     std::string filter;
 };
@@ -1171,8 +1173,9 @@ int compare(const std::string& before_path, const std::string& after_path) {
 }
 
 void usage() {
-    std::cout << "usage: zephyr_bench [--quick] [--repeat N] [--csv FILE]\n"
+    std::cout << "usage: zephyr_bench [--quick] [--repeat N] [--csv FILE] [--ccd N|none]\n"
                  "         [--filter micro|connect|rtt|throughput|recv|repair|peers|scene|scene-loss|scene-duplex]\n"
+                 "       --ccd pins every thread to one CCD (L3 domain), CCD 0 by default\n"
                  "       zephyr_bench --compare BEFORE.csv AFTER.csv\n";
 }
 
@@ -1189,6 +1192,9 @@ int main(int argc, char** argv) {
             g_options.filter = argv[++i];
         } else if (arg == "--repeat" && i + 1 < argc) {
             g_options.repeat = std::max(1, std::stoi(argv[++i]));
+        } else if (arg == "--ccd" && i + 1 < argc) {
+            const std::string value = argv[++i];
+            g_options.ccd = value == "none" ? -1 : std::stoi(value);
         } else if (arg == "--compare" && i + 2 < argc) {
             return compare(argv[i + 1], argv[i + 2]);
         } else {
@@ -1197,6 +1203,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bench_affinity::Pinning pinning = bench_affinity::pin_process_to_ccd(g_options.ccd);
 #ifdef _WIN32
     timeBeginPeriod(1);
 #endif
@@ -1207,8 +1214,9 @@ int main(int argc, char** argv) {
     for (int run = 0; run < g_options.repeat; ++run) {
         std::cout << "zephyr benchmark" << (g_options.quick ? " (quick)" : "") << ", loopback 127.0.0.1";
         if (g_options.repeat > 1) std::cout << ", run " << run + 1 << "/" << g_options.repeat;
-        std::cout << "\n";
+        std::cout << "\n" << pinning.describe() << "\n";
         g_rows.clear();
+        record("meta", "affinity", "ccd", pinning.pinned ? pinning.ccd : -1, "index");
         bench_micro();
         bench_connect();
         bench_rtt();

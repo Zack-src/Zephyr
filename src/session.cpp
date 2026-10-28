@@ -17,20 +17,6 @@ void NodeImpl::violation(Peer& peer) {
     if (peer.transport == Transport::Tcp) close_peer(peer, Error::ProtocolViolation);
 }
 
-void NodeImpl::dispatch(Peer& peer, Byte* frame, const PacketHeader& header) {
-    switch (header.kind) {
-        case PacketKind::HandshakeInit:
-        case PacketKind::HandshakeResponse:
-        case PacketKind::HandshakeFinish:
-            if (header.length > kHandshakeMaxBody) return violation(peer);
-            on_handshake(peer, header, frame + kHeaderSize);
-            return;
-        default:
-            on_sealed(peer, header, frame);
-            return;
-    }
-}
-
 void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* body) {
     const BufferView view(body, header.length);
     const auto now = Clock::now();
@@ -105,19 +91,21 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
     }
 }
 
-void NodeImpl::on_sealed(Peer& peer, const PacketHeader& header, Byte* frame) {
-    if (!peer.keys_ready || header.length < kTagSize) return violation(peer);
+// Runs on the loop thread without the lock: keys, replay window and stream counter belong to that thread.
+// The body is opened in place, or into plain when given.
+Opened NodeImpl::open_sealed(Peer& peer, const PacketHeader& header, Byte* frame, Byte* plain) {
+    if (!peer.keys_ready || header.length < kTagSize) return Opened::Violation;
     const bool stream = peer.transport == Transport::Tcp;
 
     if (stream ? header.sequence != peer.rx_expected : !peer.window.accepts(header.sequence)) {
-        return violation(peer);
+        return Opened::Violation;
     }
 
     Byte* body = frame + kHeaderSize;
     const std::size_t size = header.length - kTagSize;
-    if (!peer.rx.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size, body)) {
-        if (stream) close_peer(peer, Error::DecryptionFailed);
-        return;
+    if (!peer.rx.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
+                      plain != nullptr ? plain : body)) {
+        return Opened::Failed;
     }
 
     if (stream) {
@@ -125,13 +113,26 @@ void NodeImpl::on_sealed(Peer& peer, const PacketHeader& header, Byte* frame) {
     } else {
         peer.window.commit(header.sequence);
     }
-    peer.last_rx = Clock::now();
+    return Opened::Ok;
+}
+
+void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, Byte* body, PooledBuffer* owned) {
+    if (peer.phase == Peer::Phase::Closing) return;
+    const bool stream = peer.transport == Transport::Tcp;
+    if (opened == Opened::Violation) return violation(peer);
+    if (opened == Opened::Failed) {
+        if (stream) close_peer(peer, Error::DecryptionFailed);
+        return;
+    }
+
+    const std::size_t size = header.length - kTagSize;
+    peer.last_rx = now_;
     if (peer.phase == Peer::Phase::Handshaking && peer.initiator) establish(peer);
     if (peer.phase != Peer::Phase::Established) return;
 
     switch (header.kind) {
         case PacketKind::Data:
-            on_data(peer, header, body, size);
+            on_data(peer, header, body, size, owned);
             return;
         case PacketKind::Ack:
             if (stream || size != kAckBlockSize) return violation(peer);
@@ -149,13 +150,13 @@ void NodeImpl::on_sealed(Peer& peer, const PacketHeader& header, Byte* frame) {
     }
 }
 
-void NodeImpl::on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size) {
+void NodeImpl::on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size, PooledBuffer* owned) {
     const std::uint8_t flags = header.flags;
     const std::uint8_t channel = header.channel;
 
     if (peer.transport == Transport::Tcp) {
         if ((flags & ~header_flags::kCompressed) != 0) return violation(peer);
-        deliver(peer, flags, channel, header.sequence, body, size);
+        deliver(peer, flags, channel, header.sequence, body, size, owned);
         return;
     }
 
@@ -193,7 +194,7 @@ void NodeImpl::on_data(Peer& peer, const PacketHeader& header, Byte* body, std::
         if (!rel.any_received || static_cast<std::int32_t>(rseq - rel.largest_received) > 0) {
             rel.any_received = true;
             rel.largest_received = rseq;
-            rel.largest_received_at = Clock::now();
+            rel.largest_received_at = now_;
         }
         schedule_ack(peer, !in_order);
     }
@@ -301,7 +302,7 @@ void NodeImpl::receive_fragment(Assembly& assembly, std::uint16_t index, std::ui
         assembly.flags = flags;
         assembly.channel = channel;
         assembly.sequence = sequence;
-        assembly.created = Clock::now();
+        assembly.created = now_;
         assembly.buffer = count == 1 ? datagram_pool_.acquire(size) : pool_.acquire(count * kFragmentChunk);
     }
     if (assembly.count != count || assembly.have[index]) return;
@@ -320,8 +321,9 @@ void NodeImpl::expire_assemblies(Peer& peer, Clock::time_point now) {
     }
 }
 
+// owned, when given, already holds the uncompressed message: it is handed over instead of copied.
 void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std::uint64_t sequence,
-                       const Byte* data, std::size_t size) {
+                       const Byte* data, std::size_t size, PooledBuffer* owned) {
     Event event;
     event.kind = Event::Kind::Message;
     event.peer = PeerHandle{peer.id};
@@ -342,6 +344,9 @@ void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std
             return;
         }
         event.size = original;
+    } else if (owned != nullptr && *owned) {
+        event.data = std::move(*owned);
+        event.size = size;
     } else {
         event.data = size <= datagram_pool_.block_size() ? datagram_pool_.acquire(size) : pool_.acquire(size);
         if (size != 0) std::memcpy(event.data.data(), data, size);
@@ -351,56 +356,46 @@ void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std
     emit(std::move(event));
 }
 
-std::optional<std::size_t> NodeImpl::try_compress(Peer& peer, const MessageSource& source, SendFlags flags, Byte* out,
-                                                  std::size_t capacity) {
+bool NodeImpl::compress_gate(Peer& peer) {
+    if (peer.compress_skip == 0) return true;
+    --peer.compress_skip;
+    return false;
+}
+
+void NodeImpl::compress_feedback(Peer& peer, bool packed) {
+    if (packed) {
+        peer.compress_failures = 0;
+        return;
+    }
+    peer.compress_failures = std::min(peer.compress_failures + 1, 6u);
+    peer.compress_skip = (1u << peer.compress_failures) - 1;
+}
+
+// Thread-safe: touches no node state besides the pools.
+std::optional<std::size_t> NodeImpl::compress_message(const MessageSource& source, Byte* out, std::size_t capacity) {
     const std::size_t total = source.size();
-    if (!has_flag(flags, SendFlags::Compress) || !config_.enable_compression || total < kMinCompressSize ||
-        capacity < 5) {
-        return std::nullopt;
-    }
-    if (peer.compress_skip > 0) {
-        --peer.compress_skip;
-        return std::nullopt;
-    }
+    if (total < 5 || capacity < 5) return std::nullopt;
 
     BufferView input;
+    PooledBuffer gathered;
     if (const auto single = source.contiguous()) {
         input = *single;
     } else {
-        if (!gather_scratch_ || gather_scratch_.capacity() < total) gather_scratch_ = pool_.acquire(total);
-        source.copy(0, total, gather_scratch_.data());
-        input = BufferView(gather_scratch_.data(), total);
+        gathered = total <= datagram_pool_.block_size() ? datagram_pool_.acquire(total) : pool_.acquire(total);
+        source.copy(0, total, gathered.data());
+        input = BufferView(gathered.data(), total);
     }
 
     const std::size_t budget = std::min(total - 5, capacity - 4);
     const auto packed = compression::compress(input, MutableBufferView(out + 4, budget));
-    if (!packed) {
-        peer.compress_failures = std::min(peer.compress_failures + 1, 6u);
-        peer.compress_skip = (1u << peer.compress_failures) - 1;
-        return std::nullopt;
-    }
-    peer.compress_failures = 0;
+    if (!packed) return std::nullopt;
     store_le32(out, static_cast<std::uint32_t>(total));
     return 4 + packed.value();
 }
 
-Result<Built> NodeImpl::build_inner(Peer& peer, std::span<const BufferView> parts, SendFlags flags, Byte* out,
-                                    std::size_t capacity) {
-    std::size_t total = 0;
-    for (const BufferView part : parts) total += part.size();
-    if (total > config_.max_message_size) return Error::MessageTooLarge;
-
-    const MessageSource source(parts, total);
-    if (const auto packed = try_compress(peer, source, flags, out, capacity)) {
-        return Built{*packed, header_flags::kCompressed};
-    }
-    if (total > capacity) return Error::MessageTooLarge;
-    source.copy(0, total, out);
-    return Built{total, 0};
-}
-
-std::size_t NodeImpl::seal_in_place(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel, Byte* frame,
-                                    std::size_t body_size) {
+// Writes the header of a sealed frame and reserves its nonce. The body is sealed later, possibly unlocked.
+std::uint64_t NodeImpl::encode_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, std::uint8_t channel,
+                                      Byte* frame, std::size_t body_size) {
     PacketHeader header;
     header.kind = kind;
     header.flags = flags;
@@ -408,11 +403,8 @@ std::size_t NodeImpl::seal_in_place(Peer& peer, PacketKind kind, std::uint8_t fl
     header.length = static_cast<std::uint32_t>(body_size + kTagSize);
     header.sequence = peer.tx.next_sequence();
     encode_header(header, frame);
-
-    Byte* body = frame + kHeaderSize;
-    peer.tx.seal(header.sequence, BufferView(frame, kHeaderSize), body, body_size, body, body + body_size);
-    peer.last_tx = Clock::now();
-    return kHeaderSize + body_size + kTagSize;
+    peer.last_tx = now_;
+    return header.sequence;
 }
 
 void NodeImpl::send_plain(Peer& peer, PacketKind kind, const Byte* body, std::size_t size) {
@@ -424,41 +416,41 @@ void NodeImpl::send_plain(Peer& peer, PacketKind kind, const Byte* body, std::si
     peer.handshake_retransmits = 0;
 
     if (peer.transport == Transport::Tcp) {
-        Byte* frame = reserve_tx(peer, total);
+        TxTicket& ticket = reserve_tx(peer, total);
+        Byte* frame = ticket.block->buffer.data() + ticket.begin;
         encode_header(header, frame);
         std::memcpy(frame + kHeaderSize, body, size);
-        commit_tx(peer, total);
+        complete_tx(peer, ticket);
         return;
     }
 
     encode_header(header, udp_tx_.data());
     std::memcpy(udp_tx_.data() + kHeaderSize, body, size);
-    transmit_datagram(peer, udp_tx_.data(), total);
     peer.handshake_packet.assign(udp_tx_.begin(), udp_tx_.begin() + static_cast<std::ptrdiff_t>(total));
+    transmit_datagram(peer, peer.handshake_packet.data(), total);
     peer.last_handshake_tx = peer.handshake_sent_at;
 }
 
+// Small control frames. On TCP they are sealed right away, under the lock, to keep the stream in order.
 void NodeImpl::send_sealed(Peer& peer, PacketKind kind, std::uint8_t flags, const Byte* body, std::size_t size) {
-    const std::size_t total = kHeaderSize + size + kTagSize;
-    const bool stream = peer.transport == Transport::Tcp;
-    Byte* frame = stream ? reserve_tx(peer, total) : udp_tx_.data();
-    if (size != 0) std::memcpy(frame + kHeaderSize, body, size);
-    seal_in_place(peer, kind, flags, 0, frame, size);
-    if (stream) {
-        commit_tx(peer, total);
-    } else {
-        transmit_datagram(peer, frame, total);
+    if (peer.transport == Transport::Tcp) {
+        TxTicket& ticket = reserve_tx(peer, kHeaderSize + size + kTagSize);
+        Byte* frame = ticket.block->buffer.data() + ticket.begin;
+        Byte* sealed = frame + kHeaderSize;
+        if (size != 0) std::memcpy(sealed, body, size);
+        const std::uint64_t sequence = encode_sealed(peer, kind, flags, 0, frame, size);
+        peer.tx.seal(sequence, BufferView(frame, kHeaderSize), sealed, size, sealed, sealed + size);
+        complete_tx(peer, ticket);
+        return;
     }
+    Byte* frame = batch_slot(peer, false);
+    if (size != 0) std::memcpy(frame + kHeaderSize, body, size);
+    batch_commit(peer, kind, flags, 0, size);
 }
 
 void NodeImpl::transmit_datagram(Peer& peer, const Byte* data, std::size_t size) {
-    if (config_.udp_loss_simulation > 0.0) {
-        std::uniform_real_distribution<double> dice(0.0, 1.0);
-        if (dice(loss_rng_) < config_.udp_loss_simulation) return;
-    }
-    ++stats_.datagrams_sent;
-    ++stats_.send_calls;
-    net::send_to(udp_, data, size, peer.remote);
+    std::memcpy(batch_slot(peer, false), data, size);
+    batch_stage(peer, size, size, 0, false);
 }
 
 }  // namespace zephyr::detail

@@ -292,7 +292,7 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
     if (size <= segment) return send_to(socket, data, size, to);
 
 #if defined(_WIN32) || defined(ZEPHYR_HAS_UDP_SEGMENT)
-    if (offload_) {
+    if (offload_available()) {
         sockaddr_in address = to_native(to);
 #if defined(_WIN32)
         WSABUF buffer{static_cast<ULONG>(size), reinterpret_cast<CHAR*>(const_cast<Byte*>(data))};
@@ -336,7 +336,7 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
         if (is_would_block(errno)) return {IoStatus::WouldBlock, 0};
         if (errno != EINVAL && errno != EOPNOTSUPP && errno != EIO) return {IoStatus::Failed, 0};
 #endif
-        offload_ = false;
+        offload_.store(false, std::memory_order_relaxed);
     }
 #endif
 

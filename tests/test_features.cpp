@@ -83,6 +83,44 @@ std::vector<Byte> numbered(std::uint32_t value, std::size_t size) {
     return out;
 }
 
+// Message index of one sending thread: thread, index, then a pattern that is compressible when asked.
+std::vector<Byte> tagged(std::uint32_t thread, std::uint32_t index, std::size_t size, bool compressible) {
+    std::vector<Byte> out(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        out[i] = compressible ? static_cast<Byte>("zephyr"[i % 6]) : static_cast<Byte>(thread * 131 + index * 31 + i * 7);
+    }
+    store_le32(out.data(), thread);
+    store_le32(out.data() + 4, index);
+    return out;
+}
+
+struct Tally {
+    explicit Tally(std::size_t threads) : next(threads, 0) {}
+
+    void check(std::span<const Byte> data, std::size_t size_of(std::uint32_t), bool compressible_of(std::uint32_t)) {
+        std::lock_guard lock(mutex);
+        if (data.size() < 8) {
+            ok = false;
+            return;
+        }
+        const std::uint32_t thread = load_le32(data.data());
+        const std::uint32_t index = load_le32(data.data() + 4);
+        if (thread >= next.size() || index != next[thread]) {
+            ok = false;
+            return;
+        }
+        ++next[thread];
+        const auto expected = tagged(thread, index, size_of(index), compressible_of(index));
+        if (!std::equal(data.begin(), data.end(), expected.begin(), expected.end())) ok = false;
+        ++received;
+    }
+
+    std::mutex mutex;
+    std::vector<std::uint32_t> next;
+    std::atomic<std::size_t> received{0};
+    bool ok = true;
+};
+
 }  // namespace
 
 ZTEST(replay_window_tracks_512_packets) {
@@ -267,6 +305,137 @@ ZTEST(reliable_order_survives_the_16_bit_channel_counter_wrap) {
     ZCHECK(ztest::wait_until([&] { return received.load() == count; }, std::chrono::seconds(30)));
     std::lock_guard lock(mutex);
     ZCHECK(ordered);
+}
+
+namespace {
+
+std::size_t tcp_size(std::uint32_t index) { return std::array<std::size_t, 4>{40, 3000, 70000, 9}[index % 4]; }
+bool tcp_compressible(std::uint32_t index) { return index % 3 == 0; }
+
+std::size_t udp_size(std::uint32_t index) { return std::array<std::size_t, 3>{40, 1200, 5000}[index % 3]; }
+bool udp_compressible(std::uint32_t index) { return index % 5 == 0; }
+
+}  // namespace
+
+// Senders seal outside the node lock: frames from concurrent threads must still reach the stream whole and in
+// each thread's order.
+ZTEST(tcp_concurrent_senders_keep_each_thread_in_order) {
+    Pair pair;
+    constexpr std::uint32_t threads = 4;
+    constexpr std::uint32_t count = 300;
+    Tally tally(threads);
+    pair.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        tally.check(data, tcp_size, tcp_compressible);
+    });
+    ZCHECK(pair.open(Transport::Tcp));
+
+    std::atomic<std::uint32_t> failures{0};
+    std::vector<std::thread> senders;
+    for (std::uint32_t t = 0; t < threads; ++t) {
+        senders.emplace_back([&, t] {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto message = tagged(t, i, tcp_size(i), tcp_compressible(i));
+                SendFlags flags = std::array<SendFlags, 3>{SendFlags::None, SendFlags::LowLatency, SendFlags::Deferred}[i % 3];
+                if (tcp_compressible(i)) flags |= SendFlags::Compress;
+                for (;;) {
+                    const auto sent = pair.client.send_to(pair.to_server, message, flags);
+                    if (sent) break;
+                    if (sent.error() != Error::WouldBlock) {
+                        ++failures;
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (auto& sender : senders) sender.join();
+    pair.client.flush();
+    ZCHECK_EQ(failures.load(), 0u);
+    ZCHECK(ztest::wait_until([&] { return tally.received.load() == threads * count; }, std::chrono::seconds(30)));
+    std::lock_guard lock(tally.mutex);
+    ZCHECK(tally.ok);
+}
+
+// Application threads stage reliable sends while the loop thread acknowledges, retransmits and echoes.
+ZTEST(udp_concurrent_reliable_senders_with_loss_and_echo) {
+    NodeConfig lossy;
+    lossy.udp_loss_simulation = 0.05;
+    Pair pair(lossy, lossy);
+    constexpr std::uint32_t threads = 4;
+    constexpr std::uint32_t count = 400;
+    Tally at_server(threads);
+    Tally at_client(threads);
+    pair.server.on_message([&](PeerHandle peer, std::span<const Byte> data, MessageInfo info) {
+        at_server.check(data, udp_size, udp_compressible);
+        (void)pair.server.send_to(peer, data, SendFlags::Reliable, info.channel);
+    });
+    pair.client.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        at_client.check(data, udp_size, udp_compressible);
+    });
+    ZCHECK(pair.open(Transport::Udp));
+
+    std::atomic<std::uint32_t> failures{0};
+    std::vector<std::thread> senders;
+    for (std::uint32_t t = 0; t < threads; ++t) {
+        senders.emplace_back([&, t] {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto message = tagged(t, i, udp_size(i), udp_compressible(i));
+                SendFlags flags = SendFlags::Reliable;
+                if (udp_compressible(i)) flags |= SendFlags::Compress;
+                if (i % 7 == 0) flags |= SendFlags::Deferred;
+                for (;;) {
+                    const auto sent = pair.client.send_to(pair.to_server, message, flags, static_cast<std::uint8_t>(t));
+                    if (sent) break;
+                    if (sent.error() != Error::WouldBlock) {
+                        ++failures;
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (auto& sender : senders) sender.join();
+    pair.client.flush();
+    ZCHECK_EQ(failures.load(), 0u);
+    ZCHECK(ztest::wait_until([&] { return at_client.received.load() == threads * count; }, std::chrono::seconds(30)));
+    std::lock_guard server_lock(at_server.mutex);
+    std::lock_guard client_lock(at_client.mutex);
+    ZCHECK(at_server.ok);
+    ZCHECK(at_client.ok);
+}
+
+ZTEST(disconnect_and_stop_while_threads_are_sending) {
+    for (const bool disconnect_first : {true, false}) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        Pair pair;
+        ZCHECK(pair.open(transport));
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> senders;
+        for (std::uint32_t t = 0; t < 3; ++t) {
+            senders.emplace_back([&, t] {
+                std::uint32_t i = 0;
+                while (!stop) {
+                    const SendFlags flags = transport == Transport::Udp && i % 2 ? SendFlags::Reliable : SendFlags::None;
+                    (void)pair.client.send_to(pair.to_server, tagged(t, i, i % 2 ? 9000 : 100, false), flags);
+                    ++i;
+                }
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (disconnect_first) {
+            pair.client.disconnect(pair.to_server);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            ZCHECK(!pair.client.send_to(pair.to_server, numbered(1, 10)));
+        }
+        pair.client.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ZCHECK(!pair.client.send_to(pair.to_server, numbered(1, 10)));
+        stop = true;
+        for (auto& sender : senders) sender.join();
+    }
+    }
 }
 
 ZTEST(reliable_channels_are_independent) {
