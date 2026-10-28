@@ -237,6 +237,7 @@ void NodeImpl::open_packet(Peer& peer) {
     stage.open_size = 0;
     stage.eliciting = false;
     stage.any_message = false;
+    stage.to_end = false;
     stage.chunks.clear();
 }
 
@@ -256,6 +257,7 @@ Byte* NodeImpl::begin_frame(Peer& peer, const frames::Message& message) {
     stage.open_size += frames::message_overhead(message.flags, message.length) + message.length;
     if (stage.any_message) bump(stats_.messages_packed);
     stage.any_message = true;
+    if (message.flags & frames::flags::kToEnd) stage.to_end = true;
     mark_staged(peer, deferring_);
     return payload;
 }
@@ -267,7 +269,7 @@ void NodeImpl::close_packet(Peer& peer) {
     if (!stage.open) return;
     Reliability& rel = peer.reliability;
     bool ack = false;
-    if (rel.ack_pending && !rel.received.empty()) {
+    if (rel.ack_pending && !rel.received.empty() && !stage.to_end) {
         std::uint64_t delay = 0;
         if (now_ > rel.largest_received_at) {
             delay = static_cast<std::uint64_t>(
@@ -537,7 +539,10 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
     Reliability& rel = peer.reliability;
     std::size_t head = 0;
     std::size_t count = 1;
-    if (frames::message_overhead(frame_flags, size) + size > kMaxDatagramPayload) {
+    if (frames::message_overhead(frame_flags, size) + size > kMaxDatagramPayload &&
+        frames::message_overhead(frame_flags | frames::flags::kToEnd, size) + size <= kMaxDatagramPayload) {
+        frame_flags |= frames::flags::kToEnd;  // fits a packet of its own without its length field
+    } else if (frames::message_overhead(frame_flags, size) + size > kMaxDatagramPayload) {
         frame_flags |= frames::flags::kFragment;
         // The head piece is cut to the open packet only when it goes into it now: nothing waits to be sent first.
         const bool idle = rel.resend.empty() && rel.next_unsent == rel.chunk_end();
@@ -557,7 +562,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
     rel.stored_bytes += size;
     std::size_t offset = 0;
     for (std::size_t i = 0; i < count; ++i) {
-        const std::size_t length = i == 0 && head != 0 ? head : std::min(kFullPiece, size - offset);
+        const std::size_t length = count == 1 ? size : i == 0 && head != 0 ? head : std::min(kFullPiece, size - offset);
         OutChunk& chunk = rel.chunks.push_back();
         chunk.data = data != nullptr ? data + offset : nullptr;
         chunk.id = id;
@@ -582,6 +587,17 @@ void NodeImpl::send_unreliable(Peer& peer, const MessageSource& source, std::uin
     message.id = peer.unreliable.next_message++;
 
     const std::size_t whole = frames::message_overhead(flags, size) + size;
+    if (whole > kMaxDatagramPayload &&
+        frames::message_overhead(flags | frames::flags::kToEnd, size) + size <= kMaxDatagramPayload) {
+        // A packet of its own, without the length field.
+        close_packet(peer);
+        open_packet(peer);
+        message.flags |= frames::flags::kToEnd;
+        message.length = static_cast<std::uint32_t>(size);
+        source.copy(0, size, begin_frame(peer, message));
+        close_packet(peer);
+        return;
+    }
     if (whole <= kMaxDatagramPayload) {
         if (packet_room(peer) < whole) close_packet(peer);
         open_packet(peer);
@@ -654,7 +670,10 @@ void NodeImpl::fill(Peer& peer) {
         const std::uint64_t id = resend ? rel.resend.front() : rel.next_unsent;
         OutChunk& chunk = rel.chunk(id);
         const std::size_t need = frames::message_overhead(chunk.flags, chunk.length) + chunk.length;
-        if (stage.open && packet_room(peer) < need) close_packet(peer);
+        const bool to_end = (chunk.flags & frames::flags::kToEnd) != 0;
+        if (stage.open && (packet_room(peer) < need || stage.to_end || (to_end && stage.open_size != 0))) {
+            close_packet(peer);
+        }
         if (!(stage.open && stage.eliciting) && !rel.sent.can_launch(resend ? kSentRing - 1 : kReliableWindow)) return;
 
         open_packet(peer);
@@ -678,6 +697,7 @@ void NodeImpl::fill(Peer& peer) {
         } else {
             ++rel.next_unsent;
         }
+        if (to_end) close_packet(peer);
     }
 }
 

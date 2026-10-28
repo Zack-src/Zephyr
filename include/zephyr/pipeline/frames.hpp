@@ -13,11 +13,12 @@
 //            then per extra range: gap (varint), range (varint). The first range covers [largest - first, largest];
 //            each next one ends gap + 2 below the start of the previous one and covers range + 1 packet numbers
 //            (the encoding of QUIC, RFC 9000 section 19.3).
-//   MESSAGE  0x80 | flags, channel (u8), [id (u32)], [index (u16), count (u16), offset (u32)], length (varint),
+//   MESSAGE  0x80 | flags, channel (u8), [id (u32)], [index (u16), count (u16), offset (u32)], [length (varint)],
 //            payload. The id is present when the message is reliable, sequenced or a fragment: the channel counter
 //            of a reliable message (ordered and unordered have separate counters), the message number of an
 //            unreliable one. Index, count and offset are present for a fragment: piece index of count pieces, and
 //            the byte offset of the piece in the message. Pieces may have any size; the last one ends the message.
+//            With flag kToEnd there is no length: the payload runs to the end of the packet.
 //
 // Integers are little endian, varints are QUIC's (two high bits give the length: 1, 2, 4 or 8 bytes).
 namespace zephyr::frames {
@@ -32,7 +33,10 @@ inline constexpr std::uint8_t kUnordered = 1 << 1;  // reliable only
 inline constexpr std::uint8_t kSequenced = 1 << 2;  // unreliable only
 inline constexpr std::uint8_t kCompressed = 1 << 3;
 inline constexpr std::uint8_t kFragment = 1 << 4;
-inline constexpr std::uint8_t kKnown = 0x1F;
+// No length field: the payload runs to the end of the packet (the last frame only). Lets a message of up to 2 bytes
+// more fit a packet of its own.
+inline constexpr std::uint8_t kToEnd = 1 << 5;
+inline constexpr std::uint8_t kKnown = 0x3F;
 }  // namespace flags
 
 // Ranges an ACK frame may carry, the first included.
@@ -65,7 +69,8 @@ inline constexpr bool has_id(std::uint8_t message_flags) noexcept {
 
 // Bytes in front of the payload of a MESSAGE frame.
 constexpr std::size_t message_overhead(std::uint8_t message_flags, std::size_t length) noexcept {
-    return 2 + varint_size(length) + (has_id(message_flags) ? 4 : 0) + ((message_flags & flags::kFragment) ? 8 : 0);
+    return 2 + ((message_flags & flags::kToEnd) ? 0 : varint_size(length)) + (has_id(message_flags) ? 4 : 0) +
+           ((message_flags & flags::kFragment) ? 8 : 0);
 }
 // Writes the frame up to its payload (message.data is not used) and returns where the payload goes.
 Byte* write_message(Byte* out, const Message& message) noexcept;

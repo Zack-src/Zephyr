@@ -1234,17 +1234,55 @@ std::size_t burst_size(std::uint32_t i) { return i % 7 == 3 ? 5000 : 100; }
 
 }  // namespace
 
+ZTEST(udp_messages_that_fill_a_packet_are_not_fragmented) {
+    // 1,360 B (a scene message of 42 objects) fitted one datagram in protocol 4; with a frame header it fits only
+    // without its length field. Reliable or not, it must still take one packet, and arrive whole after a loss. Sizes
+    // just above a full fragment piece (1,350 B) are covered too: they were once cut to it. The client's network
+    // thread is held while sending, so the packet count is only that of the sends (no probe, no ack).
+    std::atomic<bool> drop_first{true};
+    Inbox inbox;
+    RelayLink link([&](const Relay::Packet& p) {
+        if (p.to_server && p.reliable != std::string::npos && drop_first.exchange(false)) return Relay::Action::Drop;
+        return Relay::Action::Forward;
+    });
+    inbox.attach(link.server);
+    ZCHECK(link.open());
+    LoopStall stall(link);
+    ZCHECK(stall.hold());
+
+    constexpr std::array<std::size_t, 5> kSizes{1351, 1355, 1358, 1359, 1360};
+    const std::array<SendFlags, 4> kinds{SendFlags::Reliable, SendFlags::Reliable | SendFlags::Unordered,
+                                         SendFlags::Sequenced, SendFlags::None};
+    for (std::uint32_t i = 0; i < kinds.size(); ++i) {
+        for (const std::size_t size : kSizes) {
+            const NodeStats before = link.client.stats();
+            ZCHECK(link.client.send_to(link.to_server, numbered(i, size), kinds[i], static_cast<std::uint8_t>(i)));
+            ZCHECK_EQ(link.client.stats().datagrams_sent - before.datagrams_sent, 1u);
+        }
+    }
+    stall.release();
+    // The first reliable one was dropped and resent; every message arrives whole.
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == kSizes.size() * kinds.size(); }));
+    std::lock_guard lock(inbox.mutex);
+    for (const auto& message : inbox.messages) {
+        const std::uint32_t i = load_le32(message.data());
+        ZCHECK(message == numbered(i, message.size()));
+        ZCHECK(std::find(kSizes.begin(), kSizes.end(), message.size()) != kSizes.end());
+    }
+    ZCHECK_EQ(link.relay->dropped(), 1u);
+}
+
 ZTEST(udp_deferred_messages_and_fragments_share_packets_and_survive_loss) {
     // Phase 1 checks the packing, phase 2 drops the first and the third packet of the burst: each carries several
     // frames, among them pieces of the fragmented message, and their pieces must come back in new packets.
     std::atomic<bool> lossy{false};
     std::atomic<std::size_t> lossy_rank{0};
+    ChannelLog log;
     RelayLink link([&](const Relay::Packet& p) {
         if (!lossy || !p.to_server || p.reliable == std::string::npos) return Relay::Action::Forward;
         const std::size_t rank = lossy_rank++;
         return rank == 0 || rank == 2 ? Relay::Action::Drop : Relay::Action::Forward;
     });
-    ChannelLog log;
     log.attach(link.server, burst_size);
     ZCHECK(link.open());
     LoopStall stall(link);
@@ -1287,9 +1325,9 @@ ZTEST(udp_deferred_messages_and_fragments_share_packets_and_survive_loss) {
 ZTEST(udp_queued_messages_of_all_kinds_share_packets_and_keep_their_semantics) {
     // Ordered and unordered reliable, sequenced and plain unreliable messages, small and fragmented, queued while the
     // network thread is held: flush() sends them in a few packets of mixed frames.
+    ChannelLog log;
     RelayLink link([](const Relay::Packet&) { return Relay::Action::Forward; });
     const auto size_of = [](std::uint32_t i) -> std::size_t { return i % 50 == 17 ? 3000 : 20 + (i * 13) % 60; };
-    ChannelLog log;
     log.attach(link.server, size_of);
     ZCHECK(link.open());
     LoopStall stall(link);
@@ -1344,6 +1382,8 @@ ZTEST(udp_lost_unreliable_packets_leave_gaps_that_resend_no_reliable_packet) {
     // packets are told apart from those of the burst by their size.
     std::atomic<std::size_t> first_size{0};
     std::atomic<bool> hole{false};
+    Inbox inbox;
+    std::atomic<bool> stalled{false};
     RelayLink link([&](const Relay::Packet& p) {
         if (!p.to_server) return Relay::Action::Forward;
         if (p.kind == PacketKind::Data && (p.flags & header_flags::kReliable) == 0) return Relay::Action::Drop;
@@ -1351,8 +1391,6 @@ ZTEST(udp_lost_unreliable_packets_leave_gaps_that_resend_no_reliable_packet) {
         if (p.reliable != std::string::npos && p.size != first_size && !hole.exchange(true)) return Relay::Action::Drop;
         return Relay::Action::Forward;
     });
-    Inbox inbox;
-    std::atomic<bool> stalled{false};
     link.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
         if (!stalled.exchange(true)) std::this_thread::sleep_for(std::chrono::milliseconds(150));
         std::lock_guard lock(inbox.mutex);
@@ -1386,12 +1424,12 @@ ZTEST(udp_pieces_lost_at_the_end_of_an_epoch_are_resent_under_the_next_key) {
         Shift() { zephyr::testing::set_rekey_shift(9); }
         ~Shift() { zephyr::testing::set_rekey_shift(0); }
     } shift;
+    ChannelLog log;
     RelayLink link([](const Relay::Packet& p) {
         return p.to_server && p.reliable != std::string::npos && p.sequence % 512 == 511 ? Relay::Action::Drop
                                                                                           : Relay::Action::Forward;
     });
     const auto size_of = [](std::uint32_t i) -> std::size_t { return 200 + (i * 7) % 200; };
-    ChannelLog log;
     log.attach(link.server, size_of);
     ZCHECK(link.open());
 

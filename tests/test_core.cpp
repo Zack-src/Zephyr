@@ -503,6 +503,36 @@ ZTEST(message_and_ack_frames_round_trip_in_one_packet) {
     ZCHECK(!reader.failed());
 }
 
+ZTEST(a_frame_without_length_runs_to_the_end_of_the_packet) {
+    frames::Message first;
+    first.flags = frames::flags::kReliable;
+    first.id = 7;
+    first.length = 2;
+    const auto head = frame_of(first, {1, 2});
+    frames::Message last;
+    last.flags = frames::flags::kReliable | frames::flags::kToEnd;
+    last.id = 8;
+    last.length = 5;
+    std::vector<Byte> packet = head;
+    const auto tail = frame_of(last, {3, 4, 5, 6, 7});
+    ZCHECK_EQ(tail.size(), 6u + 5u);  // type, channel, id: no length field
+    packet.insert(packet.end(), tail.begin(), tail.end());
+
+    frames::Reader reader(packet.data(), packet.size());
+    ZCHECK(reader.next());
+    ZCHECK(reader.message().id == 7 && reader.message().length == 2);
+    ZCHECK(reader.next());
+    ZCHECK(reader.message().id == 8 && reader.message().length == 5);
+    ZCHECK(reader.message().data[0] == 3 && reader.message().data[4] == 7);
+    ZCHECK(!reader.next());
+    ZCHECK(!reader.failed());
+    // Whatever follows such a frame belongs to its payload.
+    packet.push_back(9);
+    frames::Reader longer(packet.data(), packet.size());
+    ZCHECK(longer.next() && longer.next());
+    ZCHECK_EQ(longer.message().length, 6u);
+}
+
 ZTEST(malformed_frames_are_refused) {
     frames::Message reliable;
     reliable.flags = frames::flags::kReliable;
@@ -518,7 +548,6 @@ ZTEST(malformed_frames_are_refused) {
     ZCHECK(!reads_whole({0x00}));
     ZCHECK(!reads_whole({0xC0, 0, 0}));
     ZCHECK(!reads_whole({0x41, 0, 0, 0, 0}));
-    ZCHECK(!reads_whole({static_cast<Byte>(frames::kMessage | 0x20), 0, 0}));
     // Unordered without reliable, sequenced with reliable.
     ZCHECK(!reads_whole({static_cast<Byte>(frames::kMessage | frames::flags::kUnordered), 0, 0}));
     ZCHECK(!reads_whole({static_cast<Byte>(frames::kMessage | frames::flags::kReliable | frames::flags::kSequenced),

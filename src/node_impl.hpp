@@ -304,6 +304,7 @@ struct Staging {
     std::size_t open_size = 0;  // plaintext bytes of the open packet
     bool eliciting = false;     // the open packet carries reliable pieces
     bool any_message = false;
+    bool to_end = false;    // the open packet ends with a frame without length: nothing may follow it
     bool launched = false;  // ack-eliciting packets were closed since the last flush
     std::vector<std::uint64_t> chunks;  // pieces in the open packet
     bool listed = false;    // in NodeImpl::staged_: flushed when the current lock scope ends

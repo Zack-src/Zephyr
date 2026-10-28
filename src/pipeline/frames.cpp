@@ -36,6 +36,7 @@ Byte* write_message(Byte* out, const Message& message) noexcept {
         store_le32(out + 4, message.offset);
         out += 8;
     }
+    if (message.flags & flags::kToEnd) return out;
     return put_varint(out, message.length);
 }
 
@@ -97,8 +98,11 @@ bool Reader::read_message(std::uint8_t type) noexcept {
         cursor_ += 8;
         if (m.count == 0 || m.count > kMaxPieces || m.index >= m.count) return false;
     }
-    std::uint64_t length = 0;
-    if (!get_varint(cursor_, end_, length) || length > static_cast<std::uint64_t>(end_ - cursor_)) return false;
+    std::uint64_t length = static_cast<std::uint64_t>(end_ - cursor_);
+    if (!(m.flags & flags::kToEnd) &&
+        (!get_varint(cursor_, end_, length) || length > static_cast<std::uint64_t>(end_ - cursor_))) {
+        return false;
+    }
     m.length = static_cast<std::uint32_t>(length);
     m.data = cursor_;
     cursor_ += length;
