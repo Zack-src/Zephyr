@@ -89,6 +89,7 @@ Le message réassemblé vaut `[taille d'origine u32 si Compress]` suivi des donn
 
 Fiabilité UDP :
 
+- Les petits messages fiables ordonnés qui attendent dans la file (fenêtre pleine) sont regroupés dans un même datagramme quand ils sont consécutifs sur un canal (drapeau `kPacked`, `NodeStats::messages_packed`). Aucune latence ajoutée : un message qui peut partir tout de suite part tout de suite.
 - Détection de perte à la QUIC (RFC 9002) : un paquet est perdu s'il est en retard de 3 paquets sur le plus grand acquitté, ou s'il est derrière lui et plus vieux que 9/8 du RTT. Sinon, délai de sonde (PTO) = srtt + max(4·rttvar, 1 ms) + délai d'ack, initialisé par le handshake, avec backoff exponentiel. Plancher : `reliable_min_rto`, 1 ms par défaut. Les timers ont une précision de la microseconde sous Linux (`ppoll`) et de la milliseconde sous Windows (`WSAPoll`).
 - Réémission rapide quand 3 paquets plus récents sont acquittés.
 - Acks différés (1 ms ou tous les 16 paquets), immédiats en cas de trou, et joints aux données quand c'est possible.

@@ -347,6 +347,11 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         base_flags |= header_flags::kReliable;
         if (unordered) base_flags |= header_flags::kUnordered;
         const std::uint32_t cseq = unordered ? rel.next_unordered[channel]++ : rel.next_ordered[channel]++;
+        if (count == 1 && !fragment_header && !unordered && try_pack(rel, channel, base_flags, cseq, source)) {
+            batch_flush();
+            sending_deferred_ = false;
+            return {};
+        }
 
         for (std::size_t i = 0; i < count; ++i) {
             const std::size_t offset = i * kFragmentChunk;
@@ -472,6 +477,38 @@ void NodeImpl::transmit_reliable(Peer& peer, Inflight& entry, bool allow_ack) {
     std::memcpy(plain + at, entry.datagram.inner.data(), entry.datagram.size);
     batch_commit(peer, PacketKind::Data, flags, entry.datagram.channel, at + entry.datagram.size);
     entry.last_sent = now_;
+}
+
+// Adds a small ordered reliable message to the datagram queued last, when it is the next message of the same channel
+// and fits. Only datagrams still waiting in the backlog are touched: once launched a datagram is resent as it is.
+bool NodeImpl::try_pack(Reliability& rel, std::uint8_t channel, std::uint8_t flags, std::uint32_t cseq,
+                        const MessageSource& source) {
+    if (rel.backlog.empty() || flags != header_flags::kReliable) return false;
+    Datagram& tail = rel.backlog.back();
+    if (tail.channel != channel || (tail.flags & ~header_flags::kPacked) != header_flags::kReliable) return false;
+
+    const std::size_t length = source.size();
+    const bool packed = (tail.flags & header_flags::kPacked) != 0;
+    const std::size_t grown = tail.size + (packed ? 0 : 2) + 2 + length;
+    if (grown > kMaxDatagramPayload) return false;
+
+    Byte* inner = tail.inner.data();
+    const auto first = static_cast<std::uint16_t>(load_le16(inner + 4));
+    const std::uint16_t held = packed ? tail.packed : 1;
+    if (static_cast<std::uint16_t>(cseq) != static_cast<std::uint16_t>(first + held)) return false;
+
+    if (!packed) {
+        std::memmove(inner + kReliablePrefix + 2, inner + kReliablePrefix, tail.size - kReliablePrefix);
+        store_le16(inner + kReliablePrefix, static_cast<std::uint16_t>(tail.size - kReliablePrefix));
+        tail.size += 2;
+        tail.flags |= header_flags::kPacked;
+    }
+    store_le16(inner + tail.size, static_cast<std::uint16_t>(length));
+    source.copy(0, length, inner + tail.size + 2);
+    tail.size += 2 + length;
+    tail.packed = static_cast<std::uint16_t>(held + 1);
+    ++stats_.messages_packed;
+    return true;
 }
 
 void NodeImpl::pump_backlog(Peer& peer) {

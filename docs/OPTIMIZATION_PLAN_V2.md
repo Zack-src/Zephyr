@@ -93,7 +93,7 @@ Expected gain: the 1,200 B round trip goes from 34 to about 22 µs, and sealing 
 - [ ] **B2. Reliability per packet number** instead of per datagram.
   - A ring of sent packets records which frames each packet carried.
   - Lost frames go back into the queue and are sent again inside new packets. Old datagrams are never resent as-is.
-- [ ] **B3. One open packet per peer.**
+- [~] **B3. One open packet per peer.** (A restricted form is done, see "Phase 2 progress".)
   - It closes when it reaches the MTU, on `flush()` or on a new `end_frame()`, or at the end of `send()`.
   - Closing at the end of `send()` keeps today's latency as the default. `Deferred` keeps the packet open.
 - [ ] **B4. Fragments fill the MTU.** Fragments of a large message share packets with small messages.
@@ -376,9 +376,20 @@ Measured (`zephyr_bench --quick --filter scene-loss`, 100 objects @ 240 FPS, thr
 
 The 1.7 ms target at 1% loss is reached on this machine. The remaining tail comes from a lost last packet of a frame, which only the timeout can recover (about 1.3 ms).
 
+**Phase 2 progress, B-lite: packing queued small reliable messages** (Linux, loopback)
+
+A restricted form of B that keeps per-datagram reliability, so the ack and retransmission code is unchanged:
+
+- When a small ordered reliable message has to wait in the backlog (the window of 256 datagrams is full) and the datagram queued last belongs to the same channel, is the previous message of that channel, and has room, the message is appended to it instead of taking a datagram of its own. A new header flag `kPacked` marks such a datagram: after the 6-byte reliable prefix come repeated `(length16, payload)`, and message *k* has channel counter *first + k*. A datagram that was already launched is never modified, so a retransmission is still the same bytes.
+- No added latency: a message that can be sent at once is sent at once. Only messages that were queued anyway share datagrams. Compressed, fragmented, unordered, sequenced and unreliable messages are not packed.
+- The receiver delivers each inner message through the same ordered path (duplicates, holes and reordering handled per message). `NodeStats::messages_packed` counts the messages added to a queued datagram.
+- Test: `small_reliable_messages_are_packed_and_stay_ordered_under_loss` (6,000 messages of 8 to 200 B on two channels, 50% loss on the sender, 10% on the receiver, order and content checked per channel, `messages_packed > 0`). Tests: 52, all passing in Release and in Debug with ASan + UBSan.
+
+Measured (`zephyr_bench --quick --filter throughput`, two runs): reliable 40 B flood 223 K → 236–238 K msg/s (+6%), and the 18 K backpressure refusals of the flood are gone. The gain is small because the flood is now limited by the cost of the `send()` call on the caller (lock, copy, queue), not by datagrams; that cost belongs to C and D. The 2 M msg/s target of B needs C and D first, or a packet open at the sender (B1 to B3 in full).
+
 **Where to resume**
 
-0. Phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
+0. Next: C1–C4 (hand sends to the I/O thread), which the B-lite result points to. Also phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
 2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send, and take the lock once per received datagram instead of twice).
 3. Optional: K6 for UDP (see above).
@@ -405,7 +416,7 @@ Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitig
 
 After each phase:
 
-- run all tests (51 since phase 1 / A) in Release and Debug;
+- run all tests (52 since phase 2 / B-lite) in Release and Debug;
 - run `zephyr_bench --repeat 3` against the previous phase;
 - run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
 

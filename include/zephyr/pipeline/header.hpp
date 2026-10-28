@@ -30,6 +30,9 @@ inline constexpr std::uint8_t kAckIncluded = 1 << 2;
 inline constexpr std::uint8_t kFragment = 1 << 3;
 inline constexpr std::uint8_t kSequenced = 1 << 4;
 inline constexpr std::uint8_t kUnordered = 1 << 5;
+// Reliable ordered datagram carrying several small messages of one channel: after the 6-byte reliable prefix (whose
+// channel counter belongs to the first message) come repeated (length16, payload); message k has counter + k.
+inline constexpr std::uint8_t kPacked = 1 << 6;
 }  // namespace header_flags
 
 struct PacketHeader {

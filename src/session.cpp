@@ -216,6 +216,39 @@ void NodeImpl::on_data(Peer& peer, const PacketHeader& header, Byte* body, std::
     const std::size_t chunk_size = size - offset;
     const std::uint8_t message_flags = flags & (header_flags::kCompressed | header_flags::kReliable);
 
+    if (flags & header_flags::kPacked) {
+        constexpr std::uint8_t kForbidden = header_flags::kFragment | header_flags::kUnordered |
+                                            header_flags::kCompressed | header_flags::kSequenced;
+        if (!reliable || (flags & kForbidden) != 0) return;
+        ChannelRx& rx = peer.reliability.channels[channel];
+        const Byte* cursor = chunk;
+        const Byte* const end = chunk + chunk_size;
+        for (std::uint32_t k = 0; cursor != end && peer.phase == Peer::Phase::Established; ++k) {
+            if (end - cursor < 2) return;
+            const std::size_t length = load_le16(cursor);
+            cursor += 2;
+            if (static_cast<std::size_t>(end - cursor) < length) return;
+            const auto ahead = static_cast<std::int16_t>(static_cast<std::uint16_t>(cseq + k - rx.next));
+            if (ahead == 0) {
+                deliver(peer, message_flags, channel, header.sequence, cursor, length);
+                ++rx.next;
+            } else if (ahead > 0) {
+                receive_fragment(rx.ordered[rx.next + static_cast<std::uint32_t>(ahead)], 0, 1, cursor, length,
+                                 message_flags, channel, header.sequence);
+            }
+            cursor += length;
+        }
+        while (peer.phase == Peer::Phase::Established) {
+            const auto next = rx.ordered.find(rx.next);
+            if (next == rx.ordered.end() || !next->second.complete()) break;
+            Assembly done = std::move(next->second);
+            rx.ordered.erase(next);
+            ++rx.next;
+            deliver(peer, done.flags, channel, done.sequence, done.buffer.data(), done.size);
+        }
+        return;
+    }
+
     if (reliable) {
         ChannelRx& rx = peer.reliability.channels[channel];
         if (flags & header_flags::kUnordered) {

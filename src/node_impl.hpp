@@ -77,6 +77,7 @@ struct Datagram {
     std::size_t size = 0;
     std::uint8_t flags = 0;
     std::uint8_t channel = 0;
+    std::uint16_t packed = 0;  // messages inside when flags has kPacked
 };
 
 struct Inflight {
@@ -418,6 +419,8 @@ private:
     void launch_reliable(Peer& peer, Datagram&& datagram, bool allow_ack);
     void transmit_reliable(Peer& peer, Inflight& entry, bool allow_ack);
     bool can_launch(const Reliability& rel) const;
+    bool try_pack(Reliability& rel, std::uint8_t channel, std::uint8_t flags, std::uint32_t cseq,
+                  const MessageSource& source);
     void pump_backlog(Peer& peer);
     void send_ack(Peer& peer);
     void schedule_ack(Peer& peer, bool immediate);

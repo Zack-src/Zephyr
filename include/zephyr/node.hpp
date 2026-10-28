@@ -64,6 +64,7 @@ struct NodeStats {
     std::uint64_t offloaded_batches = 0;
     std::uint64_t acks_sent = 0;
     std::uint64_t acks_piggybacked = 0;
+    std::uint64_t messages_packed = 0;  // small reliable messages added to a datagram already queued
     std::uint64_t acks_received = 0;
     std::uint64_t retransmissions = 0;
     std::uint64_t fast_retransmissions = 0;

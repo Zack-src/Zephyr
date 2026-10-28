@@ -495,3 +495,45 @@ ZTEST(peers_with_and_without_aes_gcm_interoperate_on_both_transports) {
         exchange_both_ways(transport, chacha_only, chacha_only);
     }
 }
+
+ZTEST(small_reliable_messages_are_packed_and_stay_ordered_under_loss) {
+    // Heavy loss on the sender keeps the head of the window unacknowledged for a while, so the window fills and the
+    // messages queue in the backlog, where they get packed.
+    NodeConfig lossy_sender;
+    lossy_sender.udp_loss_simulation = 0.5;
+    NodeConfig lossy_receiver;
+    lossy_receiver.udp_loss_simulation = 0.1;
+    Pair pair(lossy_sender, lossy_receiver);
+    Inbox inbox;
+    inbox.attach(pair.server);
+    ZCHECK(pair.open(Transport::Udp));
+
+    // Two channels interleaved in bursts, sizes from 0 to 200 bytes, enough to fill the window and queue a backlog.
+    constexpr std::uint32_t kCount = 6000;
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        const std::uint8_t channel = (i / 50) % 2;
+        auto message = numbered(i, 8 + (i * 37) % 193);
+        std::size_t guard = 0;
+        while (true) {
+            const auto sent = pair.client.send_to(pair.to_server, message, SendFlags::Reliable, channel);
+            if (sent) break;
+            ZCHECK(++guard < 100000);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == kCount; }, std::chrono::seconds(60)));
+    ZCHECK(pair.client.stats().messages_packed > 0);
+
+    // Order is kept per channel.
+    std::lock_guard lock(inbox.mutex);
+    std::uint32_t last[2] = {0, 0};
+    bool seen[2] = {false, false};
+    for (std::size_t n = 0; n < inbox.messages.size(); ++n) {
+        const std::uint32_t i = load_le32(inbox.messages[n].data());
+        ZCHECK(inbox.messages[n] == numbered(i, 8 + (i * 37) % 193));
+        const std::uint8_t channel = (i / 50) % 2;
+        if (seen[channel]) ZCHECK(i > last[channel]);
+        seen[channel] = true;
+        last[channel] = i;
+    }
+}
