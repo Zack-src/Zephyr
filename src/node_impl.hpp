@@ -220,6 +220,29 @@ struct QueuedSend {
     std::size_t size = 0;
 };
 
+// NodeStats with atomic counters, so stats() reads them without the node lock. Each counter is exact; the set is
+// not one consistent snapshot.
+struct AtomicStats {
+    std::atomic<std::uint64_t> datagrams_sent{0};
+    std::atomic<std::uint64_t> datagrams_received{0};
+    std::atomic<std::uint64_t> send_calls{0};
+    std::atomic<std::uint64_t> offloaded_batches{0};
+    std::atomic<std::uint64_t> acks_sent{0};
+    std::atomic<std::uint64_t> acks_piggybacked{0};
+    std::atomic<std::uint64_t> messages_queued{0};
+    std::atomic<std::uint64_t> messages_packed{0};
+    std::atomic<std::uint64_t> acks_received{0};
+    std::atomic<std::uint64_t> retransmissions{0};
+    std::atomic<std::uint64_t> fast_retransmissions{0};
+    std::atomic<std::uint64_t> messages_delivered{0};
+
+    NodeStats load() const noexcept;
+};
+
+inline void bump(std::atomic<std::uint64_t>& counter, std::uint64_t amount = 1) noexcept {
+    counter.fetch_add(amount, std::memory_order_relaxed);
+}
+
 struct Callbacks {
     Node::PeerCallback connected;
     Node::DisconnectCallback disconnected;
@@ -292,7 +315,10 @@ private:
 // which only the loop thread touches. A thread holding mutex_ never seals, opens or calls the socket API for data:
 // it stages that work into its Outbox (Scope installs it) and runs it with execute() once the lock is released.
 // io_mutex_ is held shared by other threads while they write to udp_, and exclusively by shutdown() before it
-// closes the socket. Lock order: io_mutex_, then mutex_, then the pool, event and wake mutexes.
+// closes the socket. peers_ changes only under both mutex_ and peers_mutex_ (exclusive), so a thread that only needs
+// to look a peer up (its phase, which is atomic, its endpoint, which never changes, or its identity once the phase
+// reads Established) takes peers_mutex_ shared instead of mutex_ (read_peer). Statistics are atomic counters.
+// Lock order: drain_mutex_, then io_mutex_, then mutex_, then peers_mutex_ and the pool, event and wake mutexes.
 class NodeImpl {
 public:
     explicit NodeImpl(NodeConfig config);
@@ -369,6 +395,12 @@ private:
 
     Peer& create_peer(Transport transport, const Endpoint& remote, bool initiator);
     Peer* find_peer(PeerId id) const;
+    // Runs read on the peer (or nullptr) without mutex_. read may only use the fields named in the locking model.
+    template <class Read>
+    auto read_peer(PeerId id, Read&& read) const {
+        std::shared_lock lock(peers_mutex_);
+        return read(static_cast<const Peer*>(find_peer(id)));
+    }
     Peer* find_udp_peer(const Endpoint& endpoint) const;
     std::size_t pending_handshakes() const;
     void close_peer(Peer& peer, Error reason);
@@ -472,6 +504,7 @@ private:
     net::SegmentedSender segmented_;
     std::uint64_t io_generation_ = 0;
 
+    mutable std::shared_mutex peers_mutex_;
     std::unordered_map<PeerId, std::shared_ptr<Peer>> peers_;
     std::map<Endpoint, PeerId> udp_peers_;
     std::vector<PeerId> dead_;
@@ -490,7 +523,7 @@ private:
     std::vector<OutBatch> deferred_;
     std::optional<StunPending> stun_;
 
-    NodeStats stats_;
+    AtomicStats stats_;
     bool udp_single_ = false;
     std::atomic<bool> events_pending_{false};
     std::mutex events_mutex_;

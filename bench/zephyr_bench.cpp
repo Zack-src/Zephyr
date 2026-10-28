@@ -722,7 +722,8 @@ void stream_scene(Node& node, PeerHandle peer, const Config& config, const Scene
     auto next = started;
 
     while (Clock::now() - started < duration) {
-        const auto frame_start = Clock::now();
+        // Only the calls into the library are timed, not building the frame (about 4,000 sin/cos at 1,000 objects).
+        Clock::duration in_send{};
         for (std::size_t m = 0; m < messages_per_frame; ++m) {
             const std::size_t first = m * per_message;
             const std::size_t count = std::min(per_message, spec.objects - first);
@@ -740,12 +741,19 @@ void stream_scene(Node& node, PeerHandle peer, const Config& config, const Scene
                 store_le32(cursor, id);
                 std::memcpy(cursor + 4, values, sizeof(values));
             }
-            if (!node.send_to(peer, std::span(message.data(), size), config.flags)) ++out.dropped;
+            const auto send_start = Clock::now();
+            const bool sent = static_cast<bool>(node.send_to(peer, std::span(message.data(), size), config.flags));
+            in_send += Clock::now() - send_start;
+            if (!sent) ++out.dropped;
         }
 #ifdef ZEPHYR_HAS_FLUSH
-        if (config.flush_frame) node.flush();
+        if (config.flush_frame) {
+            const auto flush_start = Clock::now();
+            node.flush();
+            in_send += Clock::now() - flush_start;
+        }
 #endif
-        out.send_cost.push_back(micros(Clock::now() - frame_start));
+        out.send_cost.push_back(micros(in_send));
         ++out.frames;
         next += interval;
         pace_until(next);

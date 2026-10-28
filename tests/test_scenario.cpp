@@ -70,6 +70,11 @@ public:
         ZCHECK(node_.start());
     }
 
+    // The members below node_ are destroyed first: stop its network thread, which calls on_message, before that.
+    ~RendezvousServer() { node_.stop(); }
+    RendezvousServer(const RendezvousServer&) = delete;
+    RendezvousServer& operator=(const RendezvousServer&) = delete;
+
     Endpoint endpoint() const {
         Endpoint endpoint;
         endpoint.address = {127, 0, 0, 1};
@@ -142,6 +147,10 @@ public:
         options.expected_key = server_key_;
         ZCHECK(node_.connect(server.endpoint(), options));
     }
+
+    ~Client() { node_.stop(); }
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
 
     std::optional<PeerHandle> direct_peer() const {
         std::lock_guard lock(mutex_);

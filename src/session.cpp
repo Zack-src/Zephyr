@@ -385,7 +385,7 @@ void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std
         if (size != 0) std::memcpy(event.data.data(), data, size);
         event.size = size;
     }
-    ++stats_.messages_delivered;
+    bump(stats_.messages_delivered);
     emit(std::move(event));
 }
 

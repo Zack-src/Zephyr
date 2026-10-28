@@ -75,6 +75,24 @@ NodeStats Node::stats() const { return impl_->stats(); }
 
 namespace zephyr::detail {
 
+NodeStats AtomicStats::load() const noexcept {
+    const auto get = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
+    NodeStats out;
+    out.datagrams_sent = get(datagrams_sent);
+    out.datagrams_received = get(datagrams_received);
+    out.send_calls = get(send_calls);
+    out.offloaded_batches = get(offloaded_batches);
+    out.acks_sent = get(acks_sent);
+    out.acks_piggybacked = get(acks_piggybacked);
+    out.messages_queued = get(messages_queued);
+    out.messages_packed = get(messages_packed);
+    out.acks_received = get(acks_received);
+    out.retransmissions = get(retransmissions);
+    out.fast_retransmissions = get(fast_retransmissions);
+    out.messages_delivered = get(messages_delivered);
+    return out;
+}
+
 void MessageSource::copy(std::size_t offset, std::size_t length, Byte* out) const noexcept {
     for (const BufferView part : parts_) {
         if (length == 0) return;
@@ -475,8 +493,13 @@ void NodeImpl::shutdown() {
     std::lock_guard lock(mutex_);
     ++io_generation_;
     reset_batch();
-    peers_.clear();
-    udp_peers_.clear();
+    std::unordered_map<PeerId, std::shared_ptr<Peer>> closed;
+    {
+        std::unique_lock directory(peers_mutex_);
+        closed.swap(peers_);
+        udp_peers_.clear();
+    }
+    closed.clear();
     dead_.clear();
     deferred_.clear();
     {
@@ -521,6 +544,7 @@ Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool in
     auto owned = std::make_shared<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
     Peer& peer = *owned;
     if (transport == Transport::Tcp) peer.rx_buffer = pool_.acquire();
+    std::unique_lock directory(peers_mutex_);
     if (transport == Transport::Udp) udp_peers_[remote] = peer.id;
     peers_.emplace(peer.id, std::move(owned));
     return peer;
@@ -579,11 +603,16 @@ void NodeImpl::reap() {
         const auto it = peers_.find(id);
         if (it == peers_.end()) continue;
         if (batch_.peer == it->second.get()) reset_batch();
-        if (it->second->transport == Transport::Udp) {
-            const auto mapped = udp_peers_.find(it->second->remote);
-            if (mapped != udp_peers_.end() && mapped->second == id) udp_peers_.erase(mapped);
+        std::shared_ptr<Peer> doomed;
+        {
+            std::unique_lock directory(peers_mutex_);
+            if (it->second->transport == Transport::Udp) {
+                const auto mapped = udp_peers_.find(it->second->remote);
+                if (mapped != udp_peers_.end() && mapped->second == id) udp_peers_.erase(mapped);
+            }
+            doomed = std::move(it->second);
+            peers_.erase(it);
         }
-        peers_.erase(it);
     }
     dead_.clear();
 }
@@ -751,13 +780,15 @@ Result<void> NodeImpl::send(PeerHandle handle, std::span<const BufferView> parts
 Result<void> NodeImpl::enqueue(PeerHandle handle, std::span<const BufferView> parts, std::size_t total, SendFlags flags,
                                std::uint8_t channel) {
     if (total > config_.max_message_size) return Error::MessageTooLarge;
-    {
-        std::lock_guard lock(mutex_);
-        const Peer* peer = find_peer(handle.id);
-        if (peer == nullptr || peer->phase == Peer::Phase::Closing) return Error::PeerNotFound;
-        if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
-        ++stats_.messages_queued;
-    }
+    // A look-up in the peer directory, not mutex_: the render thread never waits for the network thread here. The
+    // phase can still change right after; the network thread then reports the error through on_error.
+    const Error state = read_peer(handle.id, [](const Peer* peer) {
+        if (peer == nullptr) return Error::PeerNotFound;
+        const Peer::Phase phase = peer->phase.load(std::memory_order_acquire);
+        if (phase == Peer::Phase::Closing) return Error::PeerNotFound;
+        return phase == Peer::Phase::Established ? Error::None : Error::PeerNotReady;
+    });
+    if (state != Error::None) return state;
     if (queued_bytes_.load(std::memory_order_relaxed) + total > config_.max_queued_bytes) return Error::WouldBlock;
 
     QueuedSend item;
@@ -780,6 +811,7 @@ Result<void> NodeImpl::enqueue(PeerHandle handle, std::span<const BufferView> pa
         queued_entries_.fetch_add(1, std::memory_order_release);
         queue_.push_back(std::move(item));
     }
+    bump(stats_.messages_queued);
     if (was_empty) wake();
     return {};
 }
@@ -806,10 +838,7 @@ void NodeImpl::drain_queue() {
             event.kind = Event::Kind::Failed;
             event.peer = PeerHandle{item.peer};
             event.error = result.error();
-            {
-                std::lock_guard lock(mutex_);
-                if (const Peer* peer = find_peer(item.peer)) event.endpoint = peer->remote;
-            }
+            event.endpoint = read_peer(item.peer, [](const Peer* peer) { return peer ? peer->remote : Endpoint{}; });
             emit(std::move(event));
         }
     }
@@ -869,7 +898,7 @@ Result<void> NodeImpl::send_now(PeerHandle handle, std::span<const BufferView> p
 std::size_t NodeImpl::broadcast(std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel) {
     std::vector<PeerId> targets;
     {
-        std::lock_guard lock(mutex_);
+        std::shared_lock directory(peers_mutex_);
         for (const auto& [id, peer] : peers_) {
             if (peer->phase == Peer::Phase::Established) targets.push_back(id);
         }
@@ -900,7 +929,7 @@ void NodeImpl::flush() {
 }
 
 std::vector<PeerHandle> NodeImpl::peers() const {
-    std::lock_guard lock(mutex_);
+    std::shared_lock directory(peers_mutex_);
     std::vector<PeerHandle> out;
     for (const auto& [id, peer] : peers_) {
         if (peer->phase == Peer::Phase::Established) out.push_back(PeerHandle{id});
@@ -909,23 +938,21 @@ std::vector<PeerHandle> NodeImpl::peers() const {
 }
 
 Result<Endpoint> NodeImpl::remote_endpoint(PeerHandle handle) const {
-    std::lock_guard lock(mutex_);
-    const Peer* peer = find_peer(handle.id);
-    if (peer == nullptr) return Error::PeerNotFound;
-    return peer->remote;
+    return read_peer(handle.id, [](const Peer* peer) -> Result<Endpoint> {
+        if (peer == nullptr) return Error::PeerNotFound;
+        return peer->remote;
+    });
 }
 
-NodeStats NodeImpl::stats() const {
-    std::lock_guard lock(mutex_);
-    return stats_;
-}
+NodeStats NodeImpl::stats() const { return stats_.load(); }
 
+// identity is written before the phase becomes Established and never after, so the acquire load orders the read.
 Result<PublicKey> NodeImpl::peer_identity(PeerHandle handle) const {
-    std::lock_guard lock(mutex_);
-    const Peer* peer = find_peer(handle.id);
-    if (peer == nullptr) return Error::PeerNotFound;
-    if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
-    return peer->identity;
+    return read_peer(handle.id, [](const Peer* peer) -> Result<PublicKey> {
+        if (peer == nullptr) return Error::PeerNotFound;
+        if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
+        return peer->identity;
+    });
 }
 
 }  // namespace zephyr::detail

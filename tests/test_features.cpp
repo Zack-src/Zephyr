@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -498,14 +499,22 @@ ZTEST(peers_with_and_without_aes_gcm_interoperate_on_both_transports) {
 
 ZTEST(small_reliable_messages_are_packed_and_stay_ordered_under_loss) {
     // Heavy loss on the sender keeps the head of the window unacknowledged for a while, so the window fills and the
-    // messages queue in the backlog, where they get packed.
+    // messages queue in the backlog, where they get packed. Loss alone does not guarantee it when the network thread
+    // keeps up with the sender (seen under ThreadSanitizer), so the receiver also stalls its network thread once, in
+    // the first callback: no acks come back meanwhile and the window surely fills.
     NodeConfig lossy_sender;
     lossy_sender.udp_loss_simulation = 0.5;
     NodeConfig lossy_receiver;
     lossy_receiver.udp_loss_simulation = 0.1;
     Pair pair(lossy_sender, lossy_receiver);
     Inbox inbox;
-    inbox.attach(pair.server);
+    std::atomic<bool> stalled{false};
+    pair.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo info) {
+        if (!stalled.exchange(true)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::lock_guard lock(inbox.mutex);
+        inbox.messages.emplace_back(data.begin(), data.end());
+        inbox.infos.push_back(info);
+    });
     ZCHECK(pair.open(Transport::Udp));
 
     // Two channels interleaved in bursts, sizes from 0 to 200 bytes, enough to fill the window and queue a backlog.
@@ -666,4 +675,151 @@ ZTEST(auto_send_mode_keeps_order_between_inline_and_queued_messages) {
         }
         ZCHECK(pair.client.stats().messages_queued >= kCount / 3);
     }
+}
+
+// D2: a queued send and the peer and statistics queries use the peer directory and atomic counters, not the node lock.
+// The server's authentication callback runs on its network thread under that lock; while it blocks, they must
+// still return at once.
+ZTEST(queued_send_and_queries_do_not_wait_for_the_node_lock) {
+    std::mutex gate_mutex;
+    std::condition_variable gate;
+    bool hold = false;
+    bool entered = false;
+    bool released = false;
+    NodeConfig server_config;
+    Pair pair({}, server_config);
+    pair.server.on_authenticate([&](const PublicKey&, const Endpoint&) {
+        std::unique_lock lock(gate_mutex);
+        if (!hold) return true;
+        entered = true;
+        gate.notify_all();
+        gate.wait_for(lock, std::chrono::seconds(5), [&] { return released; });
+        return true;
+    });
+    Inbox inbox;
+    inbox.attach(pair.client);
+    ZCHECK(pair.open(Transport::Udp));
+
+    {
+        std::lock_guard lock(gate_mutex);
+        hold = true;
+    }
+    Node late;
+    ZCHECK(late.start());
+    ConnectOptions options;
+    options.transport = Transport::Udp;
+    ZCHECK(late.connect(loopback(pair.server.port()), options));
+    {
+        std::unique_lock lock(gate_mutex);
+        ZCHECK(gate.wait_for(lock, std::chrono::seconds(10), [&] { return entered; }));
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    const std::vector<Byte> message = numbered(7, 3000);
+    ZCHECK(pair.server.send_to(pair.to_client, message, SendFlags::Queued | SendFlags::Reliable));
+    ZCHECK(pair.server.stats().messages_queued == 1);
+    ZCHECK(pair.server.peers().size() == 1);
+    ZCHECK(pair.server.remote_endpoint(pair.to_client));
+    ZCHECK(pair.server.peer_identity(pair.to_client).value() == pair.client.public_key());
+    ZCHECK(pair.server.send_to(PeerHandle{PeerId{9999}}, message, SendFlags::Queued).error() == Error::PeerNotFound);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    {
+        std::lock_guard lock(gate_mutex);
+        released = true;
+    }
+    gate.notify_all();
+    ZCHECK(elapsed < std::chrono::seconds(2));
+
+    // The message waited in the queue behind the blocked network thread, and goes out once it is free.
+    ZCHECK(ztest::wait_until([&] { return inbox.size() == 1; }));
+    std::lock_guard lock(inbox.mutex);
+    ZCHECK(inbox.messages[0] == message);
+}
+
+// Peers come and go while threads send queued messages to whoever is listed and read the statistics and peer
+// state. Errors must stay the documented ones, counters never go backwards, and every connection is matched by a
+// disconnection once everything has stopped.
+ZTEST(queued_sends_and_queries_race_with_connect_and_disconnect) {
+    Node server;
+    std::mutex events_mutex;
+    std::set<std::uint64_t> connected;
+    std::set<std::uint64_t> disconnected;
+    std::atomic<std::uint32_t> unexpected{0};
+    server.on_peer_connected([&](PeerHandle peer) {
+        std::lock_guard lock(events_mutex);
+        if (!connected.insert(peer.id.value).second) ++unexpected;
+    });
+    server.on_peer_disconnected([&](PeerHandle peer, Error) {
+        std::lock_guard lock(events_mutex);
+        if (!connected.contains(peer.id.value) || !disconnected.insert(peer.id.value).second) ++unexpected;
+    });
+    server.on_error([&](const Endpoint&, Error error) {
+        if (error != Error::PeerNotFound && error != Error::PeerNotReady && error != Error::WouldBlock) ++unexpected;
+    });
+    ZCHECK(server.start());
+
+    std::atomic<bool> done{false};
+    std::vector<std::thread> workers;
+    for (std::uint32_t t = 0; t < 3; ++t) {
+        workers.emplace_back([&, t] {
+            NodeStats last{};
+            std::uint32_t i = 0;
+            while (!done) {
+                for (const PeerHandle peer : server.peers()) {
+                    const auto message = tagged(t, i, 100 + (i % 5) * 700, false);
+                    ++i;
+                    const auto sent = server.send_to(peer, message, SendFlags::Queued | SendFlags::Reliable);
+                    if (!sent && sent.error() != Error::PeerNotFound && sent.error() != Error::PeerNotReady &&
+                        sent.error() != Error::WouldBlock) {
+                        ++unexpected;
+                    }
+                    const auto identity = server.peer_identity(peer);
+                    if (!identity && identity.error() != Error::PeerNotFound && identity.error() != Error::PeerNotReady) {
+                        ++unexpected;
+                    }
+                    (void)server.remote_endpoint(peer);
+                }
+                const NodeStats now = server.stats();
+                if (now.messages_queued < last.messages_queued || now.datagrams_sent < last.datagrams_sent ||
+                    now.datagrams_received < last.datagrams_received || now.messages_delivered < last.messages_delivered) {
+                    ++unexpected;
+                }
+                last = now;
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    std::atomic<std::uint64_t> echoed{0};
+    for (std::uint32_t round = 0; round < 12; ++round) {
+        Node client;
+        client.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++echoed; });
+        ZCHECK(client.start());
+        ConnectOptions options;
+        options.transport = round % 2 == 0 ? Transport::Udp : Transport::Tcp;
+        const auto handle = client.connect(loopback(server.port()), options);
+        ZCHECK(handle);
+        if (round % 3 == 0) {
+            // Leave while the handshake may still be running.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } else {
+            const std::uint64_t before = echoed.load();
+            ZCHECK(ztest::wait_until([&] { return echoed.load() > before; }, std::chrono::seconds(20)));
+        }
+        if (round % 2 == 0) client.disconnect(handle.value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        client.stop();
+    }
+    done = true;
+    for (auto& worker : workers) worker.join();
+
+    ZCHECK(ztest::wait_until([&] { return server.peers().empty(); }, std::chrono::seconds(40)));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(events_mutex);
+        return connected == disconnected;
+    }, std::chrono::seconds(40)));
+    server.stop();
+    ZCHECK_EQ(unexpected.load(), 0u);
+    ZCHECK(echoed.load() > 0);
+    ZCHECK(server.stats().messages_queued > 0);
 }

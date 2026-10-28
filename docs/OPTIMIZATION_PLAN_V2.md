@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4, A8 partly; see "Phase 1 progress"). E and later phases are proposed, not applied.
+Status: **phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4, A8 partly; see "Phase 1 progress"). E and later phases are proposed, not applied.
 
 Sources:
 
@@ -126,10 +126,10 @@ Risk: 5–15 µs of thread wakeup if the loop is sleeping, which C2 and the spin
 
 ### D. Remove the global recursive mutex
 
-- [ ] **D1. The I/O thread owns all peer state.** `connect`, `disconnect` and `send` become queued commands.
-- [ ] **D2. Statistics and peer state are read through atomics or snapshots.**
-- [ ] **D3. Events go out through an SPSC ring,** replacing the `events_`/`inbox_` deques and the `events_mutex_` and `callbacks_mutex_` locks.
-- [ ] **D4. Never decrypt a receive batch while holding a lock that `send()` needs.** This removes the send p99 spikes.
+- [~] **D1. The I/O thread owns all peer state.** `connect`, `disconnect` and `send` become queued commands. *Partly:* a `Queued` send is already a command (C1) and no longer takes the node lock at all; `connect`, `disconnect` and inline sends still run on the caller under `mutex_`.
+- [x] **D2. Statistics and peer state are read through atomics or snapshots.** *Done:* atomic counters, and a peer directory under a reader-writer lock (see "Phase 3 progress, workstream D").
+- [ ] **D3. Events go out through an SPSC ring,** replacing the `events_`/`inbox_` deques and the `events_mutex_` and `callbacks_mutex_` locks. *Not done*, see below.
+- [~] **D4. Never decrypt a receive batch while holding a lock that `send()` needs.** This removes the send p99 spikes. *Decryption:* done since K1 (phase 0); UDP packets are now also matched to their peer without `mutex_`. *Not done:* decompression (`deliver`) and the protocol work that follows a packet (acks, reassembly, retransmissions) still run under `mutex_`.
 
 Risk: a large refactor. It should land after C, with the full test suite as the safety net.
 
@@ -407,15 +407,67 @@ Measured (`zephyr_bench --quick --filter scene`, 240 FPS, two runs; send = time 
 
 The render thread cost is down by 2.5× to 10×, but the target of under 15 µs at 1,000 objects is not reached: what remains is the 32 KiB copy, the peer check under the node lock, and the pool. The end-to-end latency goes up by tens of microseconds, the thread hop the plan predicted (5–15 µs plus the cost of doing the work on one thread).
 
-Not done: D (the global recursive mutex still guards the peer check in `enqueue`). Not measured: the 40 B reliable flood with `Queued`.
+Not done: D (the global recursive mutex still guards the peer check in `enqueue`; done since, see workstream D). Not measured: the 40 B reliable flood with `Queued`.
+
+Correction (found during D): the "send cost" of `zephyr_bench` timed the whole frame loop, including building the frame (about 4,000 `sin`/`cos` at 1,000 objects), not only `send_to`. The figures above therefore overstate the cost of `send_to`; the benchmark now times only the library calls (see workstream D).
 
 Tests: 56 (52 + 4: `queued_sends_keep_each_thread_in_order_on_both_transports`, `queued_sends_report_a_full_queue_and_reject_bad_requests_at_once`, `queued_sends_survive_disconnect_and_stop`, `auto_send_mode_keeps_order_between_inline_and_queued_messages`), all passing in Release, in Debug with ASan + UBSan (no leak report any more), and with ThreadSanitizer (`setarch -R`, needed on this kernel for TSan to start). TSan reports no race in library code; 3 reports remain in the test `scene_frame_larger_than_a_datagram_is_fragmented`, which reads a callback's state without a lock. The earlier `Probe` races and the 21-byte leak were test bugs (the probe was destroyed while the network thread still called it); `~Probe` now stops the node first.
 
+**Phase 3 progress, workstream D: the global mutex off the send path** (Linux, i7-11390H, loopback only)
+
+Done:
+
+- **D2, peer state.** `peers_` and `udp_peers_` only change while holding both `mutex_` and a new `peers_mutex_` (`std::shared_mutex`, exclusive: `create_peer`, `reap`, `shutdown`). A thread that only needs to look a peer up takes `peers_mutex_` shared instead of `mutex_` (`read_peer`): the phase is atomic, the endpoint never changes, and the identity is written before the phase becomes `Established` and never after (acquire load). Readers hold it for one hash look-up and take no other lock under it. Users: `enqueue` (the `Queued` path no longer takes `mutex_` at all), `peers()`, `remote_endpoint()`, `peer_identity()`, `broadcast()`'s target list, and the endpoint of an asynchronous error.
+- **D2, statistics.** `NodeStats` counters are `std::atomic` (relaxed `fetch_add`), and `stats()` reads them without a lock. Each counter is exact, the set is no longer one consistent snapshot. `messages_queued` now counts only sends accepted into the queue (it used to count `WouldBlock` refusals too).
+- **D4, receive side.** A sealed UDP packet is matched to its peer through the directory: the loop takes `mutex_` once per datagram instead of twice (item 2 of the old "Where to resume"). Decryption was already outside every lock (K1).
+- **Benchmark fix.** The scene "send cost" now sums only the time spent in `send_to` and `flush` (see the correction under workstream C).
+
+Not done, and why:
+
+- **D1** (connect, disconnect and inline sends as commands for the I/O thread) is the large refactor; it is not needed for the `Queued` target, whose path no longer touches `mutex_`. An inline send still stages under `mutex_` and so can still wait for the loop thread.
+- **D3.** Events are not produced by a single thread (the loop, but also `disconnect()`, `flush()` and `close_peer` on caller threads), so an SPSC ring does not fit as such, and the render thread does not touch `events_mutex_` or `callbacks_mutex_` on the `Queued` path. Left as is.
+- **D4, rest.** `deliver` decompresses under `mutex_`, and acks, reassembly and retransmissions run under it too.
+- The kernel wake-up. Measured breakdown of one 32 KiB `Queued` send while the loop sleeps (temporary instrumentation, averages over 480 frames): peer check 0.2–0.8 µs (before D), pool 0.2–0.7 µs, copy 2.6–2.8 µs, queue push 0.3–0.5 µs, wake 1.1–4.8 µs. The wake is the `eventfd` `write(2)` that wakes the sleeping loop thread (2.5–4.4 µs inside the syscall; `wake_mutex_` itself is uncontended, 0.05–0.1 µs). Only `spin_before_sleep` avoids it.
+
+Measured (*measured*; the machine alternated between a fast and a slow state during these runs, so the ranges matter more than the medians):
+
+`zephyr_bench --quick --filter scene`, 3 interleaved pairs (baseline = commit f8cd096 library with the fixed benchmark), 240 FPS, send = time in `send_to` per frame, median of the 3 medians [the 3 values]:
+
+| Case | Send p50 before | Send p50 after | Send p99 before | Send p99 after |
+|---|---|---|---|---|
+| UDP, 1 fragmented message, 1,000 objects, `Queued` | 8.8 [10, 6, 9] µs | 11.0 [11, 11, 6] µs | 16.7 µs | 19.6 µs |
+| TCP, 1,000 objects, `Queued` | 9.9 [9, 10, 11] µs | 10.7 [10, 11, 14] µs | 19.6 µs | 20.2 µs |
+| UDP, 24 messages, 1,000 objects, `Queued` | 23.5 [24, 25, 17] µs | 16.6 [13, 18, 17] µs | 58.1 [56, 58, 58] µs | 31.7 [30, 34, 32] µs |
+| UDP, 1 fragmented message, 1,000 objects, inline | 135 µs | 127 µs | 193 µs | 189 µs |
+| TCP low latency, 1,000 objects, inline | 88 µs | 89 µs | 142 µs | 150 µs |
+
+Latencies (sender clock to receiver callback) did not change beyond the noise in any scene case. In the slow state the old benchmark, which included building the frame, reported 46–53 µs for the first row: building the frame was most of the 18–26 µs quoted under workstream C.
+
+A scratch harness (send-only timing, 3 interleaved pairs, 480 frames each) where the receiving node is also flooded with 1,200 B reliable messages, so its network thread holds `mutex_` most of the time:
+
+| Case, `Queued`, under an incoming flood | p50 before | p50 after | p99 before | p99 after |
+|---|---|---|---|---|
+| UDP, 24 messages, 1,000 objects | 12.6 / 21.3 / 24.2 µs | 11.6 / 11.3 / 12.4 µs | 34 / 58 / 64 µs | 21 / 23 / 28 µs |
+| UDP, 1 fragmented message, 1,000 objects | 2.3 / 4.5 / 4.0 µs | 4.6 / 4.7 / 5.0 µs | 12.4 / 11.8 / 11.7 µs | 8.6 / 8.7 / 13.7 µs |
+| TCP, 1,000 objects | 5.4 / 5.4 / 5.1 µs | 5.0 / 4.7 / 4.9 µs | 10.3 / 9.8 / 9.2 µs | 9.7 / 11.6 / 9.2 µs |
+
+No regression found on the inline paths: `--filter rtt`, 6 interleaved pairs, mean change of the per-case medians +2.0%, every case inside the run-to-run spread (values cluster around two levels, e.g. 10 and 12 µs); a targeted UDP reliable 40 B round trip (5 pairs) gave p50 10.2–13.4 µs before and 10.3–10.6 µs after, unreliable 9.4–11.1 µs and 9.5–9.7 µs. `--filter throughput`, 3 pairs: no change beyond the noise (UDP 40 B 306 K → 323 K msg/s, reliable 40 B 245 K → 258 K, inside the spread).
+
+Against the target: the cost of `send_to` for one 1,000-object message in `Queued` mode is under 15 µs at p50 (5–11 µs), but it already was once measured without the frame building; p99 is still 17–20 µs, dominated by the kernel wake-up. With 24 messages per frame, p50 11–17 µs and p99 about 30 µs. What D changed is that a `Queued` send no longer waits for a busy network thread: the p99 under contention is halved.
+
+Tests: 58 (56 + 2): `queued_send_and_queries_do_not_wait_for_the_node_lock` (the server's authentication callback blocks its network thread under `mutex_`; a `Queued` send, `stats()`, `peers()`, `remote_endpoint()` and `peer_identity()` must still return at once; it fails on the previous code) and `queued_sends_and_queries_race_with_connect_and_disconnect` (12 TCP and UDP clients connect and leave, some during the handshake, while 3 threads send `Queued` to every listed peer and read identities, endpoints and statistics; only documented errors, counters never decrease, every connection gets its disconnection). The teardown of the rendezvous scenario tests now stops each node before its members are destroyed: that was the source of the 3 ThreadSanitizer reports in `scene_frame_larger_than_a_datagram_is_fragmented`.
+
+One test became unstable under ThreadSanitizer: `small_reliable_messages_are_packed_and_stay_ordered_under_loss` failed once in about 27 full runs on `messages_packed > 0` (never on the previous code in 20 runs). A copy of the test printing the counters showed why: with one lock acquisition fewer per received ack, the sender's network thread sometimes keeps up with the slowed-down sender under TSan, the window never fills, and nothing is queued, so nothing is packed (2 runs out of 6 with 0 or 2,143 packed instead of about 5,000; Release is unaffected, 4,800–5,200 packed in every run). Delivery and order stayed correct in every run. The test relied on timing for its precondition; the receiver now also stalls its network thread for 100 ms in its first callback, so no acks come back for a while and the window fills whatever the speeds (30 TSan runs of that test without a failure).
+
+All 58 tests pass 12 times in a row in Release, 3 times in Debug with ASan + UBSan, and 10 times with ThreadSanitizer, which reports nothing (3 warnings before, all from the teardown of `scene_frame_larger_than_a_datagram_is_fragmented`).
+
+Locking model after D (also in `src/node_impl.hpp`): as after phase 0, plus `peers_mutex_` (shared for look-ups without `mutex_`, exclusive together with `mutex_` for changes to the peer tables). Lock order: `drain_mutex_` → `io_mutex_` → `mutex_` → `peers_mutex_`, pools, events, wake. `drain_wake()` stays serialized with `wake()` (the K1 pitfall).
+
 **Where to resume**
 
-0. Next: D1–D4 (remove the global mutex; `enqueue` still takes it for the peer check), then the 40 B flood with `Queued`. Also phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
+0. Next: the rest of D if a profile asks for it (D1 for connect/disconnect/inline sends, decompression out of `mutex_`, then D3), then the 40 B flood with `Queued`. The `Queued` send cost is now mostly the kernel wake-up of the sleeping loop, so a lighter wake-up (or a measured `spin_before_sleep`) matters more than further lock work for that metric. Also phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
-2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send, and take the lock once per received datagram instead of twice).
+2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send; the lock is now taken once per received datagram, see D).
 3. Optional: K6 for UDP (see above).
 4. Then phase 1 (A1–A4, A8, E1–E5). The p99 under 1% loss has not improved yet; E is what addresses it.
 
@@ -440,7 +492,7 @@ Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitig
 
 After each phase:
 
-- run all tests (56 since phase 3 / C) in Release, in Debug with ASan + UBSan, and with TSan in Release and Debug;
+- run all tests (58 since phase 3 / D) in Release, in Debug with ASan + UBSan, and with TSan in Release and Debug;
 - run `zephyr_bench --repeat 3` against the previous phase;
 - run `zephyr_compare` (3 passes, median) and update `docs/COMPARISON.md` and the dashboard.
 

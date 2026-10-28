@@ -60,7 +60,7 @@ void NodeImpl::read_udp(bool waited) {
 void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& from) {
     if (size >= 20 && (data[0] & 0xC0) == 0 && load_be32(data + 4) == kStunCookie) {
         std::lock_guard lock(mutex_);
-        ++stats_.datagrams_received;
+        bump(stats_.datagrams_received);
         handle_stun(data, size);
         return;
     }
@@ -69,11 +69,16 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
     const auto header = decode_header(BufferView(data, size));
     if (!header || header->length != size - kHeaderSize) return;
 
+    bump(stats_.datagrams_received);
+    const bool handshake = is_handshake(header->kind);
     Peer* sealed = nullptr;
-    {
+    if (!handshake) {
+        // Sealed packets only need the peer: look it up in the directory instead of taking mutex_ twice.
+        std::shared_lock directory(peers_mutex_);
+        sealed = find_udp_peer(from);
+    } else {
         std::lock_guard lock(mutex_);
         Scope scope(*this, loop_outbox_);
-        ++stats_.datagrams_received;
         Peer* peer = find_udp_peer(from);
 
         if (header->kind == PacketKind::HandshakeInit) {
@@ -97,10 +102,8 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                 return peer;
             }();
             if (responder != nullptr) on_handshake(*responder, *header, data + kHeaderSize);
-        } else if (peer != nullptr && is_handshake(header->kind)) {
+        } else if (peer != nullptr) {
             if (header->length <= kHandshakeMaxBody) on_handshake(*peer, *header, data + kHeaderSize);
-        } else {
-            sealed = peer;
         }
     }
 
@@ -255,10 +258,10 @@ void NodeImpl::batch_flush() {
 
 // Statistics and simulated loss are settled under the lock, so transmit() touches nothing shared.
 void NodeImpl::account(OutBatch& batch) {
-    stats_.datagrams_sent += batch.count;
+    bump(stats_.datagrams_sent, batch.count);
     if (config_.udp_loss_simulation > 0.0) {
         batch.lossy = true;
-        stats_.send_calls += batch.count;
+        bump(stats_.send_calls, batch.count);
         std::uniform_real_distribution<double> dice(0.0, 1.0);
         for (std::size_t i = 0; i < batch.count; ++i) batch.frames[i].drop = dice(loss_rng_) < config_.udp_loss_simulation;
         return;
@@ -266,10 +269,10 @@ void NodeImpl::account(OutBatch& batch) {
     for (std::size_t first = 0; first < batch.count; first += kPipelineChunk) {
         const std::size_t chunk = std::min(kPipelineChunk, batch.count - first);
         if (chunk > 1 && segmented_.offload_available()) {
-            ++stats_.offloaded_batches;
-            ++stats_.send_calls;
+            bump(stats_.offloaded_batches);
+            bump(stats_.send_calls);
         } else {
-            stats_.send_calls += chunk;
+            bump(stats_.send_calls, chunk);
         }
     }
 }
@@ -394,7 +397,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         if (count == 1 && peer.reliability.ack_pending && needed + kAckBlockSize <= kMaxDatagramPayload) {
             at += write_ack_block(peer, plain);
             packet_flags |= header_flags::kAckIncluded;
-            ++stats_.acks_piggybacked;
+            bump(stats_.acks_piggybacked);
         }
         if (fragment_header) {
             store_le32(plain + at, message);
@@ -435,7 +438,7 @@ void NodeImpl::send_ack(Peer& peer) {
     std::array<Byte, kAckBlockSize> block{};
     write_ack_block(peer, block.data());
     send_sealed(peer, PacketKind::Ack, 0, block.data(), block.size());
-    ++stats_.acks_sent;
+    bump(stats_.acks_sent);
 }
 
 void NodeImpl::schedule_ack(Peer& peer, bool immediate) {
@@ -472,7 +475,7 @@ void NodeImpl::transmit_reliable(Peer& peer, Inflight& entry, bool allow_ack) {
     if (allow_ack && peer.reliability.ack_pending && entry.datagram.size + kAckBlockSize <= kMaxDatagramPayload) {
         at += write_ack_block(peer, plain);
         flags |= header_flags::kAckIncluded;
-        ++stats_.acks_piggybacked;
+        bump(stats_.acks_piggybacked);
     }
     std::memcpy(plain + at, entry.datagram.inner.data(), entry.datagram.size);
     batch_commit(peer, PacketKind::Data, flags, entry.datagram.channel, at + entry.datagram.size);
@@ -507,7 +510,7 @@ bool NodeImpl::try_pack(Reliability& rel, std::uint8_t channel, std::uint8_t fla
     source.copy(0, length, inner + tail.size + 2);
     tail.size += 2 + length;
     tail.packed = static_cast<std::uint16_t>(held + 1);
-    ++stats_.messages_packed;
+    bump(stats_.messages_packed);
     return true;
 }
 
@@ -550,7 +553,7 @@ void NodeImpl::on_ack(Peer& peer, const Byte* block) {
     const auto delay = std::chrono::microseconds(load_le32(block + 8));
     const Byte* bitmap = block + 12;
     const auto now = now_;
-    ++stats_.acks_received;
+    bump(stats_.acks_received);
 
     if (const auto it = rel.inflight.find(largest); it != rel.inflight.end() && it->second.retries == 0) {
         Clock::duration sample = now - it->second.first_sent;
@@ -586,7 +589,7 @@ void NodeImpl::on_ack(Peer& peer, const Byte* block) {
         const bool by_count = behind >= static_cast<std::int32_t>(kFastRetransmitThreshold);
         if (!elapsed && !(by_count && entry.retries == 0)) continue;
         ++entry.retries;
-        ++stats_.fast_retransmissions;
+        bump(stats_.fast_retransmissions);
         transmit_reliable(peer, entry, false);
     }
     pump_backlog(peer);
@@ -603,7 +606,7 @@ void NodeImpl::retransmit_due(Peer& peer, Clock::time_point now) {
         }
         ++entry.timeouts;
         ++entry.retries;
-        ++stats_.retransmissions;
+        bump(stats_.retransmissions);
         transmit_reliable(peer, entry, false);
     }
     batch_flush();
