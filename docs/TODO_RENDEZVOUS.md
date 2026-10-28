@@ -1,0 +1,93 @@
+# TODO: connecting two peers behind home routers
+
+Status: **a manual stopgap exists; the rendezvous server and the relay are not started.**
+
+Goal: two PCs on different networks, with no router configuration, run the real-world test (`zephyr_probe` against
+`zephyr_probe_server`), and later any application built on Zephyr.
+
+## What exists today (manual hole punching)
+
+`zephyr_probe_server --punch` and `zephyr_probe --punch` (UDP only):
+
+1. Each side starts a node and asks a STUN server (`stun.l.google.com:19302`) for its public address, on the same
+   socket the session will use. A second STUN server (`stun1.l.google.com:19302`) is asked too: a different public port
+   for the same socket means a symmetric NAT, and the tool says so.
+2. Each side prints one line, `PUBLIC_IP:PORT KEY`. The two people send those lines to each other (chat message).
+3. Each side pastes the other's line (or gives it as an argument) and connects with `hole_punch = true`. Both
+   handshakes are sent every 100 ms for up to 180 s (`probe::punch::kTimeout`), so the two people do not need to press
+   Enter at the same second.
+4. The key in the line is pinned (`expected_key`), so the pasted line also authenticates the peer.
+
+The library part was already there: `discover_public_endpoint`, `ConnectOptions::hole_punch`, simultaneous open (tested
+in `tests/test_node.cpp`). The new code is in `probe/punch.hpp`, `probe/probe_server.cpp` and `probe/probe_client.cpp`.
+
+Limits of the manual mode:
+
+- Two lines to carry by hand, and the two people have to be there at the same time.
+- A symmetric NAT or CGNAT (common on 4G/5G and some ISPs) cannot be punched. About 10 to 20 % of home connections.
+- UDP only. The probe's TCP phase and the simulated-loss phase (`udp-loss`, which needs a second node with
+  `udp_loss_simulation`) are skipped in punch mode.
+- One peer at a time: the probe server accepts the session it punched towards.
+
+## 1. Rendezvous server on a VPS (roadmap F1)
+
+A small public program, `zephyr_rendezvous`, so that the two lines are exchanged by the machines.
+
+- UDP, one port. A peer sends `register(room, key)`; the server answers with the address and port it saw (the same job
+  as STUN, no separate STUN lookup) and, once two peers share a room, sends each the other's address and key together
+  with a start time (server clock + a delay), so both `connect` at the same moment.
+- The probes take `--rendezvous HOST:PORT --room NAME` instead of pasting lines.
+- The server only sees addresses and public keys. The session stays end-to-end encrypted, and each side pins the
+  other's key from the rendezvous answer (or from a key given out of band, which is stronger).
+- Abuse limits: rooms expire, rate limit per source address, a cap on rooms, no state kept after the pair is introduced.
+- Same server can later introduce peers for the path-optimization work (`docs/TODO_PATH_OPTIMIZATION.md`, step 2).
+- Needs a VPS with a public IP and one open UDP port. Tests: two nodes behind a simulated NAT (netns or a test NAT
+  in the harness), a peer that never shows up, a replayed registration.
+
+## 2. Relay fallback (roadmap F2)
+
+When punching fails (symmetric NAT, CGNAT), traffic goes through a relay that only forwards opaque, already-encrypted
+datagrams (DERP-style). It can live in the same process as the rendezvous server.
+
+- Routing header with the destination peer id; the relay keeps no session state and cannot read the payload.
+- The probe falls back to the relay after the punch timeout and reports which path it used (direct or relayed), since the
+  latency and throughput numbers mean something different.
+- Shares its mechanism with the relay tunnel of the path-optimization work.
+
+## 3. Game-state sync (`--scene`): open questions
+
+The real use case is a FPS-style sync: positions computed on one PC and only displayed on the other, streamed
+continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (see `docs/TEST_REEL.md`). Loopback is clean
+(0 loss, 0 stall, 0.5 ms worst pacing error up to 240 Hz x 64 players); the real two-PC numbers decide what to optimise.
+
+- Run it over the punched path for a long time (10 minutes or more) and at different hours: look at `stalls`, the
+  per-second lines and the RTT p99, not the average. A stall is what a player sees.
+- Wi-Fi and 4G add bursts of 20 to 100 ms that no library can hide; the test will show whether the path or Zephyr is the
+  cause (the sender reports its own lateness and slowest `send_to`).
+- Candidates if the real path shows Zephyr-side jitter: the 1 ms rounding of `WSAPoll` on Windows (E4, the high-resolution
+  timer is not done there), the 50 µs `Deferred` coalescing delay (not used by `LowLatency`), the cost of a message that
+  fragments (more than ~1 350 B: one lost fragment drops the whole update; keep an update under one packet or split it
+  by area of interest).
+- Delta compression of positions (send only what changed, with a periodic full snapshot) to cut the bytes, not the latency.
+- A packet-loss and delay simulator in the scene test (`udp_loss_simulation` exists; delay and jitter do not) to rehearse
+  bad networks without leaving the machine.
+- The congestion window (F1) is done (see `docs/OPTIMIZATION_PLAN_V2.md`) and matters for bulk reliable transfer only
+  (23 to 25 MiB/s at 12.5 ms RTT with the old fixed window). It is not on the path of the scene stream. To validate on the
+  real path: run the full battery again (the `*-rel` cases) and compare with `--no-cc` on both sides.
+- Congestion control follow-ups: pacing (F2: spreads the packets of a window over the round trip, which removes the
+  bursts that make HyStart fire early and cost throughput on shallow queues); restart from a small window after a long
+  idle period; a shared window across the peers of one node; exposing the window and the RTT in a `PeerStats` (F3).
+
+## 4. Smaller items
+
+- Run the simulated-loss phase in punch mode: either a runtime `set_udp_loss_simulation`, or open a second node on the
+  same local port once the first session is closed (the NAT mapping should survive, to be measured).
+- Keep the NAT mapping alive between the STUN lookup and the connect if a person takes longer than ~30 s to paste.
+  Today the handshake retransmits every 100 ms after the connect, which refreshes it, but the window between the
+  lookup and the paste is not covered.
+- TCP hole punching (simultaneous open). Rarely worth it; QUIC-style UDP is the main path.
+- IPv6: no NAT to cross, only the firewall. The library is IPv4 only (`Endpoint` is 4 bytes).
+- Own STUN servers instead of Google's, so a test does not depend on a third party.
+- Hairpin NAT: two peers behind the same router cannot reach each other through the public address. Detect it and use
+  the local addresses.
+- Alternative that needs no code: a mesh VPN (Tailscale, ZeroTier). Zephyr runs on it unchanged.

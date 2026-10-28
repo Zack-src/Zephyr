@@ -32,7 +32,7 @@ using zephyr::store_le32;
 using zephyr::store_le64;
 
 inline constexpr std::uint32_t kMagic = 0x3150425Au;  // "ZPB1"
-inline constexpr std::uint16_t kVersion = 1;
+inline constexpr std::uint16_t kVersion = 2;
 inline constexpr std::size_t kHeaderSize = 16;
 inline constexpr std::uint8_t kControlChannel = 1;
 inline constexpr std::uint8_t kDataChannel = 0;
@@ -59,6 +59,11 @@ enum class Type : std::uint8_t {
     ReverseBegin = 12,
     Bye = 13,
     ProbeError = 14,
+    SceneBegin = 15,
+    SceneReady = 16,
+    SceneState = 17,
+    SceneEnd = 18,
+    SceneReport = 19,
 };
 
 struct Header {

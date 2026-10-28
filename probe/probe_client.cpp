@@ -27,6 +27,8 @@
 #include <zephyr/zephyr.hpp>
 
 #include "protocol.hpp"
+#include "punch.hpp"
+#include "scene.hpp"
 
 namespace {
 
@@ -45,7 +47,7 @@ using zephyr::SendFlags;
 using zephyr::Transport;
 using zephyr::has_flag;
 
-enum class Mode { Full, Loss };
+enum class Mode { Full, Loss, Scene };
 
 // Must stay within the server's kMaxStreamCount.
 constexpr std::uint32_t kMaxReverseMessages = 8u * 1024u * 1024u;
@@ -90,6 +92,18 @@ struct Options {
     bool reverse = true;
     bool queued = false;
     bool verbose = false;
+    bool punch = false;
+    std::string stun = probe::punch::kDefaultStun;
+    int port = 0;
+    bool transport_set = false;
+    bool no_cc = false;
+    bool pacing = false;
+    bool scene = false;
+    int scene_rate = 60;
+    int scene_players = 24;
+    int scene_duration_s = 30;
+    double scene_budget_ms = 20.0;
+    double scene_loss_percent = 1.0;
 };
 
 void usage() {
@@ -113,7 +127,23 @@ void usage() {
                  "  --json FILE         write a machine-readable report\n"
                  "  --csv FILE          append metrics to a CSV file\n"
                  "  --verbose           print each stream as it runs\n"
-                 "  --help              show this text\n";
+                 "  --help              show this text\n"
+                 "  --punch             hole punching without a rendezvous server (UDP only): prints this side's\n"
+                 "                      public address, then connects while the peer connects here. HOST:PORT\n"
+                 "                      is then optional (asked on stdin otherwise)\n"
+                 "  --stun HOST:PORT    STUN server for the public address (default stun.l.google.com:19302,\n"
+                 "                      'none' skips the lookup)\n"
+                 "  --port N            local UDP port (default: any)\n"
+                 "  --no-cc             turn congestion control off (fixed window of 256 packets), to compare\n"
+                 "  --pacing            spread packets over the round trip (NodeConfig::pacing)\n"
+                 "  --scene             game-state test instead of the battery: both sides stream the state of N\n"
+                 "                      players at a fixed rate (unreliable sequenced, no ack) and measure latency,\n"
+                 "                      jitter, loss and stalls. UDP only unless --tcp/--both is given\n"
+                 "  --scene-rate HZ     messages per second each way (default 60)\n"
+                 "  --scene-players N   players per message, 40 B each (default 24)\n"
+                 "  --scene-duration S  seconds (default 30, 10 with --quick)\n"
+                 "  --scene-budget MS   one-way latency budget for the verdict (default 20)\n"
+                 "  --scene-loss PCT    loss accepted by the verdict (default 1)\n";
 }
 
 bool parse_int(std::string_view text, int& out) {
@@ -154,12 +184,55 @@ bool parse(Options& options, int argc, char** argv) {
         if (arg == "--tcp") {
             options.run_tcp = true;
             options.run_udp = false;
+            options.transport_set = true;
         } else if (arg == "--udp") {
             options.run_tcp = false;
             options.run_udp = true;
+            options.transport_set = true;
         } else if (arg == "--both") {
             options.run_tcp = true;
             options.run_udp = true;
+            options.transport_set = true;
+        } else if (arg == "--no-cc") {
+            options.no_cc = true;
+        } else if (arg == "--pacing") {
+            options.pacing = true;
+        } else if (arg == "--scene") {
+            options.scene = true;
+        } else if (arg == "--scene-rate") {
+            const auto value = next(arg);
+            if (!value || !parse_int(*value, options.scene_rate) || options.scene_rate < 1 ||
+                options.scene_rate > 1000) {
+                std::cerr << "invalid --scene-rate (1 to 1000)\n";
+                return false;
+            }
+        } else if (arg == "--scene-players") {
+            const auto value = next(arg);
+            if (!value || !parse_int(*value, options.scene_players) || options.scene_players < 1 ||
+                options.scene_players > 1000) {
+                std::cerr << "invalid --scene-players (1 to 1000)\n";
+                return false;
+            }
+        } else if (arg == "--scene-duration") {
+            const auto value = next(arg);
+            if (!value || !parse_int(*value, options.scene_duration_s) || options.scene_duration_s < 1 ||
+                options.scene_duration_s > 3600) {
+                std::cerr << "invalid --scene-duration (1 to 3600 seconds)\n";
+                return false;
+            }
+        } else if (arg == "--scene-budget") {
+            const auto value = next(arg);
+            if (!value || !parse_double(*value, options.scene_budget_ms) || options.scene_budget_ms <= 0.0) {
+                std::cerr << "invalid --scene-budget\n";
+                return false;
+            }
+        } else if (arg == "--scene-loss") {
+            const auto value = next(arg);
+            if (!value || !parse_double(*value, options.scene_loss_percent) || options.scene_loss_percent < 0.0 ||
+                options.scene_loss_percent > 100.0) {
+                std::cerr << "invalid --scene-loss\n";
+                return false;
+            }
         } else if (arg == "--quick") {
             options.quick = true;
         } else if (arg == "--no-reverse") {
@@ -168,6 +241,18 @@ bool parse(Options& options, int argc, char** argv) {
             options.queued = true;
         } else if (arg == "--verbose") {
             options.verbose = true;
+        } else if (arg == "--punch") {
+            options.punch = true;
+        } else if (arg == "--stun") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.stun = *value;
+        } else if (arg == "--port") {
+            const auto value = next(arg);
+            if (!value || !parse_int(*value, options.port) || options.port < 0 || options.port > 65535) {
+                std::cerr << "invalid --port\n";
+                return false;
+            }
         } else if (arg == "--duration") {
             const auto value = next(arg);
             if (!value || !parse_int(*value, options.duration_ms) || options.duration_ms < 50 ||
@@ -223,7 +308,22 @@ bool parse(Options& options, int argc, char** argv) {
             return false;
         }
     }
-    if (options.target.empty()) {
+    if (options.punch) {
+        // One UDP session on one socket: the address announced to the peer is the one the handshake leaves from.
+        options.run_tcp = false;
+        options.run_udp = true;
+        options.loss_percent = 0.0;
+    }
+    if (options.scene) {
+        // The scene stream is the unreliable UDP kind; TCP is only run when asked for, as a comparison.
+        if (!options.transport_set) {
+            options.run_tcp = false;
+            options.run_udp = true;
+        }
+        options.loss_percent = 0.0;
+        if (options.quick) options.scene_duration_s = std::min(options.scene_duration_s, 10);
+    }
+    if (options.target.empty() && !options.punch) {
         std::cerr << "missing HOST:PORT\n";
         usage();
         return false;
@@ -329,9 +429,17 @@ struct ClientState {
     std::map<std::uint32_t, std::uint32_t> end_counts;
     std::map<std::uint32_t, probe::StreamReport> reports;
     std::map<std::uint32_t, probe::StreamState> incoming;
+
+    // Scene test. The recorder is set before the test starts and cleared after it ends.
+    std::atomic<probe::scene::Recorder*> scene_rx{nullptr};
+    bool scene_ready = false;
+    bool scene_ended = false;
+    std::uint64_t scene_peer_sent = 0;
+    std::optional<probe::scene::Summary> scene_report;
 };
 
 void handle_message(ClientState& state, PeerHandle peer, std::span<const Byte> data, const MessageInfo& info) {
+    const std::uint64_t arrival = probe::scene::now_ns();
     (void)peer;
     probe::Header header;
     if (!probe::unframe(data, header)) {
@@ -372,6 +480,32 @@ void handle_message(ClientState& state, PeerHandle peer, std::span<const Byte> d
         case probe::Type::StreamReady: {
             std::lock_guard lock(state.mutex);
             state.ready.insert(header.test);
+            state.cv.notify_all();
+            break;
+        }
+        case probe::Type::SceneState: {
+            if (auto* recorder = state.scene_rx.load(std::memory_order_acquire)) recorder->on_state(payload, arrival);
+            break;
+        }
+        case probe::Type::SceneReady: {
+            std::lock_guard lock(state.mutex);
+            state.scene_ready = true;
+            state.cv.notify_all();
+            break;
+        }
+        case probe::Type::SceneEnd: {
+            if (payload.size() < 8) break;
+            std::lock_guard lock(state.mutex);
+            state.scene_peer_sent = zephyr::load_le64(payload.data());
+            state.scene_ended = true;
+            state.cv.notify_all();
+            break;
+        }
+        case probe::Type::SceneReport: {
+            probe::scene::Summary summary;
+            if (!probe::scene::Summary::decode(payload, summary)) break;
+            std::lock_guard lock(state.mutex);
+            state.scene_report = summary;
             state.cv.notify_all();
             break;
         }
@@ -445,9 +579,12 @@ public:
 
     bool open() {
         NodeConfig config;
-        config.port = 0;
+        config.port = static_cast<std::uint16_t>(options_.port);
         config.enable_compression = true;
         config.udp_loss_simulation = loss_percent_ / 100.0;
+        config.congestion_control = !options_.no_cc;
+        config.pacing = options_.pacing;
+        if (options_.punch) config.handshake_timeout = probe::punch::kTimeout;
 
         if (!options_.seed.empty()) {
             const auto seed = zephyr::public_key_from_hex(options_.seed);
@@ -493,15 +630,31 @@ public:
             return false;
         }
 
-        const auto target = Endpoint::parse(options_.target);
-        if (!target) {
-            results_.check(label_, "connect", false, "invalid target, expected HOST:PORT");
-            return false;
-        }
-
+        Endpoint target;
         ConnectOptions connect_options;
         connect_options.transport = transport_;
-        if (!options_.expect_key.empty()) {
+        if (options_.punch) {
+            probe::punch::announce(*node_, options_.stun);
+            const auto peer = probe::punch::obtain_peer(options_.target, options_.expect_key, [] { return false; });
+            if (!peer) {
+                results_.check(label_, "connect", false, "no peer address");
+                return false;
+            }
+            target = peer->endpoint;
+            connect_options.hole_punch = true;
+            connect_options.expected_key = peer->key;
+            std::cout << "punching towards " << target.to_string() << ", waiting for the peer (up to "
+                      << probe::punch::kTimeout.count() << " s)\n"
+                      << std::flush;
+        } else {
+            const auto parsed = Endpoint::parse(options_.target);
+            if (!parsed) {
+                results_.check(label_, "connect", false, "invalid target, expected HOST:PORT");
+                return false;
+            }
+            target = *parsed;
+        }
+        if (!options_.punch && !options_.expect_key.empty()) {
             const auto key = zephyr::public_key_from_hex(options_.expect_key);
             if (!key) {
                 results_.check(label_, "connect", false, "invalid --expect-key");
@@ -511,10 +664,10 @@ public:
         }
 
         const auto started = Clock::now();
-        const auto handle = node_->connect(*target, connect_options);
+        const auto handle = node_->connect(target, connect_options);
         if (!handle) {
             results_.check(label_, "connect", false,
-                           "cannot connect to " + target->to_string() + ": " +
+                           "cannot connect to " + target.to_string() + ": " +
                                std::string(zephyr::to_string(handle.error())));
             return false;
         }
@@ -523,7 +676,10 @@ public:
         bool ready = false;
         {
             std::unique_lock lock(state_.mutex);
-            ready = state_.cv.wait_until(lock, started + op_timeout(), [&] {
+            const auto wait = options_.punch
+                                  ? std::chrono::duration_cast<std::chrono::milliseconds>(probe::punch::kTimeout)
+                                  : op_timeout();
+            ready = state_.cv.wait_until(lock, started + wait, [&] {
                 return state_.connected || state_.disconnected || state_.errors > 0;
             });
         }
@@ -542,7 +698,10 @@ public:
         }
         if (!connected) {
             std::string detail(zephyr::to_string(failure));
-            if (failure == Error::Timeout) {
+            if (failure == Error::Timeout && options_.punch) {
+                detail += " after " + fixed(millis(Clock::now() - started), 0) +
+                          " ms: the peer did not start in time, or a NAT blocks hole punching (symmetric NAT, CGNAT)";
+            } else if (failure == Error::Timeout) {
                 // UDP has no refusal signal: a filtered port looks exactly like a sleeping server.
                 detail += transport_ == Transport::Udp
                               ? " after " + fixed(millis(Clock::now() - started), 0) +
@@ -561,6 +720,10 @@ public:
 
     void run() {
         run_hello();
+        if (mode_ == Mode::Scene) {
+            run_scene();
+            return;
+        }
         if (mode_ == Mode::Loss) {
             run_loss_tests();
             run_clean_check();
@@ -613,6 +776,160 @@ private:
                       std::chrono::milliseconds timeout) {
         return send(type, 0, test, payload, SendFlags::Reliable | SendFlags::LowLatency, probe::kControlChannel,
                     timeout);
+    }
+
+    void run_scene() {
+        probe::scene::Params params;
+        params.rate_hz = static_cast<std::uint32_t>(options_.scene_rate);
+        params.players = static_cast<std::uint32_t>(options_.scene_players);
+        params.duration_ms = static_cast<std::uint32_t>(options_.scene_duration_s) * 1000u;
+        params.stall_ms = static_cast<std::uint32_t>(std::ceil(1000.0 / params.rate_hz + options_.scene_budget_ms));
+
+        std::cout << "== " << label_ << " scene: " << params.rate_hz << " Hz x " << params.players << " players = "
+                  << params.message_bytes() << " B/message, " << fixed(params.kbit_per_s(), 0) << " kbit/s each way, "
+                  << options_.scene_duration_s << " s, " << (transport_ == Transport::Udp ? "unreliable sequenced" : "ordered")
+                  << ", no ack from the application ==\n"
+                  << std::flush;
+
+        probe::scene::Recorder recorder(static_cast<std::uint64_t>(params.stall_ms) * 1'000'000ull);
+        std::atomic<bool> cancel{false};
+        struct Detach {
+            ClientState& state;
+            ~Detach() { state.scene_rx.store(nullptr, std::memory_order_release); }
+        } detach{state_};
+        state_.scene_rx.store(&recorder, std::memory_order_release);
+
+        if (!send_control(probe::Type::SceneBegin, probe::scene::kTest, params.encode(), 5s)) {
+            results_.check(label_, "scene-stream", false, "cannot send the scene request");
+            return;
+        }
+        if (!wait_for([&] { return state_.scene_ready; }, op_timeout())) {
+            results_.check(label_, "scene-stream", false,
+                           "the server did not start the scene (" + death_reason() + "); is it the same version?");
+            return;
+        }
+
+        probe::scene::Sender sender(*node_, peer_, params, recorder, cancel);
+        sender.start();
+        const auto begin = Clock::now();
+        int second = 0;
+        while (!sender.done()) {
+            std::this_thread::sleep_for(20ms);
+            {
+                std::lock_guard lock(state_.mutex);
+                if (state_.disconnected) cancel = true;
+            }
+            if (Clock::now() - begin >= std::chrono::seconds(second + 1)) {
+                ++second;
+                const auto window = recorder.take_window();
+                std::cout << "  t=" << pad(std::to_string(second) + "s", 5) << " rx " << pad(std::to_string(window.received), 4)
+                          << " gap max " << pad(fixed(static_cast<double>(window.gap_max_ns) / 1e6, 1) + " ms", 10) << " rtt "
+                          << (window.has_rtt ? fixed(static_cast<double>(window.rtt_avg_ns) / 1e6, 2) + " ms" : std::string("-"))
+                          << "\n"
+                          << std::flush;
+            }
+        }
+        sender.join();
+
+        std::vector<Byte> end(8);
+        zephyr::store_le64(end.data(), sender.sent());
+        (void)send_control(probe::Type::SceneEnd, probe::scene::kTest, end, 5s);
+        (void)wait_for([&] { return state_.scene_ended; }, 10s);
+        std::this_thread::sleep_for(300ms);  // the last unreliable packets of the server's stream
+
+        std::uint64_t server_sent = 0;
+        {
+            std::lock_guard lock(state_.mutex);
+            server_sent = state_.scene_peer_sent;
+        }
+        probe::scene::Summary from_server = recorder.finish(server_sent);  // client's view: the stream it received
+        sender.fill(from_server);
+        (void)wait_for([&] { return state_.scene_report.has_value(); }, 10s);
+        std::optional<probe::scene::Summary> from_client;  // server's view: the stream the client sent
+        {
+            std::lock_guard lock(state_.mutex);
+            from_client = state_.scene_report;
+        }
+        if (!from_client) {
+            results_.check(label_, "scene-stream", false, "no report from the server (" + death_reason() + ")");
+            return;
+        }
+        report_scene(params, *from_client, from_server);
+    }
+
+    void report_scene(const probe::scene::Params& params, const probe::scene::Summary& at_server,
+                      const probe::scene::Summary& at_client) {
+        const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+        // Each side measured its own round trip; the path is assumed symmetric, so one-way = RTT_min / 2 + variation.
+        const double floor_ms = ms(at_client.rtt_min_ns) / 2.0;
+        const auto one_way = [&](std::uint64_t variation_ns) { return floor_ms + ms(variation_ns); };
+
+        std::cout << "\n  round trip (measured here)   min " << fixed(ms(at_client.rtt_min_ns), 2) << "  p50 "
+                  << fixed(ms(at_client.rtt_p50_ns), 2) << "  p99 " << fixed(ms(at_client.rtt_p99_ns), 2) << "  max "
+                  << fixed(ms(at_client.rtt_max_ns), 2) << " ms  (" << at_client.rtt_samples << " samples)\n";
+        const auto direction = [&](const char* name, const probe::scene::Summary& rx) {
+            std::cout << "  " << name << "   received " << rx.received << "/" << rx.peer_sent << "  loss "
+                      << fixed(rx.loss_percent(), 2) << " %  stalls " << rx.stalls << "  max gap " << fixed(ms(rx.gap_max_ns), 1)
+                      << " ms  jitter " << fixed(ms(rx.jitter_ns), 2) << " ms\n"
+                      << "                       one-way estimate  p50 " << fixed(one_way(rx.var_p50_ns), 2) << "  p99 "
+                      << fixed(one_way(rx.var_p99_ns), 2) << "  max " << fixed(one_way(rx.var_max_ns), 2) << " ms"
+                      << (rx.out_of_order != 0 ? "  (" + std::to_string(rx.out_of_order) + " out of order)" : std::string())
+                      << "\n";
+        };
+        direction("client -> server", at_server);
+        direction("server -> client", at_client);
+        const auto sender_line = [&](const char* name, const probe::scene::Summary& tx) {
+            std::cout << "  " << name << " sent " << tx.tx_sent << " ticks, backpressure drops " << tx.tx_blocked
+                      << ", late ticks " << tx.tx_late_ticks << ", max lateness " << fixed(ms(tx.tx_max_late_ns), 2)
+                      << " ms, slowest send call " << fixed(static_cast<double>(tx.tx_max_send_ns) / 1e3, 0) << " us\n";
+        };
+        sender_line("client", at_client);
+        sender_line("server", at_server);
+        std::cout << "\n";
+
+        const double budget = options_.scene_budget_ms;
+        const double c2s = one_way(at_server.var_p99_ns);
+        const double s2c = one_way(at_client.var_p99_ns);
+        const bool measured = at_client.rtt_samples > 0 && at_server.received > 0 && at_client.received > 0;
+        results_.check(label_, "scene-stream", measured,
+                       "client->server " + std::to_string(at_server.received) + "/" + std::to_string(at_server.peer_sent) +
+                           ", server->client " + std::to_string(at_client.received) + "/" +
+                           std::to_string(at_client.peer_sent) + ", " + std::to_string(at_client.rtt_samples) +
+                           " round-trip samples");
+        results_.check(label_, "scene-latency", measured && c2s <= budget && s2c <= budget,
+                       "one-way p99 " + fixed(c2s, 2) + " ms out, " + fixed(s2c, 2) + " ms in (budget " + fixed(budget, 1) +
+                           " ms, estimate = RTT/2 + variation)");
+        const double limit = options_.scene_loss_percent;
+        results_.check(label_, "scene-loss", at_server.loss_percent() <= limit && at_client.loss_percent() <= limit,
+                       "loss " + fixed(at_server.loss_percent(), 2) + " % out, " + fixed(at_client.loss_percent(), 2) +
+                           " % in (limit " + fixed(limit, 1) + " %)");
+        results_.check(label_, "scene-continuity", at_server.stalls == 0 && at_client.stalls == 0,
+                       "stalls (gap over " + std::to_string(params.stall_ms) + " ms): " + std::to_string(at_server.stalls) +
+                           " out, " + std::to_string(at_client.stalls) + " in; longest gap " +
+                           fixed(ms(at_server.gap_max_ns), 1) + " ms out, " + fixed(ms(at_client.gap_max_ns), 1) + " ms in");
+        const bool paced = at_client.tx_blocked == 0 && at_server.tx_blocked == 0 && at_client.tx_late_ticks == 0 &&
+                           at_server.tx_late_ticks == 0;
+        results_.check(label_, "scene-send-rate", paced,
+                       "exactly " + std::to_string(params.rate_hz) + " messages/s each way, " +
+                           std::to_string(at_client.tx_blocked + at_server.tx_blocked) + " dropped by backpressure, " +
+                           std::to_string(at_client.tx_late_ticks + at_server.tx_late_ticks) + " late ticks");
+
+        const auto record = [&](const char* side, const probe::scene::Summary& rx) {
+            const std::string group = std::string("scene-") + side;
+            results_.metric(group, label_, "loss", rx.loss_percent(), "%");
+            results_.metric(group, label_, "one_way_p50", one_way(rx.var_p50_ns), "ms");
+            results_.metric(group, label_, "one_way_p99", one_way(rx.var_p99_ns), "ms");
+            results_.metric(group, label_, "one_way_max", one_way(rx.var_max_ns), "ms");
+            results_.metric(group, label_, "gap_max", ms(rx.gap_max_ns), "ms");
+            results_.metric(group, label_, "jitter", ms(rx.jitter_ns), "ms");
+            results_.metric(group, label_, "stalls", static_cast<double>(rx.stalls), "count");
+        };
+        record("out", at_server);
+        record("in", at_client);
+        results_.metric("scene", label_, "rtt_min", ms(at_client.rtt_min_ns), "ms");
+        results_.metric("scene", label_, "rtt_p50", ms(at_client.rtt_p50_ns), "ms");
+        results_.metric("scene", label_, "rtt_p99", ms(at_client.rtt_p99_ns), "ms");
+        results_.metric("scene", label_, "rtt_max", ms(at_client.rtt_max_ns), "ms");
     }
 
     void run_hello() {
@@ -1465,21 +1782,24 @@ int main(int argc, char** argv) {
     const auto started = Clock::now();
     const std::string started_at = timestamp();
 
+    std::string shown_target = options.target;
+    if (options.punch) shown_target = options.target.empty() ? "hole punching" : "hole punching to " + options.target;
+
     std::cout << "zephyr_probe " << ZEPHYR_VERSION_MAJOR << '.' << ZEPHYR_VERSION_MINOR << '.' << ZEPHYR_VERSION_PATCH
-              << "\ntarget " << options.target << "\n"
+              << "\ntarget " << shown_target << "\n"
               << "transports " << (options.run_tcp ? "tcp " : "") << (options.run_udp ? "udp" : "") << "\n"
-              << "mode " << (options.quick ? "quick" : "full") << ", " << options.duration_ms
+              << "mode " << (options.scene ? "scene" : options.quick ? "quick" : "full") << ", " << options.duration_ms
               << " ms per throughput case, " << options.rtt_samples << " rtt samples, " << fixed(options.loss_percent, 1)
               << "% simulated UDP loss\n\n"
               << std::flush;
 
     if (options.run_tcp) {
-        Session session(options, results, Transport::Tcp, "tcp", Mode::Full, 0.0);
+        Session session(options, results, Transport::Tcp, "tcp", options.scene ? Mode::Scene : Mode::Full, 0.0);
         if (session.open()) session.run();
         std::cout << "\n";
     }
     if (options.run_udp) {
-        Session session(options, results, Transport::Udp, "udp", Mode::Full, 0.0);
+        Session session(options, results, Transport::Udp, "udp", options.scene ? Mode::Scene : Mode::Full, 0.0);
         if (session.open()) session.run();
         std::cout << "\n";
     }
