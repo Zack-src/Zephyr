@@ -1,6 +1,6 @@
 # Zephyr optimization plan v2 and feature roadmap
 
-Status: **phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4 and A8; ARM64 AES not done; see "Phase 1 progress" and "Phase 1 progress, A8"). E and later phases are proposed, not applied.
+Status: **phase 3, workstream D partly applied** (D2 done, D1 and D4 partly, D3 not done; see "Phase 3 progress, workstream D"). **Phase 3, workstream C applied** (see "Phase 3 progress, workstream C"). **Phase 0 applied** (measurement protocol, K1–K7). **Phase 1, workstream A applied** (A1–A4 and A8; ARM64 AES not done; see "Phase 1 progress" and "Phase 1 progress, A8"). **Phase 1, workstream E applied on Linux** (E1, E3, E5 done; E2 done differently; E4 done on Linux, not on Windows; see "Phase 1 progress, workstream E, completed"). Later phases are proposed, not applied.
 
 Sources:
 
@@ -140,17 +140,17 @@ Risk: a large refactor. It should land after C, with the full test suite as the 
   - it is older than `9/8 · max(srtt, latest_rtt)`.
 
   Drop the "since last send" condition.
-- [~] **E2. PTO instead of a minimum RTO.**
+- [x] **E2. PTO instead of a minimum RTO.** (done, with a tail probe before the PTO; see "workstream E, completed")
   - `PTO = srtt + max(4·rttvar, 1 ms) + peer_max_ack_delay`, doubling on each expiry.
   - On expiry, send a tail probe: the newest unacknowledged frame, or a PING.
   - Remove the 5 ms floor as the main recovery mechanism.
-- [~] **E3. Faster acknowledgments.**
+- [x] **E3. Faster acknowledgments.** (done: 250 µs, immediate acks coalesced per receive batch; "one ack every 2 packets" not adopted, see below)
   - The ack delay goes down to about 0.25 ms, or one ack every 2 packets.
   - Send one ack per receive batch, not a synchronous `send_ack` for each packet.
-- [~] **E4. Precise timers.**
+- [~] **E4. Precise timers.** (Linux done: microsecond `ppoll`, 1 µs timer slack, a timerfd armed by senders, O(1) deadlines per peer. Windows not done.)
   - A high-resolution waitable timer (`CreateWaitableTimerEx` with the `HIGH_RESOLUTION` flag) on Windows, timerfd on Linux.
   - A min-heap or timer wheel, instead of millisecond WSAPoll timeouts.
-- [ ] **E5. Stop scanning the whole in-flight `std::map`** on every ack and in every `poll_timeout`. Use a ring indexed by sequence number, plus a heap of deadlines.
+- [x] **E5. Stop scanning the whole in-flight `std::map`** on every ack and in every `poll_timeout`. Use a ring indexed by sequence number, plus a heap of deadlines.
 
 Expected gain: p99 at 1% loss from 4.3 to about 1.2–1.8 ms.
 
@@ -167,7 +167,7 @@ Risk: spurious retransmissions when packets are reordered.
 
 - [ ] **G1. Windows:** URO with `WSARecvMsg` and `UDP_COALESCED_INFO`, or RIO.
 - [ ] **G2. Linux:** `recvmmsg` with `UDP_GRO`. Keep a fallback to one datagram per call.
-- [ ] **G3. Process a whole batch, then acknowledge once, then dispatch.** This works together with E3.
+- [~] **G3. Process a whole batch, then acknowledge once, then dispatch.** This works together with E3. *Partly done with E3:* acks owed during a batch are sent once, before the next dispatch or at the end of the batch; dispatch is not deferred to the end of the batch (it cost about 0.5 µs of round trip, see "workstream E, completed"). No `recvmmsg` yet (G2).
 
 Expected gain: 2–3× unreliable throughput, with little effect on round trip.
 
@@ -443,6 +443,55 @@ Measured (`zephyr_bench --quick --filter scene-loss`, 100 objects @ 240 FPS, thr
 
 The 1.7 ms target at 1% loss is reached on this machine. The remaining tail comes from a lost last packet of a frame, which only the timeout can recover (about 1.3 ms).
 
+**Phase 1 progress, workstream E, completed** (Linux, i7-11390H, loopback only, no wire change)
+
+Done:
+
+- **E5.** The in-flight `std::map` is gone. `SentWindow` (`src/node_impl.hpp`) is a ring of 256 slots indexed by sequence number (the window keeps every live sequence within 256 of the oldest), allocated on the first reliable send, and its live slots are also linked in transmission order. An ack visits only what it covers: the slots below its floor, then one per bit set in its bitmap (`countr_zero` over four 64-bit words). Loss detection walks the list from the datagram sent longest ago and stops at the first one still in time. `poll_timeout` and the maintenance pass read three per-peer deadlines (ack delay, loss timer, probe) in O(1) instead of one per datagram in flight. No heap of deadlines was needed: with one probe timer per peer (RFC 9002) there is no per-datagram deadline left to order, and `poll_timeout` was already O(peers) for keepalives.
+- **E1, refined.** Thresholds now compare send order, not sequence numbers: each transmission gets a number, so a retransmission is judged against what was sent after it, as a new packet number would be in QUIC, instead of the old "already resent, wait for the time threshold again" rule. A loss timer resends a datagram once it passes the time threshold, without waiting for another ack (before, a datagram one or two behind the last acked one waited for the next frame's ack or for the timeout). An ack of a datagram sent several times counts with its first transmission: crediting the last one made every datagram sent before a probe look lost when the ack was for an earlier copy (found by the new stalled-receiver test: 59 spurious retransmissions out of 65 datagrams).
+- **E2, tail probe.** One probe timer per peer, from the last transmission. The first expiry is a tail probe (RFC 8985): it resends the datagram sent last after `min(PTO, 2·srtt + ack delay + 100 µs)` (about 0.4 ms on loopback instead of 1.3 ms). The next expiries wait for the PTO, `srtt + max(4·rttvar, 1 ms) + ack delay` (floor `reliable_min_rto`), doubled each time up to 2 s, and resend the datagram sent last and the one sent longest ago. An ack that acknowledges something resets the backoff. Expired datagrams are no longer all resent at once. A datagram unacknowledged for `idle_timeout` closes the session, as before. `NodeStats::tail_probes` counts the tail probes (also included in `retransmissions`). No PING probe: there is always a datagram in flight to resend.
+- **A sleeping loop missed the probe timer** (a bug of the old code too). A reliable send from an application thread created a deadline that the network thread, asleep with a timeout computed before the send (often the 5 s keepalive), did not know about. When the datagram and the ack both went missing, the repair waited for the next packet or keepalive: in the scene benchmark, for the next frame (about 4.2 ms, the "late" frames). The loop now publishes the time it plans to wake up (`loop_wake_at_`, under `mutex_`); a sender whose new deadline is earlier arms a timerfd in the loop's poll set (Linux, one `timerfd_settime` per burst, no early wakeup) or wakes the loop (elsewhere).
+- **E3 / G3-lite.** Immediate acks (hole, duplicate, every 16th packet) are no longer sent per datagram: during a receive batch the peer is marked, and one ack goes out before the next dispatch of events or at the end of the batch. A burst behind a hole, whose datagrams deliver nothing until the hole is filled, costs one ack instead of one per datagram. Dispatching only at the end of the batch was tried and dropped: it put the `recvfrom` that ends the batch in front of every callback, +0.5 µs (5%) on the `loop` round trips, measured in 3 interleaved pairs. "One ack every 2 packets" was not adopted: the 250 µs delayed ack plus every-16 (K3) stay, and the tail probe accounts for the ack delay.
+- **E4, Linux.** Besides microsecond `ppoll` and the O(1) deadlines, the network thread sets its timer slack to 1 µs (`PR_SET_TIMERSLACK`, when `high_resolution_timers` is on; the default 50 µs is an eighth of a tail probe on loopback).
+
+Not done:
+
+- **E4, Windows.** `WSAPoll` still rounds timeouts up to the millisecond, so a tail probe there waits at least 1 ms. Options, not coded: a high-resolution waitable timer (`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+) waited together with the sockets, which `WSAPoll` cannot do, so it means `WSAEventSelect` + `WaitForMultipleObjectsEx` (64 handles at most) or moving the loop to IOCP (`GetQueuedCompletionStatusEx` with a high-resolution timer posting a completion, which is also C2's wake-up). On non-Linux platforms the "sleeping loop" fix falls back to `wake()`, one loopback datagram per burst. None of the new code was built on Windows here; the relay tests are compiled out there (`#ifndef _WIN32`, POSIX sockets).
+- **G3 in full** (`recvmmsg`, dispatch after the batch) and G2.
+
+Measured (*measured*, interleaved before/after pairs, before = commit 7335549; the machine was not idle and alternates between a fast and a slow state, so read the ranges):
+
+`zephyr_bench --filter scene-loss` (100 objects in 3 reliable messages @ 240 FPS, 2 s, about 1,440 samples per run), 4 pairs, values of each run:
+
+| Metric | Before | After |
+|---|---|---|
+| udp-rel, 1% loss, p99 | 1,437 / 1,645 / 2,971 / 1,460 µs | 258 / 197 / 244 / 249 µs |
+| udp-rel, 5% loss, p99 | 1,741 / 1,554 / 4,768 / 1,723 µs | 643 / 534 / 582 / 484 µs |
+| udp-rel, 5% loss, max | 4,443–6,803 µs | 1,042–3,525 µs |
+| udp-rel, 5% loss, late frames | 0.3–1.9% | 0.0% |
+| udp-rel, p50 (1% / 5%) | 43–73 / 33–75 µs | 31–49 / 33–48 µs |
+
+These 4 pairs were run before the last change (dispatch per datagram, see E3); 2 more pairs with the final code: 1% loss p99 1,567 / 1,550 µs → 286 / 192 µs, 5% loss p99 1,752 / 3,642 µs → 637 / 686 µs, late frames 0.7–1.0% → 0.0%. An earlier series of 4 pairs, before the sleeping-loop and Karn fixes, gave 1%: 256–1,549 µs and 5%: 596–1,771 µs, with a max stuck at 4.2–4.5 ms (the next frame). A scratch harness (same traffic, 6 s, 4,320 samples, 3 pairs) agrees: 1% loss p99 1,396–1,417 µs → 164–195 µs, 5% loss p99 1,460–4,042 µs → 480–647 µs; at 5% about one frame in 30 needs a tail probe.
+
+Against the plan's targets: the p99 at 1% loss (target 1.7 ms, QUIC 1.7 ms) is about 0.25 ms, at 5% about 0.5–0.65 ms.
+
+No regression found without loss:
+
+- `--quick --filter rtt`, 3 + 5 interleaved pairs after the final change: the `loop` round trips (network thread only) are unchanged (udp/loop/40 9.0 → 9.1 µs, udp-rel/loop/40 9.5 → 9.5 µs, all UDP `loop` cases within ±3%). The `app` cases are bimodal on both sides (clusters around 10 and 12 µs); the mean change of the medians over the 24 `app` cases is +1.2%, with single cases from −12% to +17% (udp-rel/app/1200: 11.6–15.2 µs before, 11.9–14.0 µs after). A reliable send from an application thread now costs one `timerfd_settime` when the loop sleeps longer than the new probe deadline, typically once per burst.
+- `--quick --filter throughput`, 3 pairs: no change beyond the noise (UDP reliable 40 B 242–261 K → 249–258 K msg/s, reliable 1,200 B 197–278 K → 296–374 K msg/s; mean change of the UDP medians +5%).
+- No-loss reliable scene in the scratch harness, 2 pairs: p99 121–432 µs before, 148–150 µs after, with 5–6 spurious tail probes per 960 frames (one duplicate datagram each).
+
+Tests: 64 (58 + 6), in `tests/test_features.cpp`, through a relay on 127.0.0.1 that drops, holds (reorders) or forwards each datagram by kind and rank, so the loss is deterministic:
+
+- `udp_lost_last_datagram_of_a_burst_is_resent_by_a_tail_probe`;
+- `udp_loss_is_repaired_when_the_sender_hears_nothing_after_a_burst` (the last datagram and the only ack are lost; fails on the old code, which waited for the 5 s keepalive);
+- `udp_hole_is_repaired_by_loss_detection_without_a_probe` (one datagram behind: the time threshold, through the loss timer);
+- `udp_burst_behind_a_hole_is_acknowledged_once_per_receive_batch` (65 messages, the receiver stalled 150 ms, the first of the burst lost: at most 16 acks, the old code sent one per out-of-order datagram; it also caught the Karn bug above);
+- `udp_reliable_delivery_survives_a_fixed_pattern_of_loss_and_reordering` (3,000 messages of 8 B to 3 KB, ordered and unordered channels, every 11th reliable datagram dropped, every 7th overtaken, every 5th ack dropped: exact content, order, once each, through many turns of the ring and a full backlog);
+- `udp_sender_backs_off_and_times_out_when_nothing_comes_back` (everything dropped: exactly one tail probe, 3 to 60 probes in the 1 s `idle_timeout`, then `Error::Timeout`).
+
+All 64 pass 10 times in a row in Release, 3 times in Debug with ASan + UBSan (no report), and 10 times with ThreadSanitizer (`setarch -R`), which reports nothing.
+
 **Phase 2 progress, B-lite: packing queued small reliable messages** (Linux, loopback)
 
 A restricted form of B that keeps per-datagram reliability, so the ack and retransmission code is unchanged:
@@ -532,11 +581,11 @@ Locking model after D (also in `src/node_impl.hpp`): as after phase 0, plus `pee
 
 **Where to resume**
 
-0. Next: the rest of D if a profile asks for it (D1 for connect/disconnect/inline sends, decompression out of `mutex_`, then D3), then the 40 B flood with `Queued`. The `Queued` send cost is now mostly the kernel wake-up of the sleeping loop, so a lighter wake-up (or a measured `spin_before_sleep`) matters more than further lock work for that metric. Also phase 1: finish E (tail probe, ack per receive batch, E5 ring instead of the map), then rekeying (rest of A8), A5, A7, and ARM64 AES (A3).
+0. Next: the rest of D if a profile asks for it (D1 for connect/disconnect/inline sends, decompression out of `mutex_`, then D3), then the 40 B flood with `Queued`. The `Queued` send cost is now mostly the kernel wake-up of the sleeping loop, so a lighter wake-up (or a measured `spin_before_sleep`) matters more than further lock work for that metric. Also phase 1: E is finished on Linux (see "workstream E, completed"); what remains of it is the Windows timer (high-resolution waitable timer or IOCP, E4) and an unverified Windows build of the new code. Then rekeying (rest of A8, in progress on another branch), A5, A7, and ARM64 AES (A3).
 1. Finish the phase 0 checklist: rebuild `build/compare` against the new library, run `zephyr_compare --repeat 3`, and update `docs/COMPARISON.md` and the dashboard.
 2. Optional, before phase 1: remove the UDP round-trip fixed cost (reuse the batch buffer instead of taking one from the pool per send; the lock is now taken once per received datagram, see D).
 3. Optional: K6 for UDP (see above).
-4. Then phase 1 (A1–A4, A8, E1–E5). The p99 under 1% loss has not improved yet; E is what addresses it.
+4. Phase 1 is applied except rekeying (A8), A5–A7 and the Windows part of E4; the p99 under 1% loss is now about 0.25 ms on Linux loopback.
 
 Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitignore`. The `--ccd` option of `zephyr_compare` (`bench/compare/main.cpp`) and the raw phase 0 CSVs therefore exist only on this machine and are not in the repository.
 

@@ -5,6 +5,8 @@
 
 #ifdef __linux__
 #include <sys/eventfd.h>
+#include <sys/prctl.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 #endif
 
@@ -89,6 +91,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.acks_received = get(acks_received);
     out.retransmissions = get(retransmissions);
     out.fast_retransmissions = get(fast_retransmissions);
+    out.tail_probes = get(tail_probes);
     out.messages_delivered = get(messages_delivered);
     out.decryption_failures = get(decryption_failures);
     out.key_updates = get(key_updates);
@@ -231,6 +234,10 @@ Result<void> NodeImpl::start() {
             wake_socket_ = net::Socket(wake_fd);
             wake_pending_ = false;
         }
+        const int timer_fd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (timer_fd < 0) return Error::SocketFailure;
+        timer_socket_ = net::Socket(timer_fd);
+        loop_wake_at_ = {};
 #else
         auto wake = net::open_udp();
         if (!wake) return wake.error();
@@ -295,6 +302,26 @@ void NodeImpl::drain_wake() {
 #endif
 }
 
+// A reliable send from an application thread creates a probe deadline that the loop, already asleep with a timeout
+// computed before the send, does not know about: without this, a lost datagram whose ack never comes waits for the
+// next packet or keepalive. The timerfd costs one syscall per burst and does not wake the loop before the deadline.
+void NodeImpl::advance_wakeup(Clock::time_point deadline) {
+    if (deadline >= loop_wake_at_) return;
+    loop_wake_at_ = deadline;
+#ifdef __linux__
+    if (timer_socket_.valid()) {
+        // steady_clock is CLOCK_MONOTONIC on Linux. A zero it_value would disarm, so stay at 1 ns at least.
+        const auto since = std::max<std::chrono::nanoseconds>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()), 1ns);
+        itimerspec spec{};
+        spec.it_value.tv_sec = static_cast<time_t>(since.count() / 1'000'000'000);
+        spec.it_value.tv_nsec = static_cast<long>(since.count() % 1'000'000'000);
+        if (::timerfd_settime(timer_socket_.get(), TFD_TIMER_ABSTIME, &spec, nullptr) == 0) return;
+    }
+#endif
+    wake();
+}
+
 int NodeImpl::poll_timeout(Clock::time_point now) const {
     if (!deferred_.empty() || queued_entries_.load(std::memory_order_relaxed) != 0) return 0;
     Clock::time_point next = now + 1s;
@@ -312,9 +339,7 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
         consider(peer->last_rx + config_.idle_timeout);
         consider(peer->last_tx + config_.keepalive_interval);
         if (peer->transport != Transport::Udp) continue;
-        const Reliability& rel = peer->reliability;
-        if (rel.ack_pending) consider(rel.ack_deadline);
-        for (const auto& [sequence, entry] : rel.inflight) consider(entry.last_sent + retransmit_timeout(*peer, entry));
+        consider(reliability_deadline(*peer));
         if (!peer->unreliable.assemblies.empty()) consider(now + 250ms);
     }
 
@@ -397,9 +422,19 @@ void NodeImpl::run() {
     loop_thread_id_ = std::this_thread::get_id();
 #ifdef _WIN32
     if (config_.high_resolution_timers) timeBeginPeriod(1);
+#elif defined(__linux__)
+    // ppoll already takes microseconds, but the kernel may extend each sleep by the thread's timer slack (50 us by
+    // default), which is a tenth of a tail probe on loopback. Only the loop thread is changed.
+    if (config_.high_resolution_timers) (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
 #endif
     std::vector<net::PollFd> fds;
     std::vector<Peer*> owners;
+    // wake, listener, UDP and, on Linux, the timer; TCP peers follow.
+#ifdef __linux__
+    constexpr std::size_t kFixedPolls = 4;
+#else
+    constexpr std::size_t kFixedPolls = 3;
+#endif
 
     while (running_) {
         int timeout = 0;
@@ -410,6 +445,9 @@ void NodeImpl::run() {
             fds.push_back(net::make_poll(wake_socket_, POLLIN));
             fds.push_back(net::make_poll(listener_, POLLIN));
             fds.push_back(net::make_poll(udp_, POLLIN));
+#ifdef __linux__
+            fds.push_back(net::make_poll(timer_socket_, POLLIN));
+#endif
             for (const auto& [id, peer] : peers_) {
                 if (peer->transport != Transport::Tcp || !peer->socket.valid() ||
                     peer->phase == Peer::Phase::Closing) {
@@ -424,7 +462,9 @@ void NodeImpl::run() {
                 fds.push_back(net::make_poll(peer->socket, events));
                 owners.push_back(peer.get());
             }
-            timeout = poll_timeout(Clock::now());
+            const auto now = Clock::now();
+            timeout = poll_timeout(now);
+            loop_wake_at_ = now + std::chrono::microseconds(timeout);
         }
 
         if (timeout > 0 && config_.spin_before_sleep.count() > 0) {
@@ -443,6 +483,12 @@ void NodeImpl::run() {
         if (!running_) break;
 
         if (fds[0].revents & POLLIN) drain_wake();
+#ifdef __linux__
+        if (fds[3].revents & POLLIN) {
+            std::uint64_t expirations = 0;
+            [[maybe_unused]] const auto bytes = ::read(timer_socket_.get(), &expirations, sizeof(expirations));
+        }
+#endif
         drain_queue();
         {
             std::lock_guard lock(mutex_);
@@ -454,7 +500,7 @@ void NodeImpl::run() {
 
         if (fds[2].revents & POLLIN) read_udp(waited);
         for (std::size_t i = 0; i < owners.size() && running_; ++i) {
-            service_tcp(*owners[i], fds[i + 3].revents);
+            service_tcp(*owners[i], fds[i + kFixedPolls].revents);
             if (events_pending_.load(std::memory_order_relaxed)) dispatch_events();
         }
 
@@ -516,6 +562,7 @@ void NodeImpl::shutdown() {
     }
     listener_.reset();
     udp_.reset();
+    timer_socket_.reset();
     {
         std::lock_guard wake_lock(wake_mutex_);
         wake_socket_.reset();
@@ -685,9 +732,7 @@ void NodeImpl::housekeeping(Clock::time_point now) {
         if (now - peer->last_tx > config_.keepalive_interval) send_sealed(*peer, PacketKind::Ping, 0, nullptr, 0);
         if (peer->transport != Transport::Udp) continue;
 
-        Reliability& rel = peer->reliability;
-        if (rel.ack_pending && now >= rel.ack_deadline) send_ack(*peer);
-        retransmit_due(*peer, now);
+        reliability_timers(*peer, now);
         if (peer->phase == Peer::Phase::Closing) continue;
         expire_assemblies(*peer, now);
     }

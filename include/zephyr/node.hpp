@@ -81,8 +81,9 @@ struct NodeStats {
     std::uint64_t messages_queued = 0;  // sends handed to the network thread
     std::uint64_t messages_packed = 0;  // small reliable messages added to a datagram already queued
     std::uint64_t acks_received = 0;
-    std::uint64_t retransmissions = 0;
-    std::uint64_t fast_retransmissions = 0;
+    std::uint64_t retransmissions = 0;       // reliable datagrams resent as probes, because no ack came in time
+    std::uint64_t fast_retransmissions = 0;  // resent because datagrams sent after them were acknowledged
+    std::uint64_t tail_probes = 0;           // the first, early probe after a silent tail (also in retransmissions)
     std::uint64_t messages_delivered = 0;
     // Packets of established sessions that failed authentication (forged, corrupted, or for a key the session no
     // longer holds). A UDP session is closed with Error::DecryptionFailed once they exceed the integrity limit of its

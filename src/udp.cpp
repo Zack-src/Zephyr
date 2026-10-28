@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 #include "node_impl.hpp"
@@ -39,22 +40,54 @@ bool is_handshake(PacketKind kind) {
 
 // When a blocking poll was woken by one datagram and the previous wakeup held only one too, the next recvfrom
 // would almost surely return WouldBlock: skip it and let poll report the next datagram.
+// Acks owed during a batch are sent once, before the next dispatch or at the end of the batch (G3): a burst behind a
+// hole, whose datagrams deliver nothing until the hole is filled, costs one ack instead of one per datagram, and no
+// ack waits for application callbacks. Events are still dispatched as soon as a datagram produced some, so a single
+// message does not wait for the recvfrom that ends the batch.
 void NodeImpl::read_udp(bool waited) {
     const bool probe = !(waited && udp_single_);
     std::size_t read = 0;
+    bool settled = false;
+    rx_batch_ = true;
     while (running_ && read < kUdpReadBudget) {
         Endpoint from;
         const auto result = net::recv_from(udp_, udp_rx_.data(), udp_rx_.size(), from);
         if (result.status != net::IoStatus::Ok) {
             udp_single_ = read == 1;
-            return;
+            settled = true;
+            break;
         }
         ++read;
         if (result.bytes != 0) handle_datagram(udp_rx_.data(), result.bytes, from);
-        if (events_pending_.load(std::memory_order_relaxed)) dispatch_events();
-        if (!probe) return;
+        if (events_pending_.load(std::memory_order_relaxed)) {
+            flush_acks();
+            dispatch_events();
+        }
+        if (!probe) {
+            settled = true;
+            break;
+        }
     }
-    udp_single_ = false;
+    if (!settled) udp_single_ = false;
+    rx_batch_ = false;
+    flush_acks();
+    if (events_pending_.load(std::memory_order_relaxed)) dispatch_events();
+}
+
+void NodeImpl::flush_acks() {
+    if (ack_now_.empty()) return;
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, loop_outbox_);
+        for (const PeerId id : ack_now_) {
+            Peer* peer = find_peer(id);
+            if (peer != nullptr && peer->phase == Peer::Phase::Established && peer->reliability.ack_now) {
+                send_ack(*peer);
+            }
+        }
+        ack_now_.clear();
+    }
+    execute(loop_outbox_);
 }
 
 void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& from) {
@@ -390,6 +423,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         }
         batch_flush();
         sending_deferred_ = false;
+        if (!on_loop_thread()) advance_wakeup(reliability_deadline(peer));
         return {};
     }
 
@@ -437,6 +471,7 @@ std::size_t NodeImpl::write_ack_block(Peer& peer, Byte* out) {
         if (bit < kAckBitmapBytes * 8) bitmap[bit / 8] |= static_cast<Byte>(1u << (bit % 8));
     }
     rel.ack_pending = false;
+    rel.ack_now = false;
     rel.unacked = 0;
     return kAckBlockSize;
 }
@@ -452,8 +487,14 @@ void NodeImpl::schedule_ack(Peer& peer, bool immediate) {
     Reliability& rel = peer.reliability;
     ++rel.unacked;
     if (immediate || rel.unacked >= kAckEvery) {
-        send_ack(peer);
-        return;
+        if (!rx_batch_) {
+            send_ack(peer);
+            return;
+        }
+        if (!rel.ack_now) {
+            rel.ack_now = true;
+            ack_now_.push_back(peer.id);
+        }
     }
     if (!rel.ack_pending) {
         rel.ack_pending = true;
@@ -461,32 +502,27 @@ void NodeImpl::schedule_ack(Peer& peer, bool immediate) {
     }
 }
 
-bool NodeImpl::can_launch(const Reliability& rel) const {
-    if (rel.inflight.empty()) return true;
-    return static_cast<std::uint32_t>(rel.next_rseq - rel.inflight.begin()->first) < kReliableWindow;
-}
+bool NodeImpl::can_launch(const Reliability& rel) const { return rel.sent.can_launch(); }
 
 void NodeImpl::launch_reliable(Peer& peer, Datagram&& datagram, bool allow_ack) {
-    Reliability& rel = peer.reliability;
-    const std::uint32_t sequence = rel.next_rseq++;
-    store_le32(datagram.inner.data(), sequence);
-    Inflight& entry = rel.inflight.emplace(sequence, Inflight{std::move(datagram), {}, {}, 0, 0}).first->second;
-    entry.first_sent = now_;
-    transmit_reliable(peer, entry, allow_ack);
+    SentPacket& packet = peer.reliability.sent.launch(std::move(datagram));
+    store_le32(packet.datagram.inner.data(), packet.sequence);
+    packet.first_sent = now_;
+    transmit_reliable(peer, packet, allow_ack);
 }
 
-void NodeImpl::transmit_reliable(Peer& peer, Inflight& entry, bool allow_ack) {
+void NodeImpl::transmit_reliable(Peer& peer, SentPacket& packet, bool allow_ack) {
     Byte* plain = batch_slot(peer, sending_deferred_) + kHeaderSize;
-    std::uint8_t flags = entry.datagram.flags;
+    std::uint8_t flags = packet.datagram.flags;
     std::size_t at = 0;
-    if (allow_ack && peer.reliability.ack_pending && entry.datagram.size + kAckBlockSize <= kMaxDatagramPayload) {
+    if (allow_ack && peer.reliability.ack_pending && packet.datagram.size + kAckBlockSize <= kMaxDatagramPayload) {
         at += write_ack_block(peer, plain);
         flags |= header_flags::kAckIncluded;
         bump(stats_.acks_piggybacked);
     }
-    std::memcpy(plain + at, entry.datagram.inner.data(), entry.datagram.size);
-    batch_commit(peer, PacketKind::Data, flags, entry.datagram.channel, at + entry.datagram.size);
-    entry.last_sent = now_;
+    std::memcpy(plain + at, packet.datagram.inner.data(), packet.datagram.size);
+    batch_commit(peer, PacketKind::Data, flags, packet.datagram.channel, at + packet.datagram.size);
+    peer.reliability.sent.sent(packet, now_);
 }
 
 // Adds a small ordered reliable message to the datagram queued last, when it is the next message of the same channel
@@ -547,14 +583,34 @@ void NodeImpl::update_rtt(Peer& peer, Clock::duration sample) {
     rel.rto = std::clamp<Clock::duration>(rel.srtt + variance + kAckDelay, config_.reliable_min_rto, kMaxRto);
 }
 
-Clock::duration NodeImpl::retransmit_timeout(const Peer& peer, const Inflight& entry) const {
-    const unsigned shift = std::min(entry.timeouts, 5u);
-    return std::min<Clock::duration>(peer.reliability.rto * (1 << shift), 2s);
+// The first probe after the last send is a tail probe (RFC 8985): 2 srtt plus the peer's ack delay, so a lost last
+// datagram is resent about one round trip after its ack was due rather than after the full probe timeout. Later
+// probes wait for the probe timeout, doubled each time.
+Clock::duration NodeImpl::probe_delay(const Reliability& rel) const {
+    if (rel.probes == 0) {
+        if (!rel.has_rtt) return rel.rto;
+        return std::min<Clock::duration>(rel.rto, rel.srtt * 2 + kAckDelay + kTailProbeSlack);
+    }
+    const unsigned shift = std::min(rel.probes - 1, 5u);
+    return std::min<Clock::duration>(rel.rto * (1 << shift), 2s);
+}
+
+Clock::time_point NodeImpl::reliability_deadline(const Peer& peer) const {
+    const Reliability& rel = peer.reliability;
+    Clock::time_point next = Clock::time_point::max();
+    if (rel.ack_pending) next = std::min(next, rel.ack_deadline);
+    if (rel.loss_armed) {
+        next = std::min(next, rel.loss_time);
+    } else if (const SentPacket* last = rel.sent.tail()) {
+        next = std::min(next, last->last_sent + probe_delay(rel));
+    }
+    return next;
 }
 
 void NodeImpl::on_ack(Peer& peer, const Byte* block) {
     if (peer.transport != Transport::Udp) return violation(peer);
     Reliability& rel = peer.reliability;
+    SentWindow& sent = rel.sent;
     const std::uint32_t floor = load_le32(block);
     const std::uint32_t largest = load_le32(block + 4);
     const auto delay = std::chrono::microseconds(load_le32(block + 8));
@@ -562,61 +618,162 @@ void NodeImpl::on_ack(Peer& peer, const Byte* block) {
     const auto now = now_;
     bump(stats_.acks_received);
 
-    if (const auto it = rel.inflight.find(largest); it != rel.inflight.end() && it->second.retries == 0) {
-        Clock::duration sample = now - it->second.first_sent;
+    if (const SentPacket* packet = sent.find(largest); packet != nullptr && packet->retries == 0) {
+        Clock::duration sample = now - packet->first_sent;
         if (sample > delay) sample -= delay;
         update_rtt(peer, sample);
     }
 
-    for (auto it = rel.inflight.begin(); it != rel.inflight.end();) {
-        const auto distance = static_cast<std::int64_t>(static_cast<std::int32_t>(it->first - floor));
-        bool acknowledged = distance < 0;
-        if (distance >= 1 && distance <= static_cast<std::int64_t>(kAckBitmapBytes * 8)) {
-            const auto bit = static_cast<std::size_t>(distance - 1);
-            acknowledged = (bitmap[bit / 8] >> (bit % 8)) & 1U;
+    // Only the datagrams this ack covers are visited: those below its floor, then one per bit set in its bitmap.
+    std::uint64_t largest_order = rel.largest_acked_order;
+    bool progress = false;
+    // An ack does not say which transmission of a resent datagram arrived. Crediting the last one would make every
+    // datagram sent before it look lost when the ack was really for an earlier copy (a receiver that stalled while
+    // probes went out), so a resent datagram counts with its first transmission: never early, at worst a probe later.
+    const auto acknowledge = [&](SentPacket& packet) {
+        largest_order = std::max(largest_order, packet.retries == 0 ? packet.order : packet.first_order);
+        sent.release(packet);
+        progress = true;
+    };
+    for (std::uint32_t sequence = sent.oldest();
+         sequence != sent.next() && static_cast<std::int32_t>(sequence - floor) < 0; ++sequence) {
+        if (SentPacket* packet = sent.find(sequence)) acknowledge(*packet);
+    }
+    for (std::size_t word = 0; word < kAckBitmapBytes / 8 && !sent.empty(); ++word) {
+        std::uint64_t bits = load_le64(bitmap + word * 8);
+        while (bits != 0) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
+            bits &= bits - 1;
+            if (SentPacket* packet = sent.find(floor + 1 + static_cast<std::uint32_t>(word * 64) + bit)) {
+                acknowledge(*packet);
+            }
         }
-        it = acknowledged ? rel.inflight.erase(it) : std::next(it);
     }
-
-    if (!rel.any_acked || static_cast<std::int32_t>(largest - rel.largest_acked) > 0) {
+    if (progress) {
         rel.any_acked = true;
-        rel.largest_acked = largest;
+        rel.largest_acked_order = largest_order;
+        rel.probes = 0;
     }
 
-    // A packet is lost when it is behind the largest acknowledged one by 3 packets, or when it is behind it at all and
-    // older than 9/8 of the round trip (QUIC, RFC 9002). A packet that was already resent waits for the time threshold
-    // again, so one ack cannot trigger it twice.
-    const Clock::duration loss_delay =
-        rel.has_rtt ? std::max(rel.srtt, rel.latest_rtt) * 9 / 8 + 50us : 10ms;
-    sending_deferred_ = false;
-    for (auto& [sequence, entry] : rel.inflight) {
-        const auto behind = static_cast<std::int32_t>(rel.largest_acked - sequence);
-        if (behind <= 0) continue;
-        const bool elapsed = now - entry.last_sent >= loss_delay;
-        const bool by_count = behind >= static_cast<std::int32_t>(kFastRetransmitThreshold);
-        if (!elapsed && !(by_count && entry.retries == 0)) continue;
-        ++entry.retries;
-        bump(stats_.fast_retransmissions);
-        transmit_reliable(peer, entry, false);
-    }
+    detect_losses(peer, now);
     pump_backlog(peer);
     batch_flush();
 }
 
-void NodeImpl::retransmit_due(Peer& peer, Clock::time_point now) {
+// A datagram is lost when 3 or more datagrams sent after it were acknowledged, or when one was and it is older than
+// 9/8 of the round trip (QUIC, RFC 9002). Send order is compared, not sequence numbers, so a retransmission waits for
+// what was sent after it. The list is in send order, so the walk stops at the first datagram still in time and arms
+// the loss timer for it.
+void NodeImpl::detect_losses(Peer& peer, Clock::time_point now) {
+    Reliability& rel = peer.reliability;
+    rel.loss_armed = false;
+    if (!rel.any_acked) return;
+    const Clock::duration loss_delay = rel.has_rtt ? std::max(rel.srtt, rel.latest_rtt) * 9 / 8 + 50us : 10ms;
     sending_deferred_ = false;
-    for (auto& [sequence, entry] : peer.reliability.inflight) {
-        if (now - entry.last_sent < retransmit_timeout(peer, entry)) continue;
-        if (now - entry.first_sent > config_.idle_timeout) {
+    for (SentPacket* packet = rel.sent.head(); packet != nullptr && packet->order < rel.largest_acked_order;) {
+        SentPacket* following = rel.sent.after(*packet);
+        const bool by_count = rel.largest_acked_order - packet->order >= kFastRetransmitThreshold;
+        if (!by_count && now - packet->last_sent < loss_delay) {
+            rel.loss_armed = true;
+            rel.loss_time = packet->last_sent + loss_delay;
+            break;
+        }
+        ++packet->retries;
+        bump(stats_.fast_retransmissions);
+        transmit_reliable(peer, *packet, false);
+        packet = following;
+    }
+}
+
+void NodeImpl::reliability_timers(Peer& peer, Clock::time_point now) {
+    Reliability& rel = peer.reliability;
+    if (rel.ack_pending && now >= rel.ack_deadline) send_ack(peer);
+    sending_deferred_ = false;
+    if (rel.loss_armed) {
+        if (now >= rel.loss_time) detect_losses(peer, now);
+    } else if (SentPacket* last = rel.sent.tail(); last != nullptr && now - last->last_sent >= probe_delay(rel)) {
+        if (const SentPacket* oldest = rel.sent.find(rel.sent.oldest());
+            oldest != nullptr && now - oldest->first_sent > config_.idle_timeout) {
             batch_flush();
             return close_peer(peer, Error::Timeout);
         }
-        ++entry.timeouts;
-        ++entry.retries;
+        // The probe is the datagram sent last: once it is acknowledged, loss detection finds the others. When a tail
+        // probe went unanswered, the datagram sent longest ago, the most likely to be lost, is resent with it.
+        const bool tail_probe = rel.probes == 0;
+        ++rel.probes;
+        SentPacket* first = rel.sent.head();
+        ++last->retries;
         bump(stats_.retransmissions);
-        transmit_reliable(peer, entry, false);
+        if (tail_probe) bump(stats_.tail_probes);
+        transmit_reliable(peer, *last, false);
+        if (!tail_probe && first != last) {
+            ++first->retries;
+            bump(stats_.retransmissions);
+            transmit_reliable(peer, *first, false);
+        }
     }
     batch_flush();
+}
+
+SentPacket& SentWindow::launch(Datagram&& datagram) {
+    if (!slots_) slots_ = std::make_unique<std::array<SentPacket, kReliableWindow>>();
+    const std::uint32_t sequence = next_++;
+    const std::uint16_t index = index_of(sequence);
+    SentPacket& packet = (*slots_)[index];
+    packet.datagram = std::move(datagram);
+    packet.sequence = sequence;
+    packet.retries = 0;
+    packet.live = true;
+    packet.prev = tail_;
+    packet.next = SentPacket::kNone;
+    if (tail_ != SentPacket::kNone) {
+        (*slots_)[tail_].next = index;
+    } else {
+        head_ = index;
+    }
+    tail_ = index;
+    ++count_;
+    return packet;
+}
+
+void SentWindow::sent(SentPacket& packet, Clock::time_point now) noexcept {
+    const std::uint16_t index = index_of(packet.sequence);
+    if (tail_ != index) {
+        unlink(packet);
+        packet.prev = tail_;
+        if (tail_ != SentPacket::kNone) {
+            (*slots_)[tail_].next = index;
+        } else {
+            head_ = index;
+        }
+        tail_ = index;
+    }
+    packet.order = ++transmissions_;
+    if (packet.retries == 0) packet.first_order = packet.order;
+    packet.last_sent = now;
+}
+
+void SentWindow::unlink(SentPacket& packet) noexcept {
+    if (packet.prev != SentPacket::kNone) {
+        (*slots_)[packet.prev].next = packet.next;
+    } else {
+        head_ = packet.next;
+    }
+    if (packet.next != SentPacket::kNone) {
+        (*slots_)[packet.next].prev = packet.prev;
+    } else {
+        tail_ = packet.prev;
+    }
+    packet.prev = SentPacket::kNone;
+    packet.next = SentPacket::kNone;
+}
+
+void SentWindow::release(SentPacket& packet) noexcept {
+    unlink(packet);
+    packet.live = false;
+    packet.datagram = Datagram{};
+    --count_;
+    while (oldest_ != next_ && !(*slots_)[index_of(oldest_)].live) ++oldest_;
 }
 
 }  // namespace zephyr::detail
