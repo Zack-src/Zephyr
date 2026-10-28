@@ -158,9 +158,9 @@ Risk: spurious retransmissions when packets are reordered.
 
 ### F. Congestion control and pacing
 
-- [ ] **F1. A congestion window**, Cubic or BBR-lite, replacing the fixed window of 256 packets.
-- [ ] **F2. Pacing, turned off when srtt is under 1 ms** (msquic does the same, which covers loopback and LAN).
-- [ ] **F3. Bandwidth estimation exposed in `PeerStats`:** RTT, loss, cwnd, estimated rate.
+- [x] **F1. A congestion window**, replacing the fixed window of 256 packets. *Done: `src/congestion.hpp`, see "F1 progress" below.* Pacing (F2) is not done.
+- [~] **F2. Pacing, turned off when srtt is under 1 ms** (msquic does the same, which covers loopback and LAN). *Implemented but off by default (`NodeConfig::pacing`, `--pacing` in the probes), because it does not pay off, see "F2 progress" below.*
+- [x] **F3. Bandwidth estimation exposed in `PeerStats`:** RTT, loss, cwnd, estimated rate. *Done:* `Node::peer_stats(peer)` returns smoothed/min/latest RTT, RTT variation, loss rate (last ~256 packets), congestion window, packets in flight, delivery rate (bytes acknowledged per second, smoothed over spans of at least one RTT) and congestion events. Zero on TCP. It takes `mutex_`, so it may wait for the network thread like an inline send. Test: `peer_stats_report_the_udp_path_and_stay_zero_on_tcp` (86 tests).
 - [ ] **F4. Never drop unreliable packets silently** the way ENet throttles them. Signal backpressure to the application instead.
 
 ### G. Receive in batches
@@ -678,6 +678,67 @@ Locking model after D (also in `src/node_impl.hpp`): as after phase 0, plus `pee
 4. Phase 1 is applied except rekeying (A8), A5–A7 and the Windows part of E4; the p99 under 1% loss is now about 0.25 ms on Linux loopback.
 
 Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitignore`. The `--ccd` option of `zephyr_compare` (`bench/compare/main.cpp`) and the raw phase 0 CSVs therefore exist only on this machine and are not in the repository.
+
+### F1 progress: congestion window
+
+Measured first on a real path (two PCs behind home routers, 12.5 ms round trip, hole punched): reliable throughput was 22
+to 25 MiB/s whatever the message size, while the same path carried about 90 MiB/s in an unreliable burst. The cause
+was the fixed window: 256 packets / 12.5 ms = 20 500 packets/s, which is what `1200B-rel` delivered (20 159 msg/s).
+
+*What was built* (`src/congestion.hpp`, hooks in `src/udp.cpp`): slow start from 32 packets that also leaves on a delay
+increase (HyStart: a round's minimum round trip 4 to 16 ms above the previous round's), then CUBIC in packets with the
+Reno-friendly floor; one reduction (x0.7) per round trip; the window grows only while the sender fills it; maximum
+2 048 packets (under the 4 MiB socket buffers); `NodeConfig::congestion_control = false` restores the fixed 256 for
+comparison (`--no-cc` in the probes). The sent ring grew from 512 to 4 096 slots (new data keeps 512 free for
+retransmissions); `NodeStats::congestion_events` counts reductions.
+
+*Three problems found by measuring, each fixed:*
+
+1. **Plain loss-based CUBIC collapses on random loss**: 0.5 % loss gave 1.4 MiB/s against 23 with the fixed window. A
+   loss now reduces the window only when the round trip has grown (`srtt > min_rtt + max(2 ms, min_rtt / 8)`, a queue is
+   filling) or when more than 2 % of the last ~256 packets were lost (BBR-style tolerance). Result: 29 MiB/s.
+2. **Persistent congestion set the threshold too low**: three unanswered probes cut the window to 4 *and* set ssthresh
+   to 0.7 x the (small) window, so the window crawled in congestion avoidance (+40 packets/s, 12 MiB/s). The threshold
+   is now left alone (RFC 9002), so the window grows back exponentially.
+3. **Retransmissions were not limited by the window**, so a lost packet was resent into a still-full queue, lost again,
+   and cut the window again (168 -> 118 -> 83 -> 58 in a row). They now wait for room, except two probe packets per
+   probe timeout (`grant_probe_credit`).
+
+*Results* through `zephyr_netem` (a UDP link emulator, `probe/netem.cpp`), reliable throughput, fixed window against the
+controller, 2 s cases:
+
+| Emulated link | Fixed 256 | Congestion control |
+|---|---|---|
+| 12 ms RTT, 500 Mbit/s, 512 KB queue | 23 to 26 MiB/s | 50 to 54 |
+| 40 ms RTT, 200 Mbit/s, 512 KB queue | 7 to 8 | 20 to 23 (link: 23.8) |
+| 12 ms RTT, 300 Mbit/s, 0.5 % random loss | 23 | 29 |
+| 12 ms RTT, 150 Mbit/s, 256 KB queue | 17 | 17 (link-limited, same) |
+| 12 ms RTT, 150 Mbit/s, shallow 48 KB queue | 17 | 9 to 15 |
+| Loopback | 212 / 354 / 430 | 214 / 353 / 452 (no change) |
+
+*Known limits:* no pacing (a window that opens releases a burst, which is why HyStart can fire early and why a very
+shallow queue costs throughput: CUBIC saws between 0.7 W and W, and on a 12 ms path its time-based growth takes seconds
+to return to W); no restart from a small window after a long idle period; the window is per peer, not shared. The
+emulator measures the controller, not any real network: a congestion controller is only validated by running it on the
+real path.
+
+### F2 progress: pacing (opt-in, not a win)
+
+*What was built* (`Congestion::pace`, hooks in `fill()` and `reliability_timers()` of `src/udp.cpp`): a token bucket in packets, rate 2 x window / srtt in slow start and 1.25 x window / srtt afterwards, burst of 10 packets or 2 ms of sending at the current rate if larger. A packet refused by the pacer arms a per-peer deadline (`paced_until`, read by `reliability_deadline`); probes are not paced. Inactive below 1 ms of round trip, without a round trip sample, and with congestion control off.
+
+*Measured* (`zephyr_netem` + `zephyr_probe --udp --duration 2000 --no-reverse`, Windows, MSVC, `1200B-rel`, MiB/s, sender only, single runs so read the order of magnitude):
+
+| Emulated link | No pacing | Pacing |
+|---|---|---|
+| 12 ms RTT, 150 Mbit/s, 48 KB queue | 9.3 | 9.6 |
+| 12 ms RTT, 500 Mbit/s, 512 KB queue | 54.6 | 10.5 |
+| 40 ms RTT, 200 Mbit/s, 512 KB queue | 20.3 | 12.1 |
+
+On 300 ms cases (`--quick`) the shallow queue looked better with pacing (9.6 to 15.4) and the 500 Mbit/s link was unchanged (53), but that disappeared on 2 s cases, so the short result was a start-up effect. Trying slow-start 4x and congestion-avoidance 2x recovered the 40 ms case (20.3) but lost the shallow-queue gain; 4x and 1.25x collapsed to 2.8 to 9.5.
+
+*Why it stays off:* a paced window is released by timer wakeups, and the loop's timer granularity is about 1 ms on Windows (E4 not done there), so the pacer cannot spread packets finer than that and the burst allowance has to absorb it. Pacing at 1.25 x window / srtt also fights the congestion window's own growth (srtt includes queueing delay). It probably needs finer timers (E4 on Windows, already fine on Linux) and a rate from a bandwidth estimate rather than window / srtt, and has to be measured on Linux and on a real path. Not measured on Linux.
+
+Tests: 5 unit tests in `tests/test_congestion.cpp` (burst and spacing, refill after idle, burst scaling with the rate, off below 1 ms / without sample / without congestion control, off unless asked for). The integration tests run on loopback, where pacing is inactive, so the hook in `fill()` is exercised only by the netem runs above.
 
 ### Measurement protocol
 

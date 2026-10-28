@@ -53,7 +53,7 @@ LIB_C_SOURCES := \
     third_party/monocypher/monocypher.c \
     third_party/lz4/lz4.c
 
-TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp
+TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp tests/test_congestion.cpp
 EXAMPLE_CHAT    := examples/chat.cpp
 EXAMPLE_FILE    := examples/file_transfer.cpp
 BENCH_SOURCES   := bench/zephyr_bench.cpp
@@ -113,7 +113,7 @@ $(OBJ_DIR)/src/%.o: src/%.cpp
 
 $(OBJ_DIR)/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -Isrc -c $< -o $@
 
 $(BENCH_BIN): $(BENCH_OBJECTS) $(LIB)
 	@mkdir -p $(dir $@)

@@ -36,6 +36,13 @@ bool is_handshake(PacketKind kind) {
            kind == PacketKind::HandshakeFinish;
 }
 
+// May a packet of new data go out? With congestion control: fewer packets in flight than the window, and room left in
+// the ring for retransmissions. Without: the fixed window, counted over the indices in use as it always was.
+bool window_open(const Reliability& rel) {
+    if (!rel.cc.enabled()) return rel.sent.can_launch(kReliableWindow);
+    return rel.sent.size() < rel.cc.window() && rel.sent.can_launch(kSentRing - kRetransmitRoom);
+}
+
 }  // namespace
 
 // When a blocking poll was woken by one datagram and the previous wakeup held only one too, the next recvfrom
@@ -546,7 +553,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         frame_flags |= frames::flags::kFragment;
         // The head piece is cut to the open packet only when it goes into it now: nothing waits to be sent first.
         const bool idle = rel.resend.empty() && rel.next_unsent == rel.chunk_end();
-        if (idle && peer.stage.open && (peer.stage.eliciting || rel.sent.can_launch(kReliableWindow))) {
+        if (idle && peer.stage.open && (peer.stage.eliciting || window_open(rel))) {
             head = head_piece(packet_room(peer));
         }
         count = piece_count(size, head);
@@ -674,7 +681,18 @@ void NodeImpl::fill(Peer& peer) {
         if (stage.open && (packet_room(peer) < need || stage.to_end || (to_end && stage.open_size != 0))) {
             close_packet(peer);
         }
-        if (!(stage.open && stage.eliciting) && !rel.sent.can_launch(resend ? kSentRing - 1 : kReliableWindow)) return;
+        if (!(stage.open && stage.eliciting)) {
+            // New data and retransmissions both wait for room in the window; only a probe may go past it.
+            const bool room = window_open(rel) || (resend && !rel.cc.enabled() && rel.sent.can_launch(kSentRing - 1));
+            if (room && !rel.cc.pace(now_, rel.srtt)) {
+                rel.cc.mark_limited();
+                return;
+            }
+            if (!room && !(resend && rel.sent.can_launch(kSentRing - 1) && rel.cc.take_probe_credit())) {
+                rel.cc.mark_limited();
+                return;
+            }
+        }
 
         open_packet(peer);
         frames::Message message;
@@ -793,6 +811,22 @@ void NodeImpl::schedule_ack(Peer& peer, bool immediate) {
     }
 }
 
+// Bytes acknowledged per second, from spans of at least one round trip (at least 1 ms) so a burst of acks is not read
+// as a rate. The first span only sets the origin.
+void NodeImpl::update_delivery_rate(Reliability& rel, Clock::time_point now) {
+    if (rel.rate_stamp == Clock::time_point{}) {
+        rel.rate_stamp = now;
+        rel.rate_bytes = 0;
+        return;
+    }
+    const Clock::duration span = now - rel.rate_stamp;
+    if (span < std::max<Clock::duration>(rel.srtt, 1ms)) return;
+    const double sample = static_cast<double>(rel.rate_bytes) / std::chrono::duration<double>(span).count();
+    rel.delivery_rate = rel.delivery_rate == 0.0 ? sample : rel.delivery_rate * 0.75 + sample * 0.25;
+    rel.rate_bytes = 0;
+    rel.rate_stamp = now;
+}
+
 void NodeImpl::update_rtt(Peer& peer, Clock::duration sample) {
     Reliability& rel = peer.reliability;
     rel.latest_rtt = sample;
@@ -826,6 +860,9 @@ Clock::time_point NodeImpl::reliability_deadline(const Peer& peer) const {
     const Reliability& rel = peer.reliability;
     Clock::time_point next = Clock::time_point::max();
     if (rel.ack_pending) next = std::min(next, rel.ack_deadline);
+    if (rel.cc.paced_until() != Clock::time_point{} && (!rel.resend.empty() || rel.next_unsent != rel.chunk_end())) {
+        next = std::min(next, rel.cc.paced_until());
+    }
     if (rel.loss_armed) {
         next = std::min(next, rel.loss_time);
     } else if (!rel.sent.empty()) {
@@ -845,6 +882,8 @@ void NodeImpl::on_ack(Peer& peer, const frames::Ack& ack) {
 
     std::uint64_t largest = rel.largest_acked;
     bool progress = false;
+    const std::size_t in_flight = sent.size();
+    std::uint32_t grown = 0;  // acknowledged packets sent after the last window reduction
     for (std::size_t r = 0; r < ack.count && !sent.empty(); ++r) {
         const frames::AckRange& range = ack.ranges[r];
         for (std::uint64_t index = sent.lower_bound(range.low); index != sent.next(); ++index) {
@@ -856,9 +895,14 @@ void NodeImpl::on_ack(Peer& peer, const frames::Ack& ack) {
                 const auto delay = std::chrono::microseconds(std::min<std::uint64_t>(ack.delay_us, 0xFFFFFFFF));
                 if (sample > delay) sample -= delay;
                 update_rtt(peer, sample);
+                rel.cc.on_rtt(sample, now, index, sent.next());
             }
+            if (index >= rel.cc.recovery_end()) ++grown;
             for (const std::uint64_t id : packet.chunks) {
-                if (!rel.retired(id)) rel.chunk(id).acked = true;
+                if (rel.retired(id)) continue;
+                OutChunk& chunk = rel.chunk(id);
+                if (!chunk.acked) rel.rate_bytes += chunk.length;
+                chunk.acked = true;
             }
             largest = std::max(largest, index);
             sent.release(packet);
@@ -869,6 +913,8 @@ void NodeImpl::on_ack(Peer& peer, const frames::Ack& ack) {
         rel.any_acked = true;
         rel.largest_acked = largest;
         rel.probes = 0;
+        rel.cc.on_acked(grown, in_flight, now, rel.srtt);
+        update_delivery_rate(rel, now);
         retire_chunks(rel);
     }
 
@@ -893,6 +939,7 @@ void NodeImpl::detect_losses(Peer& peer, Clock::time_point now) {
             rel.loss_time = packet->sent_at + loss_delay;
             break;
         }
+        if (rel.cc.on_loss(packet->index, rel.sent.next(), rel.srtt)) bump(stats_.congestion_events);
         lose(peer, *packet);
     }
 }
@@ -900,6 +947,11 @@ void NodeImpl::detect_losses(Peer& peer, Clock::time_point now) {
 void NodeImpl::reliability_timers(Peer& peer, Clock::time_point now) {
     Reliability& rel = peer.reliability;
     if (rel.ack_pending && now >= rel.ack_deadline) send_ack(peer);
+    if (rel.cc.paced_until() != Clock::time_point{} && now >= rel.cc.paced_until()) {
+        rel.cc.clear_pacing();
+        fill(peer);
+        close_packet(peer);
+    }
     if (rel.loss_armed) {
         if (now >= rel.loss_time) {
             detect_losses(peer, now);
@@ -937,8 +989,14 @@ void NodeImpl::probe(Peer& peer, Clock::time_point now) {
 
     const bool tail_probe = rel.probes == 0;
     ++rel.probes;
+    // Three probes in a row went unanswered: not a lost packet but a path that stopped carrying anything.
+    if (rel.probes == 3) {
+        rel.cc.on_persistent(rel.sent.next());
+        bump(stats_.congestion_events);
+    }
     bump(stats_.retransmissions);
     if (tail_probe) bump(stats_.tail_probes);
+    rel.cc.grant_probe_credit();
     for (auto it = last->chunks.rbegin(); it != last->chunks.rend(); ++it) requeue(rel, *it, true);
     if (SentPacket* first = rel.sent.oldest_live(); !tail_probe && first != last && outstanding(*first)) {
         bump(stats_.retransmissions);

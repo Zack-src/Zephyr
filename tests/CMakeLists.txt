@@ -1,4 +1,5 @@
-add_executable(zephyr_tests main.cpp test_core.cpp test_node.cpp test_scenario.cpp test_features.cpp test_rekey.cpp)
+add_executable(zephyr_tests main.cpp test_core.cpp test_node.cpp test_scenario.cpp test_features.cpp test_rekey.cpp test_congestion.cpp)
+target_include_directories(zephyr_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(zephyr_tests PRIVATE Zephyr::Zephyr)
 zephyr_apply_warnings(zephyr_tests)
 add_test(NAME zephyr_tests COMMAND zephyr_tests)
