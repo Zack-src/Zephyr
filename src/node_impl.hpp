@@ -19,7 +19,9 @@
 #include <vector>
 
 #include "conditioner.hpp"
+#include "clocksync.hpp"
 #include "congestion.hpp"
+#include "lanes.hpp"
 #include "platform/net.hpp"
 #include "zephyr/core/buffer_pool.hpp"
 #include "zephyr/crypto/cipher.hpp"
@@ -247,10 +249,14 @@ struct Reliability {
     unsigned probes = 0;
     Clock::time_point last_eliciting{};  // when the newest ack-eliciting packet was sent
     Congestion cc;
+    std::unique_ptr<LaneScheduler> lanes;  // NodeConfig::lanes: orders the pieces that never went out
     // Delivery rate: bytes of pieces newly acknowledged, measured over spans of at least one round trip (F3).
     std::uint64_t rate_bytes = 0;
     Clock::time_point rate_stamp{};
     double delivery_rate = 0.0;  // bytes per second, smoothed
+
+    // Pieces that never went out?
+    bool unsent() const noexcept { return lanes ? !lanes->empty() : next_unsent != chunks.end(); }
 
     OutChunk& chunk(std::uint64_t id) noexcept { return chunks[id]; }
     bool retired(std::uint64_t id) const noexcept { return id < chunks.base(); }
@@ -378,6 +384,9 @@ struct Peer : std::enable_shared_from_this<Peer> {
     Reliability reliability;
     Unreliable unreliable;
     Staging stage;
+
+    ClockEstimator clock;
+    Clock::time_point next_clock_sync{};
 };
 
 struct StunPending {
@@ -525,6 +534,11 @@ public:
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;
     Result<PublicKey> peer_identity(PeerHandle handle) const;
     Result<PeerStats> peer_stats(PeerHandle handle) const;
+    Result<void> set_lane(std::uint8_t channel, Lane lane);
+    Lane lane(std::uint8_t channel) const;
+    std::chrono::microseconds clock_now() const noexcept;
+    Result<void> sync_clock(PeerHandle handle, unsigned exchanges);
+    Result<PeerClock> peer_clock(PeerHandle handle) const;
     NodeStats stats() const;
 
 private:
@@ -587,6 +601,9 @@ private:
     bool is_trusted(const Peer& peer, const PublicKey& key) const;
     void housekeeping(Clock::time_point now);
     void seed_rtt(Peer& peer, Clock::duration sample);
+    void request_clock(Peer& peer);
+    void on_clock_request(Peer& peer, const Byte* body, std::size_t size);
+    void on_clock_reply(Peer& peer, const Byte* body, std::size_t size);
 
     void execute(Outbox& box);
     void transmit(OutBatch& batch);
@@ -748,6 +765,7 @@ private:
     Conditioner conditioner_;
     std::atomic<double> loss_{0.0};
 
+    LaneScheduler::Table lane_table_{};  // under mutex_
     AtomicStats stats_;
     bool udp_single_ = false;
     std::atomic<bool> events_pending_{false};

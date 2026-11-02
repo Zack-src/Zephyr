@@ -742,7 +742,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
     } else if (frames::message_overhead(frame_flags, size) + size > kMaxDatagramPayload) {
         frame_flags |= frames::flags::kFragment;
         // The head piece is cut to the open packet only when it goes into it now: nothing waits to be sent first.
-        const bool idle = rel.resend.empty() && rel.next_unsent == rel.chunk_end();
+        const bool idle = rel.resend.empty() && !rel.unsent();
         if (idle && peer.stage.open && (peer.stage.eliciting || window_open(rel))) {
             head = head_piece(packet_room(peer));
         }
@@ -758,6 +758,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
     const Byte* data = store_message(rel, source, rel.chunk_end() + count);
     rel.stored_bytes += size;
     std::size_t offset = 0;
+    const std::uint64_t first_chunk = rel.chunk_end();
     for (std::size_t i = 0; i < count; ++i) {
         const std::size_t length = count == 1 ? size : i == 0 && head != 0 ? head : std::min(kFullPiece, size - offset);
         OutChunk& chunk = rel.chunks.push_back();
@@ -770,6 +771,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         chunk.channel = channel;
         chunk.flags = frame_flags;
         offset += length;
+        if (rel.lanes) rel.lanes->push(channel, first_chunk + i);
     }
     fill(peer);
     deferring_ = false;
@@ -863,8 +865,10 @@ void NodeImpl::fill(Peer& peer) {
             rel.resend.pop_front();
         }
         const bool resend = !rel.resend.empty();
-        if (!resend && rel.next_unsent == rel.chunk_end()) return;
-        const std::uint64_t id = resend ? rel.resend.front() : rel.next_unsent;
+        if (!resend && !rel.unsent()) return;
+        std::uint8_t lane = 0;
+        if (!resend && rel.lanes) lane = rel.lanes->pick(lane_table_);
+        const std::uint64_t id = resend ? rel.resend.front() : rel.lanes ? rel.lanes->front(lane) : rel.next_unsent;
         OutChunk& chunk = rel.chunk(id);
         const std::size_t need = frames::message_overhead(chunk.flags, chunk.length) + chunk.length;
         const bool to_end = (chunk.flags & frames::flags::kToEnd) != 0;
@@ -902,6 +906,8 @@ void NodeImpl::fill(Peer& peer) {
         if (resend) {
             chunk.queued = false;
             rel.resend.pop_front();
+        } else if (rel.lanes) {
+            rel.lanes->pop(lane, chunk.length, lane_table_);
         } else {
             ++rel.next_unsent;
         }
@@ -1050,7 +1056,7 @@ Clock::time_point NodeImpl::reliability_deadline(const Peer& peer) const {
     const Reliability& rel = peer.reliability;
     Clock::time_point next = Clock::time_point::max();
     if (rel.ack_pending) next = std::min(next, rel.ack_deadline);
-    if (rel.cc.paced_until() != Clock::time_point{} && (!rel.resend.empty() || rel.next_unsent != rel.chunk_end())) {
+    if (rel.cc.paced_until() != Clock::time_point{} && (!rel.resend.empty() || rel.unsent())) {
         next = std::min(next, rel.cc.paced_until());
     }
     if (rel.loss_armed) {

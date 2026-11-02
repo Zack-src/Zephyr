@@ -18,7 +18,7 @@ Result<PacketHeader> decode_header(BufferView bytes) noexcept {
     if (bytes.size() < kHeaderSize) return Error::ProtocolViolation;
     const Byte* in = bytes.data();
     if (load_le16(in) != kMagic || in[2] != kProtocolVersion) return Error::ProtocolViolation;
-    if (in[3] < static_cast<Byte>(PacketKind::HandshakeInit) || in[3] > static_cast<Byte>(PacketKind::Close)) {
+    if (in[3] < static_cast<Byte>(PacketKind::HandshakeInit) || in[3] > static_cast<Byte>(PacketKind::ClockReply)) {
         return Error::ProtocolViolation;
     }
     PacketHeader header;

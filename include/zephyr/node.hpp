@@ -57,6 +57,13 @@ struct NetworkConditions {
     }
 };
 
+// Scheduling class of a channel when NodeConfig::lanes is on (roadmap F6). Higher priority is served first; lanes of the
+// same priority share the bandwidth in proportion to their weight. See docs/LANES_AND_CLOCK.md.
+struct Lane {
+    std::uint8_t priority = 0;
+    std::uint16_t weight = 1;  // 0 counts as 1
+};
+
 struct NodeConfig {
     std::uint16_t port = 0;
     bool enable_compression = true;
@@ -112,6 +119,33 @@ struct NodeConfig {
     // congestion_control; inactive below 1 ms of round trip). Off by default: it helps a path with a shallow queue and
     // costs throughput on long paths, see docs/OPTIMIZATION_PLAN_V2.md (F2).
     bool pacing = false;
+
+    // Channel priorities and weights for the reliable UDP pieces that wait for room in the congestion window (F6). Off:
+    // pieces leave in the order of the sends, exactly as before. On: each channel is a lane (Node::set_lane), so voice
+    // and input go ahead of a bulk transfer when the path is congested. TCP peers are not affected.
+    bool lanes = false;
+    // With lanes: after this many pieces in a row sent ahead of a waiting lower priority, one piece of the best lower
+    // lane goes out, so bulk traffic is slowed down but never starved. 0 means strict priority.
+    unsigned lane_starvation_limit = 16;
+
+    // Ask every peer for a clock exchange at this interval (a few quick ones right after the connection), see
+    // Node::peer_clock. 0 (default): only Node::sync_clock sends requests. Answering requests is always on.
+    std::chrono::milliseconds clock_sync_interval{0};
+};
+
+// Estimate of a peer's clock against ours, from NTP-style exchanges (Node::sync_clock or
+// NodeConfig::clock_sync_interval). Meant for interpolation and lag compensation: peer_time = local_time + offset.
+// The estimate comes from the exchange with the smallest round trip among the last 8. The offset is exact when the two
+// directions take the same time and is otherwise off by half their difference, never more than error_bound.
+struct PeerClock {
+    bool synchronized = false;                 // false until one exchange completed
+    std::chrono::microseconds offset{};        // peer clock minus Node::clock_now()
+    std::chrono::microseconds rtt{};           // round trip of the exchange the estimate comes from
+    std::chrono::microseconds error_bound{};   // rtt / 2: the offset is within this of the true value
+    std::uint32_t samples = 0;                 // exchanges completed so far
+
+    std::chrono::microseconds to_local(std::chrono::microseconds peer_time) const noexcept { return peer_time - offset; }
+    std::chrono::microseconds to_peer(std::chrono::microseconds local_time) const noexcept { return local_time + offset; }
 };
 
 struct NodeStats {
@@ -242,6 +276,18 @@ public:
     Result<Endpoint> remote_endpoint(PeerHandle peer) const;
     Result<PublicKey> peer_identity(PeerHandle peer) const;
     Result<PeerStats> peer_stats(PeerHandle peer) const;
+
+    // Lanes (needs NodeConfig::lanes, otherwise InvalidArgument). The table is per node and covers all channels;
+    // changing a lane applies to the pieces still waiting. Every channel starts as Lane{0, 1}.
+    Result<void> set_lane(std::uint8_t channel, Lane lane);
+    Lane lane(std::uint8_t channel) const;
+
+    // Clock synchronization. clock_now() is this node's clock, in microseconds (monotonic, arbitrary origin, the one
+    // the offsets refer to). sync_clock sends `exchanges` requests (1 to 16) to the peer, which answers on its own;
+    // peer_clock then reflects the replies as they come in.
+    std::chrono::microseconds clock_now() const noexcept;
+    Result<void> sync_clock(PeerHandle peer, unsigned exchanges = 4);
+    Result<PeerClock> peer_clock(PeerHandle peer) const;
     NodeStats stats() const;
 
 private:

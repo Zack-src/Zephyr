@@ -151,6 +151,12 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
         case PacketKind::Close:
             close_peer(peer, Error::Closed);
             return;
+        case PacketKind::ClockRequest:
+            if (!stream) record_received(peer, header.sequence);
+            return on_clock_request(peer, body, size);
+        case PacketKind::ClockReply:
+            if (!stream) record_received(peer, header.sequence);
+            return on_clock_reply(peer, body, size);
         case PacketKind::Ping:
         case PacketKind::HandshakeDone:
             // Every packet number goes into the acks, so the ranges stay whole between ack-eliciting packets.
