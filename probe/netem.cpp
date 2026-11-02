@@ -78,6 +78,9 @@ struct Options {
     double rate_mbit = 0.0;  // 0 = unlimited
     double queue_kb = 128.0;
     double loss_percent = 0.0;
+    double dup_percent = 0.0;
+    double reorder_percent = 0.0;  // held back by reorder_delay_ms so that later packets overtake
+    double reorder_delay_ms = 10.0;
     unsigned seed = 1;
 };
 
@@ -103,6 +106,9 @@ void usage() {
                  "  --rate MBIT     bottleneck rate in Mbit/s, each direction (default unlimited)\n"
                  "  --queue KB      queue of the bottleneck in KB, tail drop (default 128)\n"
                  "  --loss PCT      random loss on top (default 0)\n"
+                 "  --dup PCT       percent of packets delivered twice (default 0)\n"
+                 "  --reorder PCT   percent of packets held back by --reorder-delay (default 0)\n"
+                 "  --reorder-delay MS  extra delay of a reordered packet (default 10)\n"
                  "  --seed N        random seed\n";
 }
 
@@ -138,6 +144,12 @@ bool parse(Options& options, int argc, char** argv) {
             if (!number(options.queue_kb)) return false;
         } else if (arg == "--loss") {
             if (!number(options.loss_percent)) return false;
+        } else if (arg == "--dup") {
+            if (!number(options.dup_percent)) return false;
+        } else if (arg == "--reorder") {
+            if (!number(options.reorder_percent)) return false;
+        } else if (arg == "--reorder-delay") {
+            if (!number(options.reorder_delay_ms)) return false;
         } else if (arg == "--seed") {
             const char* text = next();
             if (text == nullptr) return false;
@@ -209,7 +221,9 @@ int main(int argc, char** argv) {
     std::cout << "zephyr_netem: 0.0.0.0:" << options.listen_port << " <-> " << options.to << ", delay " << options.delay_ms
               << " ms each way (RTT " << 2 * options.delay_ms << " ms), jitter " << options.jitter_ms << " ms, rate "
               << (options.rate_mbit > 0 ? std::to_string(options.rate_mbit) + " Mbit/s" : std::string("unlimited"))
-              << ", queue " << options.queue_kb << " KB, loss " << options.loss_percent << " %\n"
+              << ", queue " << options.queue_kb << " KB, loss " << options.loss_percent << " %, duplicates "
+              << options.dup_percent << " %, reordered " << options.reorder_percent << " % (+" << options.reorder_delay_ms
+              << " ms)\n"
               << std::flush;
 
     std::mt19937 random(options.seed);
@@ -244,11 +258,17 @@ int main(int argc, char** argv) {
             departs = pipe.busy_until;
         }
         ++pipe.forwarded;
-        const double extra_ms = options.delay_ms + (options.jitter_ms > 0.0 ? unit(random) * options.jitter_ms : 0.0);
+        double extra_ms = options.delay_ms + (options.jitter_ms > 0.0 ? unit(random) * options.jitter_ms : 0.0);
+        if (options.reorder_percent > 0.0 && unit(random) * 100.0 < options.reorder_percent) extra_ms += options.reorder_delay_ms;
         Packet packet;
         packet.release = departs + Nanos(static_cast<std::int64_t>(extra_ms * 1e6));
         packet.data.assign(bytes, bytes + size);
         packet.to_server = to_server;
+        if (options.dup_percent > 0.0 && unit(random) * 100.0 < options.dup_percent) {
+            Packet copy = packet;
+            copy.release += Nanos(static_cast<std::int64_t>(unit(random) * 1e6));
+            pending.push(std::move(copy));
+        }
         pending.push(std::move(packet));
     };
 

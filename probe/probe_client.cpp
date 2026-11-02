@@ -27,6 +27,7 @@
 #include <zephyr/zephyr.hpp>
 
 #include "protocol.hpp"
+#include "conditions.hpp"
 #include "punch.hpp"
 #include "scene.hpp"
 
@@ -104,6 +105,7 @@ struct Options {
     int scene_duration_s = 30;
     double scene_budget_ms = 20.0;
     double scene_loss_percent = 1.0;
+    probe::conditions::Options net;
 };
 
 void usage() {
@@ -143,7 +145,8 @@ void usage() {
                  "  --scene-players N   players per message, 40 B each (default 24)\n"
                  "  --scene-duration S  seconds (default 30, 10 with --quick)\n"
                  "  --scene-budget MS   one-way latency budget for the verdict (default 20)\n"
-                 "  --scene-loss PCT    loss accepted by the verdict (default 1)\n";
+                 "  --scene-loss PCT    loss accepted by the verdict (default 1)\n"
+              << probe::conditions::kUsage;
 }
 
 bool parse_int(std::string_view text, int& out) {
@@ -243,6 +246,8 @@ bool parse(Options& options, int argc, char** argv) {
             options.verbose = true;
         } else if (arg == "--punch") {
             options.punch = true;
+        } else if (const auto handled = probe::conditions::parse_option(options.net, arg, next)) {
+            if (!*handled) return false;
         } else if (arg == "--stun") {
             const auto value = next(arg);
             if (!value) return false;
@@ -312,7 +317,7 @@ bool parse(Options& options, int argc, char** argv) {
         // One UDP session on one socket: the address announced to the peer is the one the handshake leaves from.
         options.run_tcp = false;
         options.run_udp = true;
-        options.loss_percent = 0.0;
+        // The simulated-loss phase runs on this same session (Node::set_udp_loss_simulation), see main().
     }
     if (options.scene) {
         // The scene stream is the unreliable UDP kind; TCP is only run when asked for, as a comparison.
@@ -582,6 +587,9 @@ public:
         config.port = static_cast<std::uint16_t>(options_.port);
         config.enable_compression = true;
         config.udp_loss_simulation = loss_percent_ / 100.0;
+        config.network = probe::conditions::to_library(options_.net);
+        // The scene test has no loss phase of its own: --net-loss applies to its UDP stream.
+        if (mode_ == Mode::Scene && transport_ == Transport::Udp) config.udp_loss_simulation = options_.net.loss_percent / 100.0;
         config.congestion_control = !options_.no_cc;
         config.pacing = options_.pacing;
         if (options_.punch) config.handshake_timeout = probe::punch::kTimeout;
@@ -716,6 +724,18 @@ public:
         results_.check(label_, "handshake", true, fixed(elapsed, 2) + " ms");
         results_.metric("connect", label_, "handshake_ms", elapsed, "ms");
         return true;
+    }
+
+    // The simulated-loss phase on the session that is already open: the loss is switched on at runtime, which is what
+    // punch mode needs (a second node would have to punch again, and the peer accepts one session).
+    void run_loss_phase(double loss_percent) {
+        label_ = "udp-loss";
+        mode_ = Mode::Loss;
+        loss_percent_ = loss_percent;
+        node_->set_udp_loss_simulation(loss_percent / 100.0);
+        run_loss_tests();
+        node_->set_udp_loss_simulation(0.0);
+        run_clean_check();
     }
 
     void run() {
@@ -1790,7 +1810,8 @@ int main(int argc, char** argv) {
               << "transports " << (options.run_tcp ? "tcp " : "") << (options.run_udp ? "udp" : "") << "\n"
               << "mode " << (options.scene ? "scene" : options.quick ? "quick" : "full") << ", " << options.duration_ms
               << " ms per throughput case, " << options.rtt_samples << " rtt samples, " << fixed(options.loss_percent, 1)
-              << "% simulated UDP loss\n\n"
+              << "% simulated UDP loss\n"
+              << "network conditions " << probe::conditions::describe(options.net) << "\n\n"
               << std::flush;
 
     if (options.run_tcp) {
@@ -1800,10 +1821,16 @@ int main(int argc, char** argv) {
     }
     if (options.run_udp) {
         Session session(options, results, Transport::Udp, "udp", options.scene ? Mode::Scene : Mode::Full, 0.0);
-        if (session.open()) session.run();
+        if (session.open()) {
+            session.run();
+            if (options.punch && options.loss_percent > 0.0) {
+                std::cout << "\n";
+                session.run_loss_phase(options.loss_percent);
+            }
+        }
         std::cout << "\n";
     }
-    if (options.run_udp && options.loss_percent > 0.0) {
+    if (options.run_udp && !options.punch && options.loss_percent > 0.0) {
         Session session(options, results, Transport::Udp, "udp-loss", Mode::Loss, options.loss_percent);
         if (session.open()) session.run();
         std::cout << "\n";

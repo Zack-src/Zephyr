@@ -20,6 +20,7 @@
 #include <zephyr/zephyr.hpp>
 
 #include "protocol.hpp"
+#include "conditions.hpp"
 #include "punch.hpp"
 #include "scene.hpp"
 
@@ -95,6 +96,7 @@ struct Options {
     std::string peer;
     std::string stun = probe::punch::kDefaultStun;
     std::string expect_key;
+    probe::conditions::Options net;
 };
 
 void usage() {
@@ -116,7 +118,8 @@ void usage() {
                  "  --stun HOST:PORT    STUN server for the public address (default stun.l.google.com:19302,\n"
                  "                      'none' skips the lookup)\n"
                  "  --expect-key HEX    pin the peer's key in punch mode\n"
-                 "  --help              show this text\n";
+                 "  --help              show this text\n"
+              << probe::conditions::kUsage;
 }
 
 bool parse_u16(std::string_view text, std::uint16_t& out) {
@@ -171,6 +174,8 @@ bool parse(Options& options, int argc, char** argv) {
             options.no_cc = true;
         } else if (arg == "--pacing") {
             options.pacing = true;
+        } else if (const auto handled = probe::conditions::parse_option(options.net, arg, next)) {
+            if (!*handled) return false;
         } else if (arg == "--punch") {
             options.punch = true;
         } else if (arg == "--peer") {
@@ -245,6 +250,8 @@ public:
         config.enable_compression = true;
         config.congestion_control = !options_.no_cc;
         config.pacing = options_.pacing;
+        config.network = probe::conditions::to_library(options_.net);
+        config.udp_loss_simulation = options_.net.loss_percent / 100.0;
         if (options_.punch) config.handshake_timeout = probe::punch::kTimeout;
 
         if (!options_.seed.empty()) {
