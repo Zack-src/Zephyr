@@ -53,7 +53,8 @@ set(ZEPHYR_SOURCES
     src/node.cpp
     src/session.cpp
     src/tcp.cpp
-    src/udp.cpp)
+    src/udp.cpp
+    src/conditioner.cpp)
 
 add_library(zephyr STATIC ${ZEPHYR_SOURCES} ${ZEPHYR_THIRD_PARTY_SOURCES})
 add_library(Zephyr::Zephyr ALIAS zephyr)
