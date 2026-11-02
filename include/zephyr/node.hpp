@@ -32,6 +32,31 @@ enum class SendMode : std::uint8_t {
     Auto,    // inline below NodeConfig::queue_threshold bytes, queued above
 };
 
+// A built-in network conditioner, for testing over a bad path on one machine. It acts on the datagrams this node
+// sends (so put it on both nodes for a symmetric link), after the random loss of NodeConfig::udp_loss_simulation.
+// Everything off by default. Order of effects: bandwidth cap (with a finite queue that drops its tail), then
+// latency and jitter, then duplication and reordering.
+struct NetworkConditions {
+    // One-way delay added to every datagram.
+    std::chrono::microseconds latency{0};
+    // Each datagram's delay varies uniformly by up to +- jitter around latency. Datagrams stay in order unless
+    // `reorder` asks otherwise.
+    std::chrono::microseconds jitter{0};
+    // Probability (0 to 1) that a datagram is sent twice.
+    double duplicate = 0.0;
+    // Probability (0 to 1) that a datagram is held back by reorder_delay, so that the ones behind it overtake it.
+    double reorder = 0.0;
+    std::chrono::microseconds reorder_delay{10'000};
+    // Bottleneck rate in bytes per second; 0 = unlimited. The queue before the bottleneck holds queue_bytes (0 picks
+    // 100 ms worth of the rate, at least 16 KiB); a datagram that does not fit is dropped.
+    std::uint64_t bandwidth = 0;
+    std::size_t queue_bytes = 0;
+
+    bool active() const noexcept {
+        return latency.count() > 0 || jitter.count() > 0 || duplicate > 0.0 || reorder > 0.0 || bandwidth > 0;
+    }
+};
+
 struct NodeConfig {
     std::uint16_t port = 0;
     bool enable_compression = true;
@@ -68,7 +93,16 @@ struct NodeConfig {
     std::chrono::microseconds reliable_min_rto{1000};
     bool high_resolution_timers = true;
 
+    // Probability (0 to 1) that a UDP datagram this node sends is dropped. Can be changed while running with
+    // Node::set_udp_loss_simulation.
     double udp_loss_simulation = 0.0;
+    // Latency, jitter, duplication, reordering and a bandwidth cap on the datagrams this node sends (a test tool, off
+    // by default). Can be changed while running with Node::set_network_conditions.
+    NetworkConditions network;
+
+    // While no UDP session exists, a node that did a STUN lookup (discover_public_endpoint) sends a binding request
+    // to that server this often, so the NAT mapping the person is about to paste does not expire. 0 turns it off.
+    std::chrono::milliseconds nat_keepalive_interval{15'000};
 
     // Limits the reliable UDP packets in flight to a window that follows the path (slow start, then CUBIC; it shrinks
     // on loss). Off: a fixed window of 256 packets, which caps the rate at 256 packets per round trip. Unreliable
@@ -100,6 +134,7 @@ struct NodeStats {
     // cipher suite; a TCP session at the first one.
     std::uint64_t decryption_failures = 0;
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
+    std::uint64_t nat_keepalives = 0;  // STUN requests sent to keep the NAT mapping alive before a session
     // Times the UDP congestion window was cut after losses (at most one per round trip and peer).
     std::uint64_t congestion_events = 0;
 };
@@ -179,6 +214,18 @@ public:
 
     std::size_t poll(std::size_t max_events = (std::numeric_limits<std::size_t>::max)());
 
+    // Test tools: change the simulated loss (0 to 1) and the network conditioner while the node runs. They apply to
+    // the datagrams sent from then on.
+    void set_udp_loss_simulation(double probability);
+    void set_network_conditions(const NetworkConditions& conditions);
+
+    // Hairpin NAT test: sends a datagram from this node's socket to `own_public` (the address a STUN server reported
+    // for it) and waits for it to come back. true: two peers behind this router can reach each other through their
+    // public addresses. false: they cannot; use local addresses (see choose_peer_endpoint).
+    Result<bool> test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout = std::chrono::seconds(1));
+    // IPv4 addresses of this machine's interfaces (loopback and link-local excluded), with this node's port.
+    std::vector<Endpoint> local_endpoints() const;
+
     Result<Endpoint> discover_public_endpoint(const Endpoint& stun_server,
                                               std::chrono::milliseconds timeout = std::chrono::seconds(3));
 
@@ -200,5 +247,10 @@ public:
 private:
     std::unique_ptr<detail::NodeImpl> impl_;
 };
+
+// Which address to connect to for a peer that announced a public and a local address. Two peers with the same public
+// IP address are behind the same router: they use the local address (shorter, and the only one that works when the
+// router does no hairpin NAT, see Node::test_hairpin). Different public addresses: the public one.
+Endpoint choose_peer_endpoint(const Endpoint& own_public, const Endpoint& peer_public, const Endpoint& peer_local);
 
 }  // namespace zephyr

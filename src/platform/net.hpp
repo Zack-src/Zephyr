@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <span>
@@ -70,6 +71,9 @@ Result<void> initialize();
 
 Result<Socket> open_tcp();
 Result<Socket> open_udp();
+// The IPv4 address of the interface the system would use to reach the internet (a connected UDP socket sends
+// nothing). Fails without a route.
+Result<std::array<Byte, 4>> primary_local_address();
 Result<void> set_nonblocking(Socket& socket);
 Result<void> set_nodelay(Socket& socket);
 Result<void> set_reuse_address(Socket& socket);

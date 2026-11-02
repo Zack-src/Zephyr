@@ -135,7 +135,7 @@ d'un port UDP filtré.
 Quand aucun des deux PC n'est joignable (box non configurable, réseaux différents), `--punch` fait passer le test sans
 redirection de port ni serveur. Chaque côté demande son adresse publique à un serveur STUN, l'affiche sur une ligne, et
 les deux personnes s'échangent ces lignes par message. Les deux machines se connectent ensuite en même temps : les box
-s'ouvrent l'une pour l'autre. UDP seulement ; la phase TCP et la phase de perte simulée sont sautées.
+s'ouvrent l'une pour l'autre. UDP seulement ; la phase TCP est sautée. La phase de perte simulée (`udp-loss`) tourne sur la même session : la perte est activée à chaud (`Node::set_udp_loss_simulation`), sans second hole punching. Avec `--loss 0` elle est sautée.
 
 ```
 :: PC distant (ami)
@@ -304,6 +304,57 @@ zephyr_probe.exe 127.0.0.1:9200 --udp --duration 2000 --loss 0
 `--loss PCT` une perte aléatoire en plus, `--jitter MS` un délai aléatoire (peut réordonner). Un seul client à la fois.
 `--no-cc` (sonde et serveur) coupe le contrôle de congestion pour comparer. L'émulateur valide le comportement, pas un
 vrai réseau : le dernier mot revient au test réel.
+
+`zephyr_netem` accepte aussi `--dup PCT` (paquets livrés deux fois), `--reorder PCT` et `--reorder-delay MS` (paquets
+retenus 10 ms par défaut, que les suivants doublent).
+
+### Conditionneur intégré à la bibliothèque
+
+Sans processus intermédiaire, la bibliothèque sait elle-même dégrader ses envois (`NodeConfig::network`, de type
+`NetworkConditions`, éteint par défaut ; `Node::set_network_conditions` et `Node::set_udp_loss_simulation` les changent
+en cours de route). Elle ajoute, aux datagrammes que **ce nœud** envoie : délai, gigue, duplication, réordonnancement et
+débit plafonné avec une file finie (tail drop), après la perte aléatoire de `udp_loss_simulation`. Le plafond de débit
+s'applique d'abord, puis le délai et la gigue (les datagrammes restent dans l'ordre sauf demande de réordonnancement),
+puis la duplication. Les délais sont servis par un thread dédié, créé au premier usage ; hors conditionneur, le chemin
+d'envoi n'est pas modifié (aucun coût).
+
+La sonde et le serveur exposent les mêmes réglages :
+
+```
+zephyr_probe_server.exe --port 9100 --latency 20 --jitter 5 --dup 1 --reorder 2 --bandwidth 8
+zephyr_probe.exe 127.0.0.1:9100 --scene --latency 20 --jitter 5 --dup 1 --reorder 2 --bandwidth 8 --net-loss 1
+```
+
+| Option | Effet |
+| --- | --- |
+| `--latency MS` / `--jitter MS` | délai aller simple ajouté à chaque envoi et variation (± MS) |
+| `--dup PCT` | pourcentage de datagrammes envoyés deux fois |
+| `--reorder PCT` / `--reorder-delay MS` | pourcentage de datagrammes retenus (10 ms par défaut) pour être doublés par les suivants |
+| `--bandwidth MBIT` / `--queue KB` | débit du goulot et file (par défaut 100 ms de débit, 16 Kio au moins) ; l'excédent est perdu |
+| `--net-loss PCT` | perte aléatoire sur les envois de ce côté (sert au test `--scene` ; la batterie a `--loss`) |
+
+Le réglage agit sur les envois de **ce processus** seulement : pour un lien symétrique, donnez les mêmes options aux
+deux programmes (le RTT vaut alors deux fois `--latency`). Le test `--scene` les applique à son flux ; les verdicts de
+latence et de perte se jugent alors contre ces conditions (un `--latency 15` fait échouer un budget de 20 ms, c'est
+voulu). Dans la batterie complète, la phase `udp-loss` attend une perte exacte : ne pas combiner avec `--net-loss`.
+Différence avec `zephyr_netem` : le conditionneur intégré est dans le processus (un seul client, plusieurs clients,
+n'importe quel programme qui utilise la bibliothèque), `zephyr_netem` est extérieur et mesure donc aussi le noyau.
+
+Mesure de référence (Windows, boucle locale, 5 s, `--scene --quick`, `--latency 8 --jitter 3 --dup 2 --reorder 3
+--net-loss 1` des deux côtés) : RTT p50 16,8 ms (2 × 8 ms), un message sur 301 perdu côté client, 0 *stall* ; le verdict
+de latence p99 échoue (21 ms contre un budget de 20) comme il le doit.
+
+### Entre la recherche d'adresse STUN et la connexion
+
+- **Maintien du NAT.** Une box oublie la correspondance de port après ~30 s de silence. Après
+  `discover_public_endpoint`, le nœud renvoie une requête STUN au même serveur toutes les 15 s
+  (`NodeConfig::nat_keepalive_interval`, `0` pour couper) tant qu'aucune session UDP n'existe ; `NodeStats::nat_keepalives`
+  les compte. Dès qu'une session démarre (`connect` ou pair entrant), ses propres paquets suffisent.
+- **Hairpin NAT.** Deux PC derrière la même box ne peuvent pas toujours se joindre par l'adresse publique (la box doit
+  renvoyer vers l'intérieur un paquet destiné à sa propre adresse externe). `--punch` teste cela après la recherche STUN
+  (`Node::test_hairpin`) et l'affiche : si la box ne le fait pas, il indique l'adresse locale à donner à la place.
+  `choose_peer_endpoint(own_public, peer_public, peer_local)` choisit l'adresse locale du pair quand les deux adresses
+  publiques ont la même IP. La ligne échangée à la main ne contient pas encore l'adresse locale : à donner à la main.
 
 ## Options
 

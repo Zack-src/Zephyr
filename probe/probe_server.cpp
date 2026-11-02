@@ -20,6 +20,7 @@
 #include <zephyr/zephyr.hpp>
 
 #include "protocol.hpp"
+#include "conditions.hpp"
 #include "punch.hpp"
 #include "scene.hpp"
 
@@ -97,6 +98,7 @@ struct Options {
     std::string expect_key;
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
+    probe::conditions::Options net;
 };
 
 void usage() {
@@ -121,7 +123,8 @@ void usage() {
                  "  --rendezvous HOST:PORT  hole punching through a zephyr_rendezvous server instead of pasting\n"
                  "                      lines (needs --room; the peer's key comes from the server and is pinned)\n"
                  "  --room NAME         room name agreed with the peer (1 to 64 characters, no spaces)\n"
-                 "  --help              show this text\n";
+                 "  --help              show this text\n"
+              << probe::conditions::kUsage;
 }
 
 bool parse_u16(std::string_view text, std::uint16_t& out) {
@@ -176,6 +179,8 @@ bool parse(Options& options, int argc, char** argv) {
             options.no_cc = true;
         } else if (arg == "--pacing") {
             options.pacing = true;
+        } else if (const auto handled = probe::conditions::parse_option(options.net, arg, next)) {
+            if (!*handled) return false;
         } else if (arg == "--punch") {
             options.punch = true;
         } else if (arg == "--peer") {
@@ -267,6 +272,8 @@ public:
         config.enable_compression = true;
         config.congestion_control = !options_.no_cc;
         config.pacing = options_.pacing;
+        config.network = probe::conditions::to_library(options_.net);
+        config.udp_loss_simulation = options_.net.loss_percent / 100.0;
         if (options_.punch) config.handshake_timeout = probe::punch::kTimeout;
 
         if (!options_.seed.empty()) {

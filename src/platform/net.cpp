@@ -134,6 +134,30 @@ Result<Socket> open_udp() {
     return socket;
 }
 
+Result<std::array<Byte, 4>> primary_local_address() {
+    if (auto r = initialize(); !r) return r.error();
+    auto socket = open_socket(SOCK_DGRAM, IPPROTO_UDP);
+    if (!socket) return socket.error();
+    // 192.0.2.1 is reserved for documentation: connect() on UDP only picks the route.
+    Endpoint target;
+    target.address = {192, 0, 2, 1};
+    target.port = 9;
+    const sockaddr_in remote = to_native(target);
+    if (::connect(socket.value().get(), reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) != 0) {
+        return Error::SocketFailure;
+    }
+    sockaddr_in local{};
+#ifdef _WIN32
+    int length = sizeof(local);
+#else
+    socklen_t length = sizeof(local);
+#endif
+    if (::getsockname(socket.value().get(), reinterpret_cast<sockaddr*>(&local), &length) != 0) {
+        return Error::SocketFailure;
+    }
+    return from_native(local).address;
+}
+
 Result<void> set_nonblocking(Socket& socket) {
 #ifdef _WIN32
     u_long enable = 1;

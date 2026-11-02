@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "conditioner.hpp"
 #include "congestion.hpp"
 #include "platform/net.hpp"
 #include "zephyr/core/buffer_pool.hpp"
@@ -384,6 +385,11 @@ struct StunPending {
     std::promise<Result<Endpoint>> promise;
 };
 
+struct HairpinPending {
+    std::array<Byte, 8> token{};
+    std::promise<bool> promise;
+};
+
 struct Event {
     enum class Kind : std::uint8_t { Connected, Disconnected, Message, Failed };
 
@@ -422,6 +428,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> messages_delivered{0};
     std::atomic<std::uint64_t> decryption_failures{0};
     std::atomic<std::uint64_t> key_updates{0};
+    std::atomic<std::uint64_t> nat_keepalives{0};
     std::atomic<std::uint64_t> congestion_events{0};
 
     NodeStats load() const noexcept;
@@ -507,6 +514,10 @@ public:
     std::size_t poll(std::size_t max_events);
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
+    void set_udp_loss_simulation(double probability) { loss_.store(probability, std::memory_order_relaxed); }
+    void set_network_conditions(const NetworkConditions& conditions) { conditioner_.set(conditions); }
+    Result<bool> test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout);
+    std::vector<Endpoint> local_endpoints() const;
 
     std::uint16_t port() const noexcept { return port_; }
     const PublicKey& public_key() const noexcept { return identity_.public_key(); }
@@ -620,6 +631,8 @@ private:
     void handle_datagram(Byte* data, std::size_t size, const Endpoint& from);
     void handle_stun(const Byte* data, std::size_t size);
     void handle_rendezvous(const Byte* data, std::size_t size, const Endpoint& from);
+    bool handle_hairpin(const Byte* data, std::size_t size);
+    void keep_nat_mapping_alive(Clock::time_point now);
     Result<void> send_udp(Peer& peer, const MessageSource& source, std::size_t original_size, bool compressed,
                           SendFlags flags, std::uint8_t channel);
     // Staging (B3), under mutex_.
@@ -728,6 +741,12 @@ private:
     std::condition_variable rendezvous_cv_;
     std::optional<Endpoint> rendezvous_server_;
     std::deque<std::vector<Byte>> rendezvous_inbox_;
+    // NAT keep-alive: after a STUN lookup, binding requests go to the same server until a UDP session starts (mutex_).
+    std::optional<Endpoint> stun_keepalive_server_;
+    Clock::time_point stun_keepalive_next_{};
+    std::optional<HairpinPending> hairpin_;
+    Conditioner conditioner_;
+    std::atomic<double> loss_{0.0};
 
     AtomicStats stats_;
     bool udp_single_ = false;

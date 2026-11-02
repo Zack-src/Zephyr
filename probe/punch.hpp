@@ -56,6 +56,17 @@ inline void announce(zephyr::Node& node, const std::string& stun) {
         } else {
             address = found->to_string();
             std::cout << "public address seen by STUN: " << address << "\n";
+            // Two peers behind the same router can only meet through the public address if the router does hairpin
+            // NAT. Many do not: then they must use the local address.
+            const auto hairpin = node.test_hairpin(*found, std::chrono::milliseconds(800));
+            const auto locals = node.local_endpoints();
+            if (hairpin && *hairpin) {
+                std::cout << "hairpin NAT works: a peer behind the same router can use the public address.\n";
+            } else if (hairpin) {
+                std::cout << "no hairpin NAT: if your peer is behind the same router, it must use the local address";
+                if (!locals.empty()) std::cout << " " << locals.front().to_string();
+                std::cout << " instead of the public one.\n";
+            }
             const std::string other = stun == kCheckStun ? kDefaultStun : kCheckStun;
             const auto second = discover(node, other);
             if (second && second->port != found->port) {
