@@ -76,6 +76,18 @@ Result<PublicKey> Node::peer_identity(PeerHandle peer) const { return impl_->pee
 Result<PeerStats> Node::peer_stats(PeerHandle peer) const { return impl_->peer_stats(peer); }
 NodeStats Node::stats() const { return impl_->stats(); }
 
+void Node::set_udp_loss_simulation(double probability) { impl_->set_udp_loss_simulation(probability); }
+void Node::set_network_conditions(const NetworkConditions& conditions) { impl_->set_network_conditions(conditions); }
+Result<bool> Node::test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout) {
+    return impl_->test_hairpin(own_public, timeout);
+}
+std::vector<Endpoint> Node::local_endpoints() const { return impl_->local_endpoints(); }
+
+Endpoint choose_peer_endpoint(const Endpoint& own_public, const Endpoint& peer_public, const Endpoint& peer_local) {
+    if (own_public.address == peer_public.address && peer_local.port != 0) return peer_local;
+    return peer_public;
+}
+
 }  // namespace zephyr
 
 namespace zephyr::detail {
@@ -98,6 +110,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.messages_delivered = get(messages_delivered);
     out.decryption_failures = get(decryption_failures);
     out.key_updates = get(key_updates);
+    out.nat_keepalives = get(nat_keepalives);
     out.congestion_events = get(congestion_events);
     return out;
 }
@@ -142,6 +155,8 @@ NodeImpl::NodeImpl(NodeConfig config)
     std::uint32_t value = 0;
     std::memcpy(&value, seed.data(), sizeof(value));
     loss_rng_.seed(value);
+    loss_.store(config_.udp_loss_simulation, std::memory_order_relaxed);
+    conditioner_.set(config_.network);
 }
 
 NodeImpl::~NodeImpl() { stop(); }
@@ -331,6 +346,7 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
     Clock::time_point next = now + 1s;
     const auto consider = [&](Clock::time_point at) { next = std::min(next, at); };
     if (!deferred_peers_.empty()) consider(deferred_deadline());
+    if (stun_keepalive_server_) consider(stun_keepalive_next_);
 
     for (const auto& [id, peer] : peers_) {
         if (peer->phase == Peer::Phase::Closing) continue;
@@ -566,6 +582,7 @@ void NodeImpl::shutdown() {
         stun_.reset();
     }
     listener_.reset();
+    conditioner_.stop();
     udp_.reset();
     timer_socket_.reset();
     {
@@ -699,6 +716,7 @@ bool NodeImpl::is_trusted(const Peer& peer, const PublicKey& key) const {
 }
 
 void NodeImpl::housekeeping(Clock::time_point now) {
+    keep_nat_mapping_alive(now);
     id_scratch_.clear();
     for (const auto& [id, peer] : peers_) id_scratch_.push_back(id);
 

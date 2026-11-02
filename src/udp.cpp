@@ -104,6 +104,10 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
         handle_stun(data, size);
         return;
     }
+    if (size == 12 && data[0] == 'Z') {
+        std::lock_guard lock(mutex_);
+        if (handle_hairpin(data, size)) return;
+    }
     if (size < kHeaderSize || size > kMaxDatagram + kFrameOverhead) return;
 
     const auto header = decode_header(BufferView(data, size));
@@ -181,7 +185,73 @@ Result<Endpoint> NodeImpl::discover_public_endpoint(const Endpoint& server, std:
         stun_.reset();
         return Error::Timeout;
     }
-    return pending.get();
+    auto result = pending.get();
+    if (result && config_.nat_keepalive_interval.count() > 0) {
+        std::lock_guard lock(mutex_);
+        stun_keepalive_server_ = server;
+        stun_keepalive_next_ = Clock::now() + config_.nat_keepalive_interval;
+    }
+    return result;
+}
+
+// Between the STUN lookup and the connect, the NAT mapping the person is about to paste would expire after ~30 s of
+// silence. While there is no UDP peer, a binding request to the same server (from the same socket) renews it. Once a
+// session exists its own traffic does the job. Called from housekeeping with mutex_ held.
+void NodeImpl::keep_nat_mapping_alive(Clock::time_point now) {
+    if (!stun_keepalive_server_ || now < stun_keepalive_next_) return;
+    if (!udp_peers_.empty()) {
+        stun_keepalive_server_.reset();
+        return;
+    }
+    std::array<Byte, 20> request{};
+    store_be16(request.data(), kStunBindingRequest);
+    store_be32(request.data() + 4, kStunCookie);
+    random_bytes(MutableBufferView(request.data() + 8, 12));
+    net::send_to(udp_, request.data(), request.size(), *stun_keepalive_server_);
+    stun_keepalive_next_ = now + config_.nat_keepalive_interval;
+    bump(stats_.nat_keepalives);
+}
+
+// A hairpin probe is "ZHP1" and an 8-byte token (12 bytes, shorter than any packet header, so it cannot be mistaken
+// for traffic). Returns true when the datagram was one. Called with mutex_ held.
+bool NodeImpl::handle_hairpin(const Byte* data, std::size_t size) {
+    if (size != 12 || std::memcmp(data, "ZHP1", 4) != 0) return false;
+    if (hairpin_ && std::memcmp(data + 4, hairpin_->token.data(), 8) == 0) {
+        hairpin_->promise.set_value(true);
+        hairpin_.reset();
+    }
+    return true;
+}
+
+Result<bool> NodeImpl::test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout) {
+    std::future<bool> pending;
+    std::array<Byte, 12> probe{};
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_) return Error::NotRunning;
+        if (hairpin_) return Error::WouldBlock;
+        hairpin_.emplace();
+        random_bytes(hairpin_->token);
+        pending = hairpin_->promise.get_future();
+        std::memcpy(probe.data(), "ZHP1", 4);
+        std::memcpy(probe.data() + 4, hairpin_->token.data(), 8);
+        net::send_to(udp_, probe.data(), probe.size(), own_public);
+    }
+    const bool back = pending.wait_for(timeout) == std::future_status::ready;
+    std::lock_guard lock(mutex_);
+    hairpin_.reset();
+    return back;
+}
+
+std::vector<Endpoint> NodeImpl::local_endpoints() const {
+    std::vector<Endpoint> out;
+    if (const auto address = net::primary_local_address(); address) {
+        Endpoint endpoint;
+        endpoint.address = address.value();
+        endpoint.port = port_;
+        out.push_back(endpoint);
+    }
+    return out;
 }
 
 void NodeImpl::handle_stun(const Byte* data, std::size_t size) {
@@ -448,11 +518,12 @@ std::size_t run_end(const OutBatch& batch, std::size_t first, std::size_t last) 
 // Statistics and simulated loss are settled under the lock, so transmit() touches nothing shared.
 void NodeImpl::account(OutBatch& batch) {
     bump(stats_.datagrams_sent, batch.count);
-    if (config_.udp_loss_simulation > 0.0) {
+    const double loss = loss_.load(std::memory_order_relaxed);
+    if (loss > 0.0 || conditioner_.active()) {
         batch.lossy = true;
         bump(stats_.send_calls, batch.count);
         std::uniform_real_distribution<double> dice(0.0, 1.0);
-        for (std::size_t i = 0; i < batch.count; ++i) batch.frames[i].drop = dice(loss_rng_) < config_.udp_loss_simulation;
+        for (std::size_t i = 0; i < batch.count; ++i) batch.frames[i].drop = loss > 0.0 && dice(loss_rng_) < loss;
         return;
     }
     const bool offload = segmented_.offload_available();
@@ -488,7 +559,7 @@ void NodeImpl::transmit(OutBatch& batch) {
         if (batch.lossy) {
             for (std::size_t i = first; i < last; ++i) {
                 const StagedFrame& frame = batch.frames[i];
-                if (!frame.drop) net::send_to(udp_, base + frame.offset, frame.size, batch.to);
+                if (!frame.drop) conditioner_.submit(udp_, base + frame.offset, frame.size, batch.to);
             }
             continue;
         }
