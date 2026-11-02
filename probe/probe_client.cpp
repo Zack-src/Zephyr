@@ -94,6 +94,8 @@ struct Options {
     bool verbose = false;
     bool punch = false;
     std::string stun = probe::punch::kDefaultStun;
+    std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
+    std::string room;
     int port = 0;
     bool transport_set = false;
     bool no_cc = false;
@@ -133,6 +135,10 @@ void usage() {
                  "                      is then optional (asked on stdin otherwise)\n"
                  "  --stun HOST:PORT    STUN server for the public address (default stun.l.google.com:19302,\n"
                  "                      'none' skips the lookup)\n"
+                 "  --rendezvous HOST:PORT  hole punching through a zephyr_rendezvous server instead of pasting\n"
+                 "                      lines (needs --room; the peer's key comes from the server and is pinned,\n"
+                 "                      --expect-key must then match it)\n"
+                 "  --room NAME         room name agreed with the peer (1 to 64 characters, no spaces)\n"
                  "  --port N            local UDP port (default: any)\n"
                  "  --no-cc             turn congestion control off (fixed window of 256 packets), to compare\n"
                  "  --pacing            spread packets over the round trip (NodeConfig::pacing)\n"
@@ -247,6 +253,15 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.stun = *value;
+        } else if (arg == "--rendezvous") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.rendezvous = *value;
+            options.punch = true;
+        } else if (arg == "--room") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.room = *value;
         } else if (arg == "--port") {
             const auto value = next(arg);
             if (!value || !parse_int(*value, options.port) || options.port < 0 || options.port > 65535) {
@@ -307,6 +322,14 @@ bool parse(Options& options, int argc, char** argv) {
             std::cerr << "unexpected argument: " << arg << "\n";
             return false;
         }
+    }
+    if (options.rendezvous.empty() != options.room.empty()) {
+        std::cerr << "--rendezvous and --room go together\n";
+        return false;
+    }
+    if (!options.rendezvous.empty() && !options.target.empty()) {
+        std::cerr << "HOST:PORT and --rendezvous are two ways to find the peer: pick one\n";
+        return false;
     }
     if (options.punch) {
         // One UDP session on one socket: the address announced to the peer is the one the handshake leaves from.
@@ -633,16 +656,21 @@ public:
         Endpoint target;
         ConnectOptions connect_options;
         connect_options.transport = transport_;
+        std::optional<probe::punch::Peer> punched;
         if (options_.punch) {
-            probe::punch::announce(*node_, options_.stun);
-            const auto peer = probe::punch::obtain_peer(options_.target, options_.expect_key, [] { return false; });
-            if (!peer) {
-                results_.check(label_, "connect", false, "no peer address");
+            if (!options_.rendezvous.empty()) {
+                punched = probe::punch::rendezvous(*node_, options_.rendezvous, options_.room, options_.expect_key,
+                                                   [] { return false; });
+            } else {
+                probe::punch::announce(*node_, options_.stun);
+                punched = probe::punch::obtain_peer(options_.target, options_.expect_key, [] { return false; });
+            }
+            if (!punched) {
+                results_.check(label_, "connect", false,
+                               options_.rendezvous.empty() ? "no peer address" : "rendezvous failed");
                 return false;
             }
-            target = peer->endpoint;
-            connect_options.hole_punch = true;
-            connect_options.expected_key = peer->key;
+            target = punched->endpoint;
             std::cout << "punching towards " << target.to_string() << ", waiting for the peer (up to "
                       << probe::punch::kTimeout.count() << " s)\n"
                       << std::flush;
@@ -664,7 +692,8 @@ public:
         }
 
         const auto started = Clock::now();
-        const auto handle = node_->connect(target, connect_options);
+        const auto handle =
+            punched ? probe::punch::connect_punched(*node_, *punched) : node_->connect(target, connect_options);
         if (!handle) {
             results_.check(label_, "connect", false,
                            "cannot connect to " + target.to_string() + ": " +
@@ -1784,6 +1813,7 @@ int main(int argc, char** argv) {
 
     std::string shown_target = options.target;
     if (options.punch) shown_target = options.target.empty() ? "hole punching" : "hole punching to " + options.target;
+    if (!options.rendezvous.empty()) shown_target = "hole punching, room " + options.room + " on " + options.rendezvous;
 
     std::cout << "zephyr_probe " << ZEPHYR_VERSION_MAJOR << '.' << ZEPHYR_VERSION_MINOR << '.' << ZEPHYR_VERSION_PATCH
               << "\ntarget " << shown_target << "\n"
