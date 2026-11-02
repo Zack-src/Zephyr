@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "node_impl.hpp"
+#include "rendezvous_wire.hpp"
 #include "zephyr/core/endian.hpp"
 
 namespace zephyr::detail {
@@ -102,6 +103,11 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
         std::lock_guard lock(mutex_);
         bump(stats_.datagrams_received);
         handle_stun(data, size);
+        return;
+    }
+    if (rendezvous_wire::is_rendezvous(data, size)) {
+        bump(stats_.datagrams_received);
+        handle_rendezvous(data, size, from);
         return;
     }
     if (size < kHeaderSize || size > kMaxDatagram + kFrameOverhead) return;
@@ -219,6 +225,119 @@ void NodeImpl::handle_stun(const Byte* data, std::size_t size) {
         promise.set_value(*mapped);
     } else {
         promise.set_value(Error::StunFailed);
+    }
+}
+
+// --- Rendezvous (F1) -------------------------------------------------------------------------------------------------
+
+// Loop thread: hands the server's datagrams to the thread blocked in rendezvous(). Anything else is dropped.
+void NodeImpl::handle_rendezvous(const Byte* data, std::size_t size, const Endpoint& from) {
+    std::lock_guard lock(rendezvous_mutex_);
+    if (!rendezvous_server_ || *rendezvous_server_ != from || rendezvous_inbox_.size() >= 64) return;
+    rendezvous_inbox_.emplace_back(data, data + size);
+    rendezvous_cv_.notify_all();
+}
+
+// Sends a signed registration every retry interval (it also keeps the room and the NAT mapping alive), answers a
+// challenge at once with the cookie it carries, and returns at the introduction. The answers must come from the server's
+// address and echo one of the nonces this call sent.
+Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::string_view room,
+                                              const RendezvousOptions& options) {
+    namespace wire = rendezvous_wire;
+    using SteadyClock = std::chrono::steady_clock;
+    if (!wire::valid_room(room)) return Error::InvalidArgument;
+    if (!running_) return Error::NotRunning;
+    {
+        std::lock_guard lock(rendezvous_mutex_);
+        if (rendezvous_server_) return Error::WouldBlock;
+        rendezvous_server_ = server;
+        rendezvous_inbox_.clear();
+    }
+    struct Release {
+        NodeImpl& self;
+        ~Release() {
+            std::lock_guard lock(self.rendezvous_mutex_);
+            self.rendezvous_server_.reset();
+            self.rendezvous_inbox_.clear();
+        }
+    } release{*this};
+
+    const auto retry = std::max(options.retry_interval, std::chrono::milliseconds(50));
+    const auto deadline = SteadyClock::now() + options.timeout;
+    wire::Cookie cookie{};
+    std::deque<wire::Nonce> sent;  // the latest ones: the server answers the room's latest registration
+    std::optional<Endpoint> observed;
+    auto next_send = SteadyClock::now();
+
+    for (;;) {
+        const auto now = SteadyClock::now();
+        if (options.cancelled && options.cancelled()) return Error::Closed;
+        if (!running_) return Error::NotRunning;
+        if (now >= deadline) return Error::Timeout;
+        if (now >= next_send) {
+            wire::Nonce nonce{};
+            random_bytes(nonce);
+            sent.push_back(nonce);
+            if (sent.size() > 32) sent.pop_front();
+            const auto packet = wire::encode_register(identity_, nonce, cookie, room);
+            {
+                std::shared_lock io(io_mutex_);
+                if (!running_) return Error::NotRunning;
+                (void)net::send_to(udp_, packet.data(), packet.size(), server);
+            }
+            next_send = now + retry;
+        }
+
+        std::vector<Byte> packet;
+        {
+            std::unique_lock lock(rendezvous_mutex_);
+            const auto wake = std::min({next_send, deadline, now + std::chrono::milliseconds(50)});
+            rendezvous_cv_.wait_until(lock, wake, [&] { return !rendezvous_inbox_.empty(); });
+            if (rendezvous_inbox_.empty()) continue;
+            packet = std::move(rendezvous_inbox_.front());
+            rendezvous_inbox_.pop_front();
+        }
+        const auto received = SteadyClock::now();
+
+        wire::Reader in(packet.data(), packet.size());
+        const auto type = in.header();
+        wire::Nonce nonce{};
+        if (!type || !in.bytes(nonce) || std::find(sent.begin(), sent.end(), nonce) == sent.end()) continue;
+
+        switch (*type) {
+            case wire::Type::Challenge: {
+                wire::Cookie fresh{};
+                Endpoint seen;
+                if (!in.bytes(fresh) || !in.endpoint(seen) || !in.done()) break;
+                cookie = fresh;
+                observed = seen;
+                next_send = received;  // register again now, with the cookie
+                break;
+            }
+            case wire::Type::Registered: {
+                Endpoint seen;
+                std::uint16_t ttl = 0;
+                if (!in.endpoint(seen) || !in.u16(ttl) || !in.done()) break;
+                observed = seen;
+                break;
+            }
+            case wire::Type::Introduce: {
+                RendezvousResult result;
+                std::uint32_t delay_ms = 0;
+                if (!in.endpoint(result.peer) || !in.bytes(result.peer_key) || !in.u32(delay_ms) || !in.done()) break;
+                if (result.peer_key == identity_.public_key()) break;
+                result.public_endpoint = observed.value_or(Endpoint{});
+                result.start_at = received + std::chrono::milliseconds(std::min<std::uint32_t>(delay_ms, 60'000));
+                return result;
+            }
+            case wire::Type::Reject: {
+                Byte reason = 0;
+                if (!in.u8(reason) || !in.done()) break;
+                return Error::RendezvousRejected;
+            }
+            default:
+                break;
+        }
     }
 }
 
