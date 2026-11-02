@@ -21,6 +21,8 @@ enum class PacketKind : std::uint8_t {
     Ack,
     Ping,
     Close,
+    ClockRequest,  // body: t0 (8 bytes, little endian, microseconds of the sender's clock)
+    ClockReply,    // body: t0, t1 (receipt), t2 (reply), 24 bytes; not ack-eliciting, like Ping
 };
 
 // Header flags. On TCP a Data frame is one message and only kCompressed is used. On UDP a Data or Ack packet is a list

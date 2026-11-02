@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "node_impl.hpp"
+#include "zephyr/core/endian.hpp"
 
 #ifdef __linux__
 #include <sys/eventfd.h>
@@ -74,6 +75,11 @@ std::vector<PeerHandle> Node::peers() const { return impl_->peers(); }
 Result<Endpoint> Node::remote_endpoint(PeerHandle peer) const { return impl_->remote_endpoint(peer); }
 Result<PublicKey> Node::peer_identity(PeerHandle peer) const { return impl_->peer_identity(peer); }
 Result<PeerStats> Node::peer_stats(PeerHandle peer) const { return impl_->peer_stats(peer); }
+Result<void> Node::set_lane(std::uint8_t channel, Lane lane) { return impl_->set_lane(channel, lane); }
+Lane Node::lane(std::uint8_t channel) const { return impl_->lane(channel); }
+std::chrono::microseconds Node::clock_now() const noexcept { return impl_->clock_now(); }
+Result<void> Node::sync_clock(PeerHandle peer, unsigned exchanges) { return impl_->sync_clock(peer, exchanges); }
+Result<PeerClock> Node::peer_clock(PeerHandle peer) const { return impl_->peer_clock(peer); }
 NodeStats Node::stats() const { return impl_->stats(); }
 
 }  // namespace zephyr
@@ -598,6 +604,9 @@ Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool in
     auto owned = std::make_shared<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
     Peer& peer = *owned;
     peer.reliability.cc = Congestion(config_.congestion_control, config_.pacing);
+    if (config_.lanes && transport == Transport::Udp) {
+        peer.reliability.lanes = std::make_unique<LaneScheduler>(config_.lane_starvation_limit);
+    }
     if (transport == Transport::Tcp) peer.rx_buffer = pool_.acquire();
     std::unique_lock directory(peers_mutex_);
     if (transport == Transport::Udp) udp_peers_[remote] = peer.id;
@@ -734,6 +743,12 @@ void NodeImpl::housekeeping(Clock::time_point now) {
         if (peer->tx.exhausted()) {
             close_peer(*peer, Error::Closed);
             continue;
+        }
+        if (config_.clock_sync_interval.count() > 0 && now >= peer->next_clock_sync) {
+            request_clock(*peer);
+            // A few quick exchanges first, so the estimate does not wait for a full interval.
+            const Clock::duration quick = std::min<Clock::duration>(200ms, config_.clock_sync_interval);
+            peer->next_clock_sync = now + (peer->clock.count() < 4 ? quick : Clock::duration(config_.clock_sync_interval));
         }
         if (now - peer->last_tx > config_.keepalive_interval) send_sealed(*peer, PacketKind::Ping, 0, nullptr, 0);
         if (peer->transport != Transport::Udp) continue;
@@ -1081,6 +1096,81 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     out.delivery_rate = static_cast<std::uint64_t>(rel.delivery_rate);
     out.congestion_events = rel.cc.events();
     return out;
+}
+
+// --- Lanes and clock synchronization -----------------------------------------------------------------------------------
+
+Result<void> NodeImpl::set_lane(std::uint8_t channel, Lane lane) {
+    if (!config_.lanes) return Error::InvalidArgument;
+    std::lock_guard lock(mutex_);
+    lane_table_[channel] = lane;
+    return {};
+}
+
+Lane NodeImpl::lane(std::uint8_t channel) const {
+    std::lock_guard lock(mutex_);
+    return lane_table_[channel];
+}
+
+namespace {
+
+std::int64_t clock_us() noexcept {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+std::chrono::microseconds NodeImpl::clock_now() const noexcept { return std::chrono::microseconds(clock_us()); }
+
+void NodeImpl::request_clock(Peer& peer) {
+    Byte body[8];
+    store_le64(body, static_cast<std::uint64_t>(clock_us()));
+    send_sealed(peer, PacketKind::ClockRequest, 0, body, sizeof(body));
+}
+
+void NodeImpl::on_clock_request(Peer& peer, const Byte* body, std::size_t size) {
+    if (size != 8) return violation(peer);
+    Byte reply[24];
+    std::memcpy(reply, body, 8);
+    store_le64(reply + 8, static_cast<std::uint64_t>(clock_us()));   // t1
+    store_le64(reply + 16, static_cast<std::uint64_t>(clock_us()));  // t2, right before sealing
+    send_sealed(peer, PacketKind::ClockReply, 0, reply, sizeof(reply));
+}
+
+void NodeImpl::on_clock_reply(Peer& peer, const Byte* body, std::size_t size) {
+    const std::int64_t t3 = clock_us();
+    if (size != 24) return violation(peer);
+    peer.clock.add(static_cast<std::int64_t>(load_le64(body)), static_cast<std::int64_t>(load_le64(body + 8)),
+                   static_cast<std::int64_t>(load_le64(body + 16)), t3);
+}
+
+Result<void> NodeImpl::sync_clock(PeerHandle handle, unsigned exchanges) {
+    if (exchanges == 0 || exchanges > 16) return Error::InvalidArgument;
+    Outbox& box = local_outbox();
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
+        Peer* peer = find_peer(handle.id);
+        if (peer == nullptr) return Error::PeerNotFound;
+        if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
+        for (unsigned i = 0; i < exchanges; ++i) request_clock(*peer);
+    }
+    execute(box);
+    wake();
+    return {};
+}
+
+Result<PeerClock> NodeImpl::peer_clock(PeerHandle handle) const {
+    std::shared_ptr<Peer> peer;
+    {
+        std::shared_lock directory(peers_mutex_);
+        const auto it = peers_.find(handle.id);
+        if (it == peers_.end()) return Error::PeerNotFound;
+        peer = it->second;
+    }
+    if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
+    std::lock_guard lock(mutex_);
+    return peer->clock.estimate();
 }
 
 }  // namespace zephyr::detail
