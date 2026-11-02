@@ -798,7 +798,7 @@ Priorities come from the friend's use case (central server, then direct exchange
 
 | # | Feature | Purpose |
 |---|---|---|
-| F1 | UDP rendezvous plus a reference signaling server (`zephyr_rendezvous`). It brokers the exchange of public addresses and coordinates `connect` timing. | Makes hole punching usable without writing a signaling layer. |
+| F1 | UDP rendezvous plus a reference signaling server (`zephyr_rendezvous`). It brokers the exchange of public addresses and coordinates `connect` timing. *Done (loopback-tested, not yet on a VPS): `include/zephyr/rendezvous.hpp`, `Node::rendezvous`, see `docs/TODO_RENDEZVOUS.md`.* | Makes hole punching usable without writing a signaling layer. |
 | F2 | Relay fallback, DERP-style. The relay only forwards encrypted traffic. | Connects peers when hole punching fails, behind symmetric NAT or CGNAT. |
 | F3 | IPv6 and dual-stack, with Happy Eyeballs. | Many mobile and CGNAT networks need it. |
 | F4 | Built-in network conditioner: latency, jitter, loss, duplication, reordering, bandwidth. | Testing games under real conditions. It extends `udp_loss_simulation`. |

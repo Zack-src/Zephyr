@@ -29,6 +29,7 @@ enum class Error : std::uint8_t {
     Timeout,
     Closed,
     StunFailed,
+    RendezvousRejected,
 };
 
 constexpr std::string_view to_string(Error error) noexcept {
@@ -54,6 +55,7 @@ constexpr std::string_view to_string(Error error) noexcept {
         case Error::Timeout: return "timeout";
         case Error::Closed: return "closed";
         case Error::StunFailed: return "stun failure";
+        case Error::RendezvousRejected: return "rejected by the rendezvous server";
     }
     return "unknown";
 }

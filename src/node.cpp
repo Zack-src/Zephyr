@@ -68,6 +68,11 @@ Result<Endpoint> Node::discover_public_endpoint(const Endpoint& stun_server, std
     return impl_->discover_public_endpoint(stun_server, timeout);
 }
 
+Result<RendezvousResult> Node::rendezvous(const Endpoint& server, std::string_view room,
+                                          const RendezvousOptions& options) {
+    return impl_->rendezvous(server, room, options);
+}
+
 std::uint16_t Node::port() const noexcept { return impl_->port(); }
 const PublicKey& Node::public_key() const noexcept { return impl_->public_key(); }
 std::vector<PeerHandle> Node::peers() const { return impl_->peers(); }

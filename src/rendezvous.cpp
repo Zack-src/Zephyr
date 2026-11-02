@@ -1,0 +1,362 @@
+#include "zephyr/rendezvous.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <iterator>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#include "monocypher.h"
+#include "platform/net.hpp"
+#include "rendezvous_wire.hpp"
+#include "zephyr/crypto/identity.hpp"
+
+namespace zephyr {
+
+namespace wire = rendezvous_wire;
+
+namespace {
+
+using Clock = RendezvousServer::Clock;
+
+std::uint32_t ip_of(const Endpoint& endpoint) {
+    return (static_cast<std::uint32_t>(endpoint.address[0]) << 24) |
+           (static_cast<std::uint32_t>(endpoint.address[1]) << 16) |
+           (static_cast<std::uint32_t>(endpoint.address[2]) << 8) | endpoint.address[3];
+}
+
+struct NonceHash {
+    std::size_t operator()(const wire::Nonce& nonce) const noexcept {
+        std::uint64_t value = 0;
+        std::memcpy(&value, nonce.data(), sizeof(value));  // random bytes: any eight of them hash well
+        return static_cast<std::size_t>(value);
+    }
+};
+
+struct Source {
+    double tokens = 0.0;
+    Clock::time_point last{};
+};
+
+struct Room {
+    PublicKey key{};
+    Endpoint endpoint;
+    wire::Nonce nonce{};
+    std::uint32_t source = 0;
+    Clock::time_point created{};
+    Clock::time_point refreshed{};
+};
+
+}  // namespace
+
+struct RendezvousServer::Impl {
+    explicit Impl(RendezvousConfig c) : config(c) {
+        random_bytes(secret);
+        if (config.cookie_period.count() <= 0) config.cookie_period = std::chrono::seconds(30);
+        if (config.rate_per_second <= 0.0) config.rate_per_second = 1.0;
+        if (config.burst < 1.0) config.burst = 1.0;
+    }
+
+    RendezvousConfig config;
+    std::array<Byte, 32> secret{};
+    std::optional<Clock::time_point> epoch;
+    Clock::time_point last_sweep{};
+    RendezvousStats stats;
+    std::unordered_map<std::uint32_t, Source> sources;
+    std::unordered_map<std::string, Room> rooms;
+    std::unordered_map<std::uint32_t, std::size_t> rooms_per_source;
+    std::unordered_map<wire::Nonce, Clock::time_point, NonceHash> nonces;  // used nonce -> forgotten at
+
+    std::uint64_t bucket(Clock::time_point now) const {
+        const auto since = now - *epoch;
+        return since.count() <= 0 ? 0 : static_cast<std::uint64_t>(since / config.cookie_period);
+    }
+
+    wire::Cookie cookie(std::uint64_t period, const Endpoint& from, const wire::Register& message) const {
+        wire::Writer input;
+        input.u32(static_cast<std::uint32_t>(period >> 32));
+        input.u32(static_cast<std::uint32_t>(period));
+        input.endpoint(from);
+        input.bytes(message.key);
+        input.u8(static_cast<Byte>(message.room.size()));
+        input.bytes(reinterpret_cast<const Byte*>(message.room.data()), message.room.size());
+        wire::Cookie out{};
+        crypto_blake2b_keyed(out.data(), out.size(), secret.data(), secret.size(), input.data().data(),
+                             input.data().size());
+        return out;
+    }
+
+    bool cookie_valid(Clock::time_point now, const Endpoint& from, const wire::Register& message) const {
+        const std::uint64_t current = bucket(now);
+        if (crypto_verify16(cookie(current, from, message).data(), message.cookie.data()) == 0) return true;
+        return current > 0 && crypto_verify16(cookie(current - 1, from, message).data(), message.cookie.data()) == 0;
+    }
+
+    bool admit(std::uint32_t ip, Clock::time_point now) {
+        auto found = sources.find(ip);
+        if (found == sources.end()) {
+            if (sources.size() >= config.max_sources) return false;
+            found = sources.emplace(ip, Source{config.burst, now}).first;
+        }
+        Source& source = found->second;
+        const double elapsed = std::chrono::duration<double>(now - source.last).count();
+        if (elapsed > 0.0) source.tokens = std::min(config.burst, source.tokens + elapsed * config.rate_per_second);
+        source.last = now;
+        if (source.tokens < 1.0) return false;
+        source.tokens -= 1.0;
+        return true;
+    }
+
+    void drop_room(std::unordered_map<std::string, Room>::iterator room) {
+        const auto count = rooms_per_source.find(room->second.source);
+        if (count != rooms_per_source.end() && --count->second == 0) rooms_per_source.erase(count);
+        rooms.erase(room);
+    }
+
+    std::uint16_t ttl_seconds() const {
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(config.room_ttl).count();
+        return static_cast<std::uint16_t>(std::clamp<long long>(seconds, 0, 65535));
+    }
+
+    static void push(std::vector<RendezvousDatagram>& out, const Endpoint& to, std::vector<Byte> data) {
+        out.push_back({to, std::move(data)});
+    }
+
+    void introduce(std::vector<RendezvousDatagram>& out, const Endpoint& to, const wire::Nonce& nonce,
+                   const Endpoint& peer, const PublicKey& key) {
+        wire::Writer message(wire::Type::Introduce);
+        message.bytes(nonce);
+        message.endpoint(peer);
+        message.bytes(key);
+        const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(config.start_delay).count();
+        message.u32(static_cast<std::uint32_t>(std::clamp<long long>(delay, 0, 60'000)));
+        // No state is kept once the pair is introduced, so a lost introduction cannot be sent again later: send it
+        // twice now. The copy is ignored by a client that already has the first.
+        push(out, to, message.data());
+        push(out, to, std::move(message.data()));
+    }
+
+    void handle(BufferView datagram, const Endpoint& from, Clock::time_point now, std::vector<RendezvousDatagram>& out) {
+        if (!epoch) {
+            epoch = now;
+            last_sweep = now;
+        }
+        if (now - last_sweep >= std::chrono::seconds(1)) expire(now);
+        ++stats.received;
+
+        // Cheapest check first: nothing is parsed or verified for a source over its rate.
+        const std::uint32_t ip = ip_of(from);
+        if (!admit(ip, now)) {
+            ++stats.rate_limited;
+            return;
+        }
+
+        wire::Reader in(datagram.data(), datagram.size());
+        const auto type = in.header();
+        if (!type || *type != wire::Type::Register) {
+            ++stats.malformed;
+            return;
+        }
+        const auto message = wire::decode_register(in);
+        if (!message) {
+            ++stats.malformed;
+            return;
+        }
+
+        // Stateless until the source proves it receives at the address it claims.
+        if (!cookie_valid(now, from, *message)) {
+            ++stats.challenges;
+            wire::Writer challenge(wire::Type::Challenge);
+            challenge.bytes(message->nonce);
+            challenge.bytes(cookie(bucket(now), from, *message));
+            challenge.endpoint(from);
+            push(out, from, std::move(challenge.data()));
+            return;
+        }
+        if (!verify_signature(message->key, BufferView(datagram.data(), message->signed_size), message->signature)) {
+            ++stats.bad_signature;
+            return;
+        }
+        if (nonces.contains(message->nonce)) {
+            ++stats.replays;
+            return;
+        }
+        // A cookie is valid for at most two periods: past that, the replay is refused by the cookie.
+        nonces.emplace(message->nonce, now + 2 * config.cookie_period + std::chrono::seconds(1));
+
+        auto room = rooms.find(message->room);
+        if (room != rooms.end() && room->second.key != message->key) {
+            introduce(out, room->second.endpoint, room->second.nonce, from, message->key);
+            introduce(out, from, message->nonce, room->second.endpoint, room->second.key);
+            ++stats.introductions;
+            drop_room(room);
+            return;
+        }
+
+        if (room == rooms.end()) {
+            std::optional<wire::Reason> refusal;
+            const auto count = rooms_per_source.find(ip);
+            if (rooms.size() >= config.max_rooms) {
+                refusal = wire::Reason::TooManyRooms;
+            } else if (count != rooms_per_source.end() && count->second >= config.max_rooms_per_source) {
+                refusal = wire::Reason::TooManyForSource;
+            }
+            if (refusal) {
+                ++stats.rejected;
+                wire::Writer reject(wire::Type::Reject);
+                reject.bytes(message->nonce);
+                reject.u8(static_cast<Byte>(*refusal));
+                push(out, from, std::move(reject.data()));
+                return;
+            }
+            Room created;
+            created.key = message->key;
+            created.source = ip;
+            created.created = now;
+            room = rooms.emplace(message->room, created).first;
+            ++rooms_per_source[ip];
+            ++stats.registered;
+        } else {
+            // The same key again: a refresh. The address may have changed (NAT rebinding); the cookie proved it.
+            if (room->second.source != ip) {
+                const auto old = rooms_per_source.find(room->second.source);
+                if (old != rooms_per_source.end() && --old->second == 0) rooms_per_source.erase(old);
+                ++rooms_per_source[ip];
+                room->second.source = ip;
+            }
+            ++stats.refreshed;
+        }
+        room->second.endpoint = from;
+        room->second.nonce = message->nonce;
+        room->second.refreshed = now;
+
+        wire::Writer registered(wire::Type::Registered);
+        registered.bytes(message->nonce);
+        registered.endpoint(from);
+        registered.u16(ttl_seconds());
+        push(out, from, std::move(registered.data()));
+    }
+
+    void expire(Clock::time_point now) {
+        last_sweep = now;
+        for (auto room = rooms.begin(); room != rooms.end();) {
+            const auto next = std::next(room);
+            if (now - room->second.refreshed > config.room_ttl || now - room->second.created > config.room_max_lifetime) {
+                ++stats.rooms_expired;
+                drop_room(room);
+            }
+            room = next;
+        }
+        std::erase_if(nonces, [&](const auto& entry) { return entry.second <= now; });
+        // A bucket that has refilled is the same as no entry.
+        const double refill = config.burst / config.rate_per_second;
+        std::erase_if(sources, [&](const auto& entry) {
+            return std::chrono::duration<double>(now - entry.second.last).count() >= refill;
+        });
+    }
+};
+
+RendezvousServer::RendezvousServer(RendezvousConfig config) : impl_(std::make_unique<Impl>(config)) {}
+RendezvousServer::~RendezvousServer() = default;
+
+void RendezvousServer::handle(BufferView datagram, const Endpoint& from, Clock::time_point now,
+                              std::vector<RendezvousDatagram>& out) {
+    impl_->handle(datagram, from, now, out);
+}
+
+void RendezvousServer::expire(Clock::time_point now) {
+    if (!impl_->epoch) impl_->epoch = now;
+    impl_->expire(now);
+}
+
+std::size_t RendezvousServer::rooms() const noexcept { return impl_->rooms.size(); }
+
+std::size_t RendezvousServer::state_entries() const noexcept {
+    return impl_->rooms.size() + impl_->nonces.size() + impl_->sources.size();
+}
+
+const RendezvousStats& RendezvousServer::stats() const noexcept { return impl_->stats; }
+
+// --- RendezvousService ----------------------------------------------------------------------------------------------
+
+struct RendezvousService::Impl {
+    explicit Impl(RendezvousConfig config) : server(config) {}
+
+    mutable std::mutex mutex;  // guards server
+    RendezvousServer server;
+    net::Socket socket;
+    std::thread thread;
+    std::atomic<bool> running{false};
+    std::uint16_t port = 0;
+
+    void run() {
+        std::vector<Byte> buffer(2048);
+        std::vector<RendezvousDatagram> out;
+        while (running.load()) {
+            net::PollFd fd = net::make_poll(socket, POLLIN);
+            const int ready = net::poll(&fd, 1, 100'000);
+            std::lock_guard lock(mutex);
+            if (ready > 0) {
+                for (int i = 0; i < 256; ++i) {
+                    Endpoint from;
+                    const auto got = net::recv_from(socket, buffer.data(), buffer.size(), from);
+                    if (got.status != net::IoStatus::Ok) break;
+                    server.handle(BufferView(buffer.data(), got.bytes), from, Clock::now(), out);
+                }
+            } else {
+                server.expire(Clock::now());
+            }
+            for (const auto& datagram : out) {
+                (void)net::send_to(socket, datagram.data.data(), datagram.data.size(), datagram.to);
+            }
+            out.clear();
+        }
+    }
+};
+
+RendezvousService::RendezvousService(RendezvousConfig config) : impl_(std::make_unique<Impl>(config)) {}
+
+RendezvousService::~RendezvousService() { stop(); }
+
+Result<void> RendezvousService::start(std::uint16_t port, const std::string& bind_address) {
+    if (impl_->running.load()) return Error::AlreadyRunning;
+    auto base = Endpoint::parse(bind_address + ":" + std::to_string(port));
+    if (!base) return Error::InvalidArgument;
+    auto opened = net::open_udp();
+    if (!opened) return opened.error();
+    net::Socket socket = std::move(opened.value());
+    if (auto r = net::set_exclusive_address(socket); !r) return r;
+    if (auto r = net::set_nonblocking(socket); !r) return r;
+    if (auto r = net::bind(socket, *base); !r) return r;
+    const auto bound = net::local_port(socket);
+    if (!bound) return bound.error();
+    impl_->socket = std::move(socket);
+    impl_->port = bound.value();
+    impl_->running = true;
+    impl_->thread = std::thread([this] { impl_->run(); });
+    return {};
+}
+
+void RendezvousService::stop() {
+    if (!impl_->running.exchange(false)) return;
+    if (impl_->thread.joinable()) impl_->thread.join();
+    impl_->socket.reset();
+}
+
+std::uint16_t RendezvousService::port() const noexcept { return impl_->port; }
+
+RendezvousStats RendezvousService::stats() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->server.stats();
+}
+
+std::size_t RendezvousService::rooms() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->server.rooms();
+}
+
+}  // namespace zephyr

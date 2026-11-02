@@ -45,6 +45,7 @@ LIB_CXX_SOURCES := \
     src/platform/net.cpp \
     src/transport/endpoint.cpp \
     src/node.cpp \
+    src/rendezvous.cpp \
     src/session.cpp \
     src/tcp.cpp \
     src/udp.cpp
@@ -53,13 +54,14 @@ LIB_C_SOURCES := \
     third_party/monocypher/monocypher.c \
     third_party/lz4/lz4.c
 
-TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp tests/test_congestion.cpp
+TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp tests/test_congestion.cpp tests/test_rendezvous.cpp
 EXAMPLE_CHAT    := examples/chat.cpp
 EXAMPLE_FILE    := examples/file_transfer.cpp
 BENCH_SOURCES   := bench/zephyr_bench.cpp
 PROBE_CLIENT    := probe/probe_client.cpp
 PROBE_SERVER    := probe/probe_server.cpp
 PROBE_NETEM     := probe/netem.cpp
+RENDEZVOUS      := probe/rendezvous.cpp
 
 LIB_OBJECTS  := $(LIB_CXX_SOURCES:%.cpp=$(OBJ_DIR)/%.o) $(LIB_C_SOURCES:%.c=$(OBJ_DIR)/%.o)
 TEST_OBJECTS := $(TEST_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
@@ -69,6 +71,7 @@ BENCH_OBJECTS := $(BENCH_SOURCES:%.cpp=$(OBJ_DIR)/%.o)
 PROBE_CLIENT_OBJECTS := $(PROBE_CLIENT:%.cpp=$(OBJ_DIR)/%.o)
 PROBE_SERVER_OBJECTS := $(PROBE_SERVER:%.cpp=$(OBJ_DIR)/%.o)
 PROBE_NETEM_OBJECTS := $(PROBE_NETEM:%.cpp=$(OBJ_DIR)/%.o)
+RENDEZVOUS_OBJECTS := $(RENDEZVOUS:%.cpp=$(OBJ_DIR)/%.o)
 
 TEST_BIN := $(BIN_DIR)/zephyr_tests$(EXE)
 CHAT_BIN := $(BIN_DIR)/zephyr_chat$(EXE)
@@ -77,8 +80,9 @@ BENCH_BIN := $(BIN_DIR)/zephyr_bench$(EXE)
 PROBE_CLIENT_BIN := $(BIN_DIR)/zephyr_probe$(EXE)
 PROBE_SERVER_BIN := $(BIN_DIR)/zephyr_probe_server$(EXE)
 PROBE_NETEM_BIN := $(BIN_DIR)/zephyr_netem$(EXE)
+RENDEZVOUS_BIN := $(BIN_DIR)/zephyr_rendezvous$(EXE)
 
-.PHONY: all lib tests examples bench benchmark probe test clean install
+.PHONY: all lib tests examples bench benchmark probe rendezvous test clean install
 
 all: lib tests examples bench probe
 
@@ -86,7 +90,8 @@ lib: $(LIB)
 tests: $(TEST_BIN)
 examples: $(CHAT_BIN) $(FILE_BIN)
 bench: $(BENCH_BIN)
-probe: $(PROBE_CLIENT_BIN) $(PROBE_SERVER_BIN) $(PROBE_NETEM_BIN)
+probe: $(PROBE_CLIENT_BIN) $(PROBE_SERVER_BIN) $(PROBE_NETEM_BIN) $(RENDEZVOUS_BIN)
+rendezvous: $(RENDEZVOUS_BIN)
 
 test: $(TEST_BIN)
 	$(TEST_BIN)
@@ -134,6 +139,10 @@ $(PROBE_NETEM_BIN): $(PROBE_NETEM_OBJECTS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(PROBE_NETEM_OBJECTS) $(SYSLIBS) -o $@
 
+$(RENDEZVOUS_BIN): $(RENDEZVOUS_OBJECTS) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(RENDEZVOUS_OBJECTS) $(LIB) $(SYSLIBS) -o $@
+
 $(OBJ_DIR)/bench/%.o: bench/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(LOCAL_BIND) $(APP_INCLUDES) -Isrc -c $< -o $@
@@ -158,4 +167,4 @@ install: $(LIB)
 clean:
 	rm -rf build/make
 
--include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d) $(PROBE_CLIENT_OBJECTS:.o=.d) $(PROBE_SERVER_OBJECTS:.o=.d) $(PROBE_NETEM_OBJECTS:.o=.d)
+-include $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d) $(CHAT_OBJECTS:.o=.d) $(FILE_OBJECTS:.o=.d) $(BENCH_OBJECTS:.o=.d) $(PROBE_CLIENT_OBJECTS:.o=.d) $(PROBE_SERVER_OBJECTS:.o=.d) $(PROBE_NETEM_OBJECTS:.o=.d) $(RENDEZVOUS_OBJECTS:.o=.d)

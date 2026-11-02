@@ -1,8 +1,10 @@
 #pragma once
 
-// Manual hole punching for the probes. There is no rendezvous server: each side learns its public address from a STUN
-// server, prints it as one line, and the two people carry those lines to each other over any channel (a chat message).
-// Then both ends connect at the same time and the NATs open for each other. UDP only.
+// Hole punching for the probes, UDP only. Two ways to learn the peer's address:
+//   - manual: each side learns its public address from a STUN server, prints it as one line, and the two people carry
+//     those lines to each other over any channel (a chat message);
+//   - rendezvous: both sides register the same room on a zephyr_rendezvous server, which introduces them.
+// Then both ends connect at the same time and the NATs open for each other.
 
 #include <atomic>
 #include <cctype>
@@ -159,6 +161,90 @@ inline std::optional<Peer> obtain_peer(const std::string& given, const std::stri
         peer->key = *key;
     }
     return peer;
+}
+
+// Rendezvous mode (--rendezvous HOST:PORT --room NAME): the two lines are exchanged through a zephyr_rendezvous server
+// instead of by hand. The registration leaves from the node's socket, so the address the server reports is the NAT
+// mapping the session will use. The peer's key comes from the server's answer and is pinned; --expect-key (a key given
+// out of band) is stronger: it must match, or someone else took the room.
+inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& server, const std::string& room,
+                                      const std::string& expect_key, const std::function<bool()>& cancelled) {
+    const auto endpoint = zephyr::Endpoint::parse(server);
+    if (!endpoint) {
+        std::cerr << "invalid --rendezvous '" << server << "': " << zephyr::to_string(endpoint.error())
+                  << ", expected HOST:PORT\n";
+        return std::nullopt;
+    }
+    std::optional<zephyr::PublicKey> pinned;
+    if (!expect_key.empty()) {
+        const auto key = zephyr::public_key_from_hex(expect_key);
+        if (!key) {
+            std::cerr << "invalid --expect-key: expected 64 hexadecimal characters\n";
+            return std::nullopt;
+        }
+        pinned = *key;
+    }
+
+    std::cout << "key: " << zephyr::to_hex(node.public_key()) << "\nwaiting in room '" << room << "' on "
+              << endpoint->to_string() << " (local port " << node.port() << ") for up to " << kTimeout.count()
+              << " s\n"
+              << std::flush;
+    zephyr::RendezvousOptions options;
+    options.timeout = kTimeout;
+    options.cancelled = cancelled;
+    const auto met = node.rendezvous(*endpoint, room, options);
+    if (!met) {
+        std::cerr << "rendezvous failed: " << zephyr::to_string(met.error());
+        if (met.error() == zephyr::Error::Timeout) {
+            std::cerr << " (no peer joined the room, or the server cannot be reached: UDP port filtered?)";
+        } else if (met.error() == zephyr::Error::InvalidArgument) {
+            std::cerr << " (room names are 1 to 64 printable characters, no spaces)";
+        }
+        std::cerr << "\n";
+        return std::nullopt;
+    }
+    std::cout << "public address seen by the rendezvous server: " << met->public_endpoint.to_string() << "\n"
+              << "peer: " << met->peer.to_string() << ' ' << zephyr::to_hex(met->peer_key) << "\n"
+              << std::flush;
+    if (pinned && *pinned != met->peer_key) {
+        std::cerr << "the peer in the room does not have the --expect-key key: someone else joined room '" << room
+                  << "'. Use another room name.\n";
+        return std::nullopt;
+    }
+
+    // Both sides were told to start at the same moment: wait for it, so the two handshakes cross in the NATs.
+    while (std::chrono::steady_clock::now() < met->start_at) {
+        if (cancelled()) return std::nullopt;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Peer peer;
+    peer.endpoint = met->peer;
+    peer.key = met->peer_key;
+    return peer;
+}
+
+// connect() with hole punching, pinning peer.key. The peer's own handshake may have completed first (it reached this
+// node before this side connected): that session is the one to use, after checking its key.
+inline zephyr::Result<zephyr::PeerHandle> connect_punched(zephyr::Node& node, const Peer& peer) {
+    zephyr::ConnectOptions options;
+    options.transport = zephyr::Transport::Udp;
+    options.hole_punch = true;
+    options.expected_key = peer.key;
+    const auto handle = node.connect(peer.endpoint, options);
+    if (handle || handle.error() != zephyr::Error::AlreadyConnected) return handle;
+    for (const zephyr::PeerHandle existing : node.peers()) {
+        const auto remote = node.remote_endpoint(existing);
+        if (!remote || *remote != peer.endpoint) continue;
+        if (peer.key) {
+            const auto identity = node.peer_identity(existing);
+            if (!identity || *identity != *peer.key) {
+                node.disconnect(existing);
+                return zephyr::Error::AuthenticationFailed;
+            }
+        }
+        return existing;
+    }
+    return handle;
 }
 
 }  // namespace probe::punch

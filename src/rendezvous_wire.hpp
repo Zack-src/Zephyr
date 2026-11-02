@@ -1,0 +1,181 @@
+#pragma once
+
+// Wire format of the rendezvous protocol (roadmap F1), shared by Node::rendezvous (the client, in udp.cpp) and
+// RendezvousServer (rendezvous.cpp). Every message starts with "ZRV" and a version byte, which can be neither a Zephyr
+// packet (magic 0x5A50 little endian, first byte 0x50) nor a STUN message (first two bits zero), so the node's UDP
+// socket can carry the three kinds. Integers are big endian.
+//
+//   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) signature(64)
+//   Challenge  server -> client  nonce(16) cookie(16) observed(6)
+//   Registered server -> client  nonce(16) observed(6) room_ttl_s(2)
+//   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4)
+//   Reject     server -> client  nonce(16) reason(1)
+//
+// The signature is the Ed25519 signature, by `key`, of every byte before it. An endpoint is the IPv4 address (4) then
+// the port (2). A Register is always larger than the answers it can cause from an unverified source (a Challenge), so
+// the server cannot be used to amplify traffic towards a spoofed address.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "zephyr/core/types.hpp"
+#include "zephyr/crypto/identity.hpp"
+#include "zephyr/transport/endpoint.hpp"
+
+namespace zephyr::rendezvous_wire {
+
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 1};
+inline constexpr std::size_t kNonceSize = 16;
+inline constexpr std::size_t kCookieSize = 16;
+inline constexpr std::size_t kMaxRoom = 64;
+inline constexpr std::size_t kSignatureSize = 64;
+
+using Nonce = std::array<Byte, kNonceSize>;
+using Cookie = std::array<Byte, kCookieSize>;
+
+enum class Type : Byte {
+    Register = 1,
+    Challenge = 2,
+    Registered = 3,
+    Introduce = 4,
+    Reject = 5,
+};
+
+enum class Reason : Byte {
+    TooManyRooms = 1,      // the server holds its maximum of waiting rooms
+    TooManyForSource = 2,  // this source address already waits in too many rooms
+};
+
+inline bool is_rendezvous(const Byte* data, std::size_t size) {
+    return size >= kMagic.size() + 1 && std::memcmp(data, kMagic.data(), 3) == 0;
+}
+
+// Room names: 1 to 64 printable ASCII characters, no space.
+inline bool valid_room(std::string_view room) {
+    if (room.empty() || room.size() > kMaxRoom) return false;
+    for (const char c : room) {
+        if (c <= ' ' || c > '~') return false;
+    }
+    return true;
+}
+
+class Writer {
+public:
+    Writer() = default;  // raw bytes, no header
+    explicit Writer(Type type) {
+        out_.assign(kMagic.begin(), kMagic.end());
+        out_.push_back(static_cast<Byte>(type));
+    }
+    void bytes(const Byte* data, std::size_t size) { out_.insert(out_.end(), data, data + size); }
+    template <std::size_t N>
+    void bytes(const std::array<Byte, N>& data) {
+        bytes(data.data(), N);
+    }
+    void u8(Byte value) { out_.push_back(value); }
+    void u16(std::uint16_t value) {
+        out_.push_back(static_cast<Byte>(value >> 8));
+        out_.push_back(static_cast<Byte>(value));
+    }
+    void u32(std::uint32_t value) {
+        for (int shift = 24; shift >= 0; shift -= 8) out_.push_back(static_cast<Byte>(value >> shift));
+    }
+    void endpoint(const Endpoint& value) {
+        bytes(value.address);
+        u16(value.port);
+    }
+    std::vector<Byte>& data() { return out_; }
+
+private:
+    std::vector<Byte> out_;
+};
+
+class Reader {
+public:
+    Reader(const Byte* data, std::size_t size) : data_(data), size_(size) {}
+
+    // Checks the magic and returns the type; false when the message is not a rendezvous message of this version.
+    std::optional<Type> header() {
+        if (size_ < kMagic.size() + 1 || std::memcmp(data_, kMagic.data(), kMagic.size()) != 0) return std::nullopt;
+        offset_ = kMagic.size() + 1;
+        return static_cast<Type>(data_[kMagic.size()]);
+    }
+    bool bytes(Byte* out, std::size_t size) {
+        if (size_ - offset_ < size) return false;
+        std::memcpy(out, data_ + offset_, size);
+        offset_ += size;
+        return true;
+    }
+    template <std::size_t N>
+    bool bytes(std::array<Byte, N>& out) {
+        return bytes(out.data(), N);
+    }
+    bool u8(Byte& out) { return bytes(&out, 1); }
+    bool u16(std::uint16_t& out) {
+        Byte raw[2];
+        if (!bytes(raw, 2)) return false;
+        out = static_cast<std::uint16_t>((raw[0] << 8) | raw[1]);
+        return true;
+    }
+    bool u32(std::uint32_t& out) {
+        Byte raw[4];
+        if (!bytes(raw, 4)) return false;
+        out = (static_cast<std::uint32_t>(raw[0]) << 24) | (static_cast<std::uint32_t>(raw[1]) << 16) |
+              (static_cast<std::uint32_t>(raw[2]) << 8) | raw[3];
+        return true;
+    }
+    bool endpoint(Endpoint& out) { return bytes(out.address) && u16(out.port); }
+    std::size_t offset() const { return offset_; }
+    bool done() const { return offset_ == size_; }
+
+private:
+    const Byte* data_;
+    std::size_t size_;
+    std::size_t offset_ = 0;
+};
+
+struct Register {
+    Nonce nonce{};
+    Cookie cookie{};
+    PublicKey key{};
+    std::string room;
+    Signature signature{};
+    std::size_t signed_size = 0;  // bytes covered by the signature
+};
+
+// Builds a signed Register.
+inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& nonce, const Cookie& cookie,
+                                         std::string_view room) {
+    Writer out(Type::Register);
+    out.bytes(nonce);
+    out.bytes(cookie);
+    out.bytes(identity.public_key());
+    out.u8(static_cast<Byte>(room.size()));
+    out.bytes(reinterpret_cast<const Byte*>(room.data()), room.size());
+    const Signature signature = identity.sign(BufferView(out.data().data(), out.data().size()));
+    out.bytes(signature);
+    return std::move(out.data());
+}
+
+// Parses a Register (after header() returned Type::Register). Does not check the signature.
+inline std::optional<Register> decode_register(Reader& in) {
+    Register message;
+    Byte room_size = 0;
+    if (!in.bytes(message.nonce) || !in.bytes(message.cookie) || !in.bytes(message.key) || !in.u8(room_size)) {
+        return std::nullopt;
+    }
+    if (room_size == 0 || room_size > kMaxRoom) return std::nullopt;
+    message.room.resize(room_size);
+    if (!in.bytes(reinterpret_cast<Byte*>(message.room.data()), room_size)) return std::nullopt;
+    message.signed_size = in.offset();
+    if (!in.bytes(message.signature) || !in.done()) return std::nullopt;
+    if (!valid_room(message.room)) return std::nullopt;
+    return message;
+}
+
+}  // namespace zephyr::rendezvous_wire

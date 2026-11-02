@@ -124,6 +124,24 @@ struct ConnectOptions {
     std::optional<PublicKey> expected_key;
 };
 
+// Node::rendezvous (roadmap F1). The registration is sent from the node's UDP socket, so the address the server sees is
+// the NAT mapping the session will use.
+struct RendezvousOptions {
+    // How long to wait for the other peer. The room is kept alive meanwhile by a registration every retry_interval.
+    std::chrono::milliseconds timeout{std::chrono::seconds(120)};
+    std::chrono::milliseconds retry_interval{1000};
+    // Polled while waiting; returning true gives up with Error::Closed.
+    std::function<bool()> cancelled;
+};
+
+struct RendezvousResult {
+    Endpoint public_endpoint;  // this node's address as the server saw it
+    Endpoint peer;             // the other peer's address as the server saw it
+    PublicKey peer_key;        // pin it: ConnectOptions::expected_key
+    // When both sides should call connect (with hole_punch): the server's delay, counted from the introduction.
+    std::chrono::steady_clock::time_point start_at;
+};
+
 class Node {
 public:
     using PeerCallback = std::function<void(PeerHandle)>;
@@ -163,6 +181,13 @@ public:
 
     Result<Endpoint> discover_public_endpoint(const Endpoint& stun_server,
                                               std::chrono::milliseconds timeout = std::chrono::seconds(3));
+
+    // Registers this node's key in `room` on a zephyr_rendezvous server and blocks until a second key joins the room
+    // (or the timeout: Error::Timeout; a refusal from the server: Error::RendezvousRejected). Room names are 1 to 64
+    // printable ASCII characters without spaces. The registration is signed with the node's identity. Then connect to
+    // result.peer with hole_punch and expected_key = result.peer_key, at result.start_at.
+    Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room,
+                                        const RendezvousOptions& options = {});
 
     std::uint16_t port() const noexcept;
     const PublicKey& public_key() const noexcept;

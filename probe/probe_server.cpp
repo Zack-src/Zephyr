@@ -95,6 +95,8 @@ struct Options {
     std::string peer;
     std::string stun = probe::punch::kDefaultStun;
     std::string expect_key;
+    std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
+    std::string room;
 };
 
 void usage() {
@@ -116,6 +118,9 @@ void usage() {
                  "  --stun HOST:PORT    STUN server for the public address (default stun.l.google.com:19302,\n"
                  "                      'none' skips the lookup)\n"
                  "  --expect-key HEX    pin the peer's key in punch mode\n"
+                 "  --rendezvous HOST:PORT  hole punching through a zephyr_rendezvous server instead of pasting\n"
+                 "                      lines (needs --room; the peer's key comes from the server and is pinned)\n"
+                 "  --room NAME         room name agreed with the peer (1 to 64 characters, no spaces)\n"
                  "  --help              show this text\n";
 }
 
@@ -186,11 +191,28 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.expect_key = *value;
+        } else if (arg == "--rendezvous") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.rendezvous = *value;
+            options.punch = true;
+        } else if (arg == "--room") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.room = *value;
         } else {
             std::cerr << "unknown option: " << arg << "\n";
             usage();
             return false;
         }
+    }
+    if (options.rendezvous.empty() != options.room.empty()) {
+        std::cerr << "--rendezvous and --room go together\n";
+        return false;
+    }
+    if (!options.rendezvous.empty() && !options.peer.empty()) {
+        std::cerr << "--peer and --rendezvous are two ways to find the peer: pick one\n";
+        return false;
     }
     return true;
 }
@@ -323,19 +345,22 @@ public:
     }
 
 private:
-    // Prints this side's public address, takes the peer's, and connects to it while the peer connects to us.
+    // Learns the peer's address (from the rendezvous server, or the line printed by the peer) and connects to it while
+    // the peer connects to us.
     void punch() {
-        probe::punch::announce(*node_, options_.stun);
-        const auto peer = probe::punch::obtain_peer(options_.peer, options_.expect_key, [] { return g_stop != 0; });
+        const auto cancelled = [] { return g_stop != 0; };
+        std::optional<probe::punch::Peer> peer;
+        if (!options_.rendezvous.empty()) {
+            peer = probe::punch::rendezvous(*node_, options_.rendezvous, options_.room, options_.expect_key, cancelled);
+        } else {
+            probe::punch::announce(*node_, options_.stun);
+            peer = probe::punch::obtain_peer(options_.peer, options_.expect_key, cancelled);
+        }
         if (!peer) {
             g_stop = 1;
             return;
         }
-        zephyr::ConnectOptions connect;
-        connect.transport = Transport::Udp;
-        connect.hole_punch = true;
-        connect.expected_key = peer->key;
-        const auto handle = node_->connect(peer->endpoint, connect);
+        const auto handle = probe::punch::connect_punched(*node_, *peer);
         if (!handle) {
             std::cerr << "cannot connect to " << peer->endpoint.to_string() << ": "
                       << zephyr::to_string(handle.error()) << "\n";

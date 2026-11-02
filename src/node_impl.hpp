@@ -4,6 +4,7 @@
 #include <atomic>
 #include <bitset>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <future>
 #include <map>
@@ -505,6 +506,7 @@ public:
     void flush();
     std::size_t poll(std::size_t max_events);
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
+    Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
 
     std::uint16_t port() const noexcept { return port_; }
     const PublicKey& public_key() const noexcept { return identity_.public_key(); }
@@ -617,6 +619,7 @@ private:
     void read_udp(bool waited);
     void handle_datagram(Byte* data, std::size_t size, const Endpoint& from);
     void handle_stun(const Byte* data, std::size_t size);
+    void handle_rendezvous(const Byte* data, std::size_t size, const Endpoint& from);
     Result<void> send_udp(Peer& peer, const MessageSource& source, std::size_t original_size, bool compressed,
                           SendFlags flags, std::uint8_t channel);
     // Staging (B3), under mutex_.
@@ -720,6 +723,11 @@ private:
     std::vector<frames::Message> rx_messages_;
     std::vector<frames::Ack> rx_acks_;
     std::optional<StunPending> stun_;
+    // Node::rendezvous: the loop thread queues the server's datagrams here for the waiting caller.
+    std::mutex rendezvous_mutex_;
+    std::condition_variable rendezvous_cv_;
+    std::optional<Endpoint> rendezvous_server_;
+    std::deque<std::vector<Byte>> rendezvous_inbox_;
 
     AtomicStats stats_;
     bool udp_single_ = false;

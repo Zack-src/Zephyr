@@ -12,3 +12,7 @@ zephyr_apply_warnings(zephyr_netem)
 add_executable(zephyr_probe_server probe_server.cpp)
 target_link_libraries(zephyr_probe_server PRIVATE Zephyr::Zephyr)
 zephyr_apply_warnings(zephyr_probe_server)
+
+add_executable(zephyr_rendezvous rendezvous.cpp)
+target_link_libraries(zephyr_rendezvous PRIVATE Zephyr::Zephyr)
+zephyr_apply_warnings(zephyr_rendezvous)
