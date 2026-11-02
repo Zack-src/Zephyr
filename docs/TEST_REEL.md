@@ -64,6 +64,9 @@ UCRT fournie avec Windows 10/11). Rien d'autre à copier avec eux. Le projet se 
 CMake ; les pragmas `#pragma comment(lib, ...)` sont réservés à MSVC et les bibliothèques sont passées explicitement
 sous MinGW.
 
+La cible `probe` produit aussi `zephyr_netem` et `zephyr_rendezvous` (serveur de rendez-vous, voir plus bas ; seul :
+`make rendezvous` ou `--target zephyr_rendezvous`).
+
 Les binaires sont statiques vis-à-vis de Zephyr : copier `zephyr_probe_server` (ou `.exe`) sur la machine distante
 suffit, aucune bibliothèque n'est à installer.
 
@@ -122,8 +125,8 @@ New-NetFirewallRule -DisplayName "Zephyr probe UDP" -Direction Inbound -Protocol
 
 Un profil réseau classé « Public » filtre plus que « Privé » : vérifiez le profil actif si le port reste injoignable.
 
-Derrière un NAT, redirigez le port TCP **et** le port UDP vers la machine distante. Le test ne fait pas de hole
-punching : il suppose qu'un des deux côtés est joignable directement (ou qu'un tunnel/redirection existe). Si seule
+Derrière un NAT, redirigez le port TCP **et** le port UDP vers la machine distante. Sans `--punch` ni `--rendezvous`
+(voir plus bas), le test ne fait pas de hole punching : il suppose qu'un des deux côtés est joignable directement (ou qu'un tunnel/redirection existe). Si seule
 la moitié TCP fonctionne, `zephyr_probe --udp` échoue au handshake UDP tandis que `--tcp` passe : c'est le symptôme
 d'un port UDP filtré.
 
@@ -183,7 +186,69 @@ Quand ça échoue :
 | `STUN lookup failed` | UDP sortant vers `stun.l.google.com:19302` bloqué : essayer `--stun` avec un autre serveur. |
 | `timeout after 180000 ms: the peer did not start in time` | l'autre n'a pas collé la ligne à temps, ou une des lignes était fausse (IP, port ou clé recopiés de travers). |
 
-Le plan de la suite (serveur de rendez-vous sur un VPS, relais) est dans `docs/TODO_RENDEZVOUS.md`.
+Le mode manuel reste disponible ; le serveur de rendez-vous ci-dessous évite le copier-coller. Le plan de la suite
+(relais) est dans `docs/TODO_RENDEZVOUS.md`.
+
+### Hole punching avec un serveur de rendez-vous : `zephyr_rendezvous`
+
+Au lieu de s'échanger les lignes à la main, les deux PC s'inscrivent dans un même **salon** (un nom convenu à
+l'avance) sur un petit serveur public, `zephyr_rendezvous`. Le serveur répond à chacun avec l'adresse publique qu'il a
+vue (le travail de STUN, sans recherche STUN séparée) et, dès que le deuxième arrive, envoie à chacun l'adresse et la
+clé de l'autre avec une heure de départ commune (dans 500 ms). Les deux se connectent alors au même moment, comme en
+mode manuel. Il faut une machine avec une IP publique et **un port UDP ouvert** (un VPS à quelques euros suffit) :
+
+```
+:: sur le VPS (port UDP 9300 ouvert dans son pare-feu)
+zephyr_rendezvous --port 9300
+
+:: PC distant (ami)
+zephyr_probe_server.exe --rendezvous vps.example.org:9300 --room partie-du-soir --port 9000
+
+:: PC local (toi)
+zephyr_probe.exe --rendezvous vps.example.org:9300 --room partie-du-soir
+```
+
+Chaque côté affiche :
+
+```
+key: ea1de8a76bed35ea23990f5d0a563b86c27f1252f80228a6064238581c679421
+waiting in room 'partie-du-soir' on 198.51.100.10:9300 (local port 9000) for up to 180 s
+public address seen by the rendezvous server: 88.161.243.197:9000
+peer: 203.0.113.7:51234 0fc869d9c457d49dfece48a5904b0303cb07a52b5b697b6f760363a16f7abe83
+punching towards 203.0.113.7:51234, waiting for the peer (up to 180 s)
+```
+
+- Le premier arrivé attend jusqu'à 180 s ; il réinscrit le salon chaque seconde, ce qui garde aussi l'ouverture dans
+  sa box.
+- L'inscription part du socket de la session : l'adresse vue par le serveur est bien celle que la session utilisera.
+- La clé reçue du serveur est **épinglée** : la session est refusée si l'autre PC n'a pas cette clé. Le serveur ne voit
+  que des adresses et des clés publiques ; le contenu reste chiffré de bout en bout. Mais quiconque devine le nom du
+  salon peut s'y inscrire à la place de l'ami : choisir un nom peu devinable, ou ajouter `--expect-key CLÉ` (la clé
+  de l'ami, reçue par un autre canal) pour refuser tout autre arrivant (`someone else joined room`).
+- `--rendezvous` remplace `--punch`/`--peer`/`HOST:PORT` ; le reste des options est inchangé (`--scene`, `--port`...).
+
+Limites anti-abus du serveur (réglables, voir `zephyr_rendezvous --help`) : un salon qui n'est plus rafraîchi expire
+après 30 s (10 min au plus dans tous les cas), 10 000 salons en attente au plus et 4 par adresse IP, 10 datagrammes par
+seconde par IP (rafale de 20). Une inscription est signée par la clé inscrite et ne sert qu'une fois : rejouée (même
+plus tard, ou depuis une autre adresse), elle est refusée. Une fois les deux pairs présentés, le serveur oublie le
+salon. Toutes les 10 s il affiche un compteur (`rooms`, `introductions`, refus par motif).
+
+En local, pour essayer sans VPS :
+
+```
+zephyr_rendezvous --port 9300 --bind 127.0.0.1
+zephyr_probe_server.exe --bind 127.0.0.1 --port 9101 --rendezvous 127.0.0.1:9300 --room essai
+zephyr_probe.exe --rendezvous 127.0.0.1:9300 --room essai --quick
+```
+
+Quand ça échoue :
+
+| Message | Cause probable |
+| --- | --- |
+| `rendezvous failed: timeout (no peer joined the room, or the server cannot be reached ...)` | l'autre n'est pas venu dans les 180 s, nom de salon différent, ou port UDP du serveur filtré (VPS ou pare-feu local) |
+| `rendezvous failed: rejected by the rendezvous server` | serveur plein ou trop de salons ouverts depuis cette IP |
+| `someone else joined room` | la clé présente dans le salon n'est pas celle de `--expect-key` : changer de nom de salon |
+| `timeout ... the peer did not start in time, or a NAT blocks hole punching` | rendez-vous réussi mais perforation impossible : NAT symétrique ou CGNAT d'un côté (relais nécessaire) |
 
 ### Test « scène » : état de joueurs en continu (cas d'un FPS)
 
@@ -257,6 +322,8 @@ zephyr_probe_server [--port N] [--bind ADDR] [--name NAME]
 | `--seed HEX` | identité Ed25519 stable (64 caractères hexadécimaux), pour que la clé ne change pas d'un lancement à l'autre |
 | `--trust-key HEX` | n'accepte que ce pair (répétable), passe la sécurité en mode Strict |
 | `--quiet` | ne journalise que les erreurs |
+| `--punch` / `--peer ADDR [KEY]` / `--stun HOST:PORT` / `--expect-key HEX` | hole punching manuel (voir plus haut) |
+| `--rendezvous HOST:PORT --room NAME` | hole punching via `zephyr_rendezvous` (voir plus haut) |
 
 ### Testeur
 
@@ -283,6 +350,7 @@ zephyr_probe HOST:PORT [--tcp|--udp|--both] [--quick] [--duration MS] [--rtt N]
 | `--csv FILE` | ajoute une ligne par métrique au fichier CSV (en-tête créé au besoin) |
 | `--verbose` | affiche chaque flux au fil de l'eau |
 | `--punch` / `--stun HOST:PORT` / `--port N` | hole punching manuel (voir plus haut) |
+| `--rendezvous HOST:PORT --room NAME` | hole punching via `zephyr_rendezvous` ; la clé reçue est épinglée, `--expect-key` doit alors lui correspondre |
 | `--scene` | test de synchronisation d'état (UDP seul, sauf `--tcp`/`--both`) |
 | `--scene-rate HZ` / `--scene-players N` | cadence (60) et joueurs par message (24, 40 o chacun) |
 | `--scene-duration S` | durée en secondes (30 ; 10 avec `--quick`) |
@@ -398,7 +466,9 @@ démarrage et rappelée par `zephyr_probe` dans la ligne `hello`.
 ## Limites
 
 - IPv4 uniquement, comme la bibliothèque.
-- Pas de hole punching : une des deux machines doit être joignable.
+- Hole punching en UDP seulement (manuel ou via `zephyr_rendezvous`), sans relais : derrière un NAT symétrique ou un
+  CGNAT, une des deux machines doit être joignable. Le serveur de rendez-vous n'a été essayé qu'en local (loopback),
+  pas encore sur un VPS entre deux box.
 - UDP : 60 Kio maximum par message contrôlé (fragmentation), 1400 octets par paquet, pas de découverte du MTU.
 - La perte simulée ne s'applique qu'aux envois du client (phase `udp-loss`) ; elle ne modélise pas la perte sur le
   chemin retour.

@@ -1,6 +1,7 @@
 # TODO: connecting two peers behind home routers
 
-Status: **a manual stopgap exists; the rendezvous server and the relay are not started.**
+Status: **manual hole punching and the rendezvous server (F1) are done and tested on loopback; not yet tried on a VPS
+between two home routers. The relay (F2) is not started.**
 
 Goal: two PCs on different networks, with no router configuration, run the real-world test (`zephyr_probe` against
 `zephyr_probe_server`), and later any application built on Zephyr.
@@ -23,26 +24,65 @@ in `tests/test_node.cpp`). The new code is in `probe/punch.hpp`, `probe/probe_se
 
 Limits of the manual mode:
 
-- Two lines to carry by hand, and the two people have to be there at the same time.
+- Two lines to carry by hand, and the two people have to be there at the same time (the rendezvous server, section 1,
+  removes this).
 - A symmetric NAT or CGNAT (common on 4G/5G and some ISPs) cannot be punched. About 10 to 20 % of home connections.
 - UDP only. The probe's TCP phase and the simulated-loss phase (`udp-loss`, which needs a second node with
   `udp_loss_simulation`) are skipped in punch mode.
 - One peer at a time: the probe server accepts the session it punched towards.
 
-## 1. Rendezvous server on a VPS (roadmap F1)
+## 1. Rendezvous server on a VPS (roadmap F1): done, to be tried on a real VPS
 
-A small public program, `zephyr_rendezvous`, so that the two lines are exchanged by the machines.
+`zephyr_rendezvous` (`probe/rendezvous.cpp`) exchanges the two lines for the machines. Usage is in `docs/TEST_REEL.md`.
 
-- UDP, one port. A peer sends `register(room, key)`; the server answers with the address and port it saw (the same job
-  as STUN, no separate STUN lookup) and, once two peers share a room, sends each the other's address and key together
-  with a start time (server clock + a delay), so both `connect` at the same moment.
-- The probes take `--rendezvous HOST:PORT --room NAME` instead of pasting lines.
-- The server only sees addresses and public keys. The session stays end-to-end encrypted, and each side pins the
-  other's key from the rendezvous answer (or from a key given out of band, which is stronger).
-- Abuse limits: rooms expire, rate limit per source address, a cap on rooms, no state kept after the pair is introduced.
+What is done:
+
+- UDP, one port (9300 by default). A peer registers `(room, key)`; the server answers with the address and port it saw
+  (the job of STUN, no separate lookup) and, once a second key registers in the room, sends each the other's address
+  and key with a start delay (500 ms after the introduction, which each side counts from its own receipt; the
+  difference is the gap between the two one-way delays), then forgets the room.
+- Library: `zephyr::RendezvousServer` (protocol logic, no socket, injectable clock) and `zephyr::RendezvousService`
+  (the server on a socket and a thread) in `include/zephyr/rendezvous.hpp`; the client is `Node::rendezvous(server,
+  room, options)` in `node.hpp`. The registration leaves from the node's own UDP socket, so the address the server sees
+  is the NAT mapping the session uses. The wire format (`src/rendezvous_wire.hpp`) starts with `ZRV` + a version byte,
+  which is neither a Zephyr packet nor a STUN message, so the three share the socket.
+- The probes take `--rendezvous HOST:PORT --room NAME` (both `zephyr_probe` and `zephyr_probe_server`). The manual mode
+  (`--punch`, `--peer`) is unchanged. The key from the answer is pinned (`expected_key`); `--expect-key`, given out of
+  band, must match it, otherwise the probe stops (someone else took the room). If the peer's handshake completes before
+  the local `connect` (possible on loopback), the established session is used after checking its key.
+- The server only sees addresses and public keys. The session stays end-to-end encrypted.
+- Abuse limits:
+  - per source IP token bucket (10 datagrams/s, burst 20), checked before any parsing or cryptography;
+  - stateless cookie (keyed BLAKE2b of the source address and port, key, room and a 30 s period) that a source must
+    echo before any state exists: a spoofed source creates nothing, and the challenge (43 B) is smaller than the
+    registration (at least 135 B), so the server cannot amplify towards a spoofed address;
+  - registrations are signed (Ed25519) by the registered key with a fresh 16-byte nonce; a nonce is accepted once, and
+    the cookie binds it to the source address for at most two periods. A captured registration cannot be replayed
+    (later, or from another address), and nobody can register someone else's key;
+  - rooms expire 30 s after their last refresh (the waiting client refreshes every second) and 10 minutes after
+    creation in any case; at most 10 000 waiting rooms, 4 per source IP. A refusal is answered with a `Reject`, which
+    the client reports as `Error::RendezvousRejected`;
+  - nothing about the pair is kept after the introduction. Only the used nonces (random bytes) are remembered until
+    their cookie expires, to refuse replays.
+- Tests (`tests/test_rendezvous.cpp`): introduction of a pair and empty state afterwards, no amplification, replayed
+  registration (same address, after the introduction, from another address, after the cookie expired), forged
+  registration for someone else's key, room expiry (TTL and maximum lifetime), room caps and rate limit, two nodes
+  meeting on loopback and connecting with the pinned keys, a peer that never shows up (client timeout, then the room
+  expires on the server), cancellation and a refusal. The probes were run on loopback through the server
+  (`zephyr_probe --quick`: 15/15).
+
+Still to do:
+
+- Deploy on a VPS (public IP, one open UDP port) and run the probes between two home connections. Nothing in the tests
+  crosses a real NAT: a simulated NAT (netns, or a test NAT in the harness) is not written.
+- The introduction is sent twice and not again: if both copies are lost, the side that missed it keeps waiting while
+  the other punches towards it. Its node still accepts the peer's handshake (the probe server does), but a probe client
+  times out. A short-lived "already introduced" answer would fix it, at the cost of keeping the pair a few seconds.
+- The room name is the only shared secret: whoever guesses it first can take the peer's place (the pinned key then only
+  proves that the session reaches whoever registered). `--expect-key` closes it; signed invitations (F9) would too.
+- No symmetric-NAT warning in rendezvous mode (the manual mode compares two STUN servers). The server could answer from
+  a second port to detect it.
 - Same server can later introduce peers for the path-optimization work (`docs/TODO_PATH_OPTIMIZATION.md`, step 2).
-- Needs a VPS with a public IP and one open UDP port. Tests: two nodes behind a simulated NAT (netns or a test NAT
-  in the harness), a peer that never shows up, a replayed registration.
 
 ## 2. Relay fallback (roadmap F2)
 
