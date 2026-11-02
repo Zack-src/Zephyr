@@ -147,7 +147,7 @@ Risk: a large refactor. It should land after C, with the full test suite as the 
 - [x] **E3. Faster acknowledgments.** (done: 250 µs, immediate acks coalesced per receive batch; "one ack every 2 packets" not adopted, see below)
   - The ack delay goes down to about 0.25 ms, or one ack every 2 packets.
   - Send one ack per receive batch, not a synchronous `send_ack` for each packet.
-- [~] **E4. Precise timers.** (Linux done: microsecond `ppoll`, 1 µs timer slack, a timerfd armed by senders, O(1) deadlines per peer. Windows not done.)
+- [x] **E4. Precise timers.** (Linux: microsecond `ppoll`, 1 µs timer slack, a timerfd armed by senders, O(1) deadlines per peer. Windows: a high-resolution waitable timer next to the socket events, see "Windows: E4 and C2" below. No heap or timer wheel.)
   - A high-resolution waitable timer (`CreateWaitableTimerEx` with the `HIGH_RESOLUTION` flag) on Windows, timerfd on Linux.
   - A min-heap or timer wheel, instead of millisecond WSAPoll timeouts.
 - [x] **E5. Stop scanning the whole in-flight `std::map`** on every ack and in every `poll_timeout`. Use a ring indexed by sequence number, plus a heap of deadlines.
@@ -422,14 +422,14 @@ Not done for A8:
 
 - A **UDP receiver that loses a whole epoch** in a row cannot catch up (see the limitation above). Deriving up to a few epochs ahead on a valid tag would fix it, at the cost of letting forged packets buy a few extra key derivations.
 - **ARM64 hardware AES** (see A3 above).
-- **Windows**: the test relay in `tests/test_rekey.cpp` uses Winsock under `_WIN32`, but it was only compiled and run on Linux.
+- **Windows**: the test relay in `tests/test_rekey.cpp` uses Winsock under `_WIN32`, but it was only compiled and run on Linux. *Now built and run on Windows/MSVC, see "Windows: E4 and C2".*
 
 **Phase 1 progress, workstream E** (Linux, loopback, no wire change)
 
 - **E1 done.** `on_ack` marks a packet lost when it is 3 or more packets behind the largest acknowledged one, or behind it at all and older than `9/8 · max(srtt, latest_rtt)` (+50 µs). The "since last send" guard of `srtt·1.25 + 1 ms` is gone; a packet already resent waits for the time threshold again, so one ack cannot trigger it twice.
 - **E2 partly.** The timeout is now `srtt + max(4·rttvar, 1 ms) + ack delay` with the floor `reliable_min_rto` lowered from 5 ms to 1 ms (now a `std::chrono::microseconds`). Expired packets are still all resent; there is no dedicated tail probe or PING.
 - **E3 partly.** Ack delay 1 ms → 250 µs. Acks are still sent per received packet rather than once per receive batch (that comes with G3).
-- **E4 partly.** Timers are in microseconds: `net::poll` takes microseconds and uses `ppoll` on Linux. Windows still rounds up to the millisecond (`WSAPoll`); the high-resolution waitable timer is not done. No heap or timer wheel.
+- **E4 partly.** Timers are in microseconds: `net::poll` takes microseconds and uses `ppoll` on Linux. Windows used to round up to the millisecond (`WSAPoll`); it now uses a high-resolution waitable timer, see "Windows: E4 and C2". No heap or timer wheel.
 - **E5 not done.** The in-flight `std::map` is still scanned on every ack and every `poll_timeout`.
 
 Measured (`zephyr_bench --quick --filter scene-loss`, 100 objects @ 240 FPS, three runs after, one run before; p99 is bimodal so read the range):
@@ -597,7 +597,7 @@ Not done:
 
 - **C1.** `SendFlags::Queued` (or `NodeConfig::send_mode`): `send()` checks the peer, reserves budget, copies the message into a pooled buffer and pushes it on a queue; the network thread pops it and runs the same code as a direct send (compression, framing, sealing, syscalls, USO). The queue is a `std::deque` under a small mutex rather than a lock-free MPSC ring: the critical section is a pointer move, and `drain_mutex_` makes one thread at a time pop and process, which is what keeps the order. A lock-free ring is a possible later step if the mutex ever shows up in a profile. The loop drains at most 512 entries per pass and does not sleep while the queue is not empty.
 - **Order.** While anything is queued, a direct send is queued as well, so it cannot overtake an earlier queued message of the same thread. Once the queue is empty, direct sends are direct again.
-- **C2.** On Linux the wakeup is an `eventfd` (one `write(2)`, no socket pair, no loopback datagram), signalled only when the queue goes from empty to non-empty. Other platforms keep the loopback datagram. `NodeConfig::spin_before_sleep` (default 0, off) makes the loop poll with a zero timeout for that long before it sleeps. It is implemented and covered by a test, but not measured: it costs a core while idle, so it stays opt-in. IOCP on Windows is not done.
+- **C2.** On Linux the wakeup is an `eventfd` (one `write(2)`, no socket pair, no loopback datagram), signalled only when the queue goes from empty to non-empty. Other platforms keep the loopback datagram. `NodeConfig::spin_before_sleep` (default 0, off) makes the loop poll with a zero timeout for that long before it sleeps. It is implemented and covered by a test, but not measured: it costs a core while idle, so it stays opt-in. On Windows it is a manual-reset event waited on next to the sockets (see "Windows: E4 and C2"); an IOCP was not used.
 - **C3.** `SendMode::Inline` (default, unchanged behaviour), `Queued`, `Auto` (inline below `queue_threshold` = 1 KiB, queued above), plus per-message `Queued` and `Inline` flags. The default stays `Inline` rather than the plan's "inline below 1 KiB, queued above": switching to `Auto` adds a thread hop to every large message, which is a latency regression for applications that did not ask for it.
 - **C4.** `WouldBlock` comes from the queue budget (`max_queued_bytes`, 16 MiB) and is immediate. `MessageTooLarge`, `PeerNotFound` and `PeerNotReady` are also returned at once. Errors found later by the network thread (peer gone, UDP backlog full) arrive as `on_error` events with the peer's endpoint.
 
@@ -678,6 +678,26 @@ Locking model after D (also in `src/node_impl.hpp`): as after phase 0, plus `pee
 4. Phase 1 is applied except rekeying (A8), A5–A7 and the Windows part of E4; the p99 under 1% loss is now about 0.25 ms on Linux loopback.
 
 Note: `bench/compare/` and `bench/results/` match the `bench/*/` rule of `.gitignore`. The `--ccd` option of `zephyr_compare` (`bench/compare/main.cpp`) and the raw phase 0 CSVs therefore exist only on this machine and are not in the repository.
+
+### Windows: E4 and C2
+
+Windows 11 / MSVC, loopback, `zephyr_bench --quick --ccd 0`, before = commit de991f7.
+
+- **E4.** `net::poll(fds, count, timeout_us, wake, high_resolution)` (Windows overload in `src/platform/net.cpp`) first runs `WSAPoll` with a zero timeout; only when nothing is ready and the timeout is above zero does it select `FD_READ|FD_ACCEPT|FD_WRITE|FD_CONNECT|FD_CLOSE` on a per-thread event with `WSAEventSelect`, arm a per-thread `CreateWaitableTimerEx(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` timer and `WaitForMultipleObjects` on socket event, wake event and timer, then `WSAPoll` again (zero timeout) to fill `revents`. The timer is used when `NodeConfig::high_resolution_timers` is on (default); without it, or before Windows 10 1803, the wait is `WaitForMultipleObjects` with a millisecond timeout (rounded up as before). Sockets stay selected after a wait, since selecting again at the next wait re-arms them (cancelling cost one system call per socket per sleep and made latency worse: scene `tcp/1obj@240` p50 32-39 us before, 71 us with cancelling, 44 us without). Linux code paths are untouched.
+- **C2.** The loopback wake socket is gone on Windows: `NodeImpl::wake()` is `SetEvent` on a manual-reset event waited on by `net::poll`; `drain_wake()` is `ResetEvent`, under the same `wake_mutex_` as `wake()`, so the lost-wake rule of the K1 pitfall still holds. This is an event, not an IOCP: the loop already waits on sockets with `WSAPoll`/events, so a completion port would only add a second queue to wait on. Slot 0 of the poll array is kept (a `events = 0` entry on the UDP socket) so the indices of `run()` do not change.
+- **No heap or timer wheel**, as on Linux.
+
+Measured (single `--quick` runs, same machine, noisy; before = 2 runs, after = 2 runs, with the final build re-run on `rtt`, `scene` and `scene-loss` only):
+
+| Metric (`scene-loss`, 100 objects @ 240 FPS) | Before | After |
+|---|---|---|
+| `udp-rel`, 1% loss, latency p99 | 1.02 - 1.10 ms | 0.10 - 0.54 ms (3 runs) |
+| `udp-rel`, 5% loss, latency p99 | 1.57 - 2.01 ms | 0.91 - 0.99 ms |
+| `udp-rel`, 1% / 5% loss, latency p50 | 16 - 25 us | 21 - 32 us |
+
+Round trips (`rtt`, 40 B, p50): before 20 - 46 us (udp/app 21 - 36), after 24 - 28 us (udp/app 28); throughput lines moved within the run-to-run noise (tcp/1200 727k - 1114k msg/s after against 1025k - 1046k before). Windows scheduling noise is large, so read the loss p99 as the signal: it halves, as predicted for E4 on Linux. The pre-change rounding to a whole millisecond made every sleep end on a millisecond boundary, which the 250 us ack delay and the 1 ms PTO floor could not use.
+
+Tests: 91 of 91 pass on MSVC Release, including the relay tests of `tests/test_rekey.cpp` (the Winsock `UdpRelay`, `udp_rekey_under_loss_and_reordering_keeps_reliable_messages_in_order`, the replay/forgery tests), which now compile and run on Windows. The final build (without the per-wait cancel) ran the suite once, 91 of 91; the stress runs below were on the build that still cancelled. Known flake, **not caused by this change**: `small_reliable_messages_are_packed_and_stay_ordered_under_loss` and `udp_rekey_under_loss_...` occasionally miss their 60 s wait when the machine is loaded (4 parallel loops of both tests: 4 failures in 480 runs on the old `WSAPoll` code, 0 in 480 on the new code). Cause not investigated; the wait is reliable-UDP recovery under 50% simulated loss with a doubling timeout.
 
 ### F1 progress: congestion window
 
