@@ -242,6 +242,15 @@ Result<void> NodeImpl::start() {
         if (timer_fd < 0) return Error::SocketFailure;
         timer_socket_ = net::Socket(timer_fd);
         loop_wake_at_ = {};
+#elif defined(_WIN32)
+        // A manual-reset event, signalled with SetEvent and waited on next to the sockets: no loopback datagram.
+        {
+            std::lock_guard wake_lock(wake_mutex_);
+            net::close_wake_event(wake_event_);
+            wake_event_ = net::create_wake_event();
+            if (!wake_event_) return Error::SocketFailure;
+            wake_pending_ = false;
+        }
 #else
         auto wake = net::open_udp();
         if (!wake) return wake.error();
@@ -280,6 +289,10 @@ void NodeImpl::stop() {
 
 void NodeImpl::wake() {
     std::lock_guard lock(wake_mutex_);
+#ifdef _WIN32
+    if (!wake_event_ || wake_pending_.exchange(true)) return;
+    net::signal_wake_event(wake_event_);
+#else
     if (!wake_socket_.valid() || wake_pending_.exchange(true)) return;
 #ifdef __linux__
     const std::uint64_t one = 1;
@@ -287,6 +300,7 @@ void NodeImpl::wake() {
 #else
     const Byte byte = 0;
     net::send_to(wake_socket_, &byte, 1, wake_endpoint_);
+#endif
 #endif
 }
 
@@ -298,6 +312,8 @@ void NodeImpl::drain_wake() {
 #ifdef __linux__
     std::uint64_t counter = 0;
     [[maybe_unused]] const auto bytes = ::read(wake_socket_.get(), &counter, sizeof(counter));
+#elif defined(_WIN32)
+    net::reset_wake_event(wake_event_);
 #else
     std::array<Byte, 64> sink{};
     Endpoint from;
@@ -447,7 +463,12 @@ void NodeImpl::run() {
             std::lock_guard lock(mutex_);
             fds.clear();
             owners.clear();
+#ifdef _WIN32
+            // Slot 0 stays so the indices match; the wake event is waited on by net::poll, not polled.
+            fds.push_back(net::make_poll(udp_, 0));
+#else
             fds.push_back(net::make_poll(wake_socket_, POLLIN));
+#endif
             fds.push_back(net::make_poll(listener_, POLLIN));
             fds.push_back(net::make_poll(udp_, POLLIN));
 #ifdef __linux__
@@ -483,11 +504,19 @@ void NodeImpl::run() {
         }
 
         const auto polled = Clock::now();
+#ifdef _WIN32
+        net::poll(fds.data(), fds.size(), timeout, wake_event_, config_.high_resolution_timers);
+#else
         net::poll(fds.data(), fds.size(), timeout);
+#endif
         const bool waited = timeout > 0 && Clock::now() - polled >= kPollWaited;
         if (!running_) break;
 
+#ifdef _WIN32
+        if (wake_pending_.load(std::memory_order_relaxed)) drain_wake();
+#else
         if (fds[0].revents & POLLIN) drain_wake();
+#endif
 #ifdef __linux__
         if (fds[3].revents & POLLIN) {
             std::uint64_t expirations = 0;
@@ -571,6 +600,10 @@ void NodeImpl::shutdown() {
     {
         std::lock_guard wake_lock(wake_mutex_);
         wake_socket_.reset();
+#ifdef _WIN32
+        net::close_wake_event(wake_event_);
+        wake_event_ = nullptr;
+#endif
     }
     running_ = false;
 }

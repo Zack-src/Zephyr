@@ -685,6 +685,9 @@ private:
     net::Socket udp_;
     net::Socket wake_socket_;
     Endpoint wake_endpoint_;
+#ifdef _WIN32
+    net::WakeEvent wake_event_ = nullptr;  // Windows: replaces the loopback wake socket (under wake_mutex_)
+#endif
     // Linux: a timerfd in the loop's poll set, armed by senders whose new deadline is earlier than loop_wake_at_, the
     // time the loop planned to wake up (both under mutex_). Elsewhere such a sender wakes the loop instead.
     net::Socket timer_socket_;

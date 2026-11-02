@@ -106,4 +106,20 @@ private:
 int poll(PollFd* fds, std::size_t count, int timeout_us);
 PollFd make_poll(const Socket& socket, short events);
 
+#ifdef _WIN32
+// Windows only. A wake event is a manual-reset event handle that another thread signals to end a wait (the
+// replacement for the loopback wake datagram); it is passed to the overload of poll() below.
+using WakeEvent = void*;
+WakeEvent create_wake_event();
+void signal_wake_event(WakeEvent event);
+void reset_wake_event(WakeEvent event);
+void close_wake_event(WakeEvent event);
+
+// Like poll() above, but a wait longer than zero blocks on the sockets' events, `wake` (may be null) and, when
+// `high_resolution` is set, a high-resolution waitable timer (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, about 0.5 ms
+// instead of WSAPoll's rounding up to a whole millisecond). Returns the WSAPoll result of a final zero-timeout poll,
+// so revents are filled in; 0 also when only `wake` fired.
+int poll(PollFd* fds, std::size_t count, int timeout_us, WakeEvent wake, bool high_resolution);
+#endif
+
 }  // namespace zephyr::net

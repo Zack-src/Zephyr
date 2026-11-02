@@ -364,6 +364,88 @@ int poll(PollFd* fds, std::size_t count, int timeout_us) {
 #endif
 }
 
+#ifdef _WIN32
+WakeEvent create_wake_event() { return ::CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+void signal_wake_event(WakeEvent event) { ::SetEvent(event); }
+void reset_wake_event(WakeEvent event) { ::ResetEvent(event); }
+void close_wake_event(WakeEvent event) {
+    if (event) ::CloseHandle(event);
+}
+
+namespace {
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// One event and one timer per waiting thread, created on first use.
+struct WaitHandles {
+    HANDLE sockets = nullptr;
+    HANDLE timer = nullptr;
+    bool timer_high_resolution = false;
+
+    WaitHandles() {
+        sockets = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        timer = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_ALL_ACCESS);
+        timer_high_resolution = timer != nullptr;
+        if (!timer) timer = ::CreateWaitableTimerW(nullptr, TRUE, nullptr);  // before Windows 10 1803
+    }
+    ~WaitHandles() {
+        if (sockets) ::CloseHandle(sockets);
+        if (timer) ::CloseHandle(timer);
+    }
+    WaitHandles(const WaitHandles&) = delete;
+    WaitHandles& operator=(const WaitHandles&) = delete;
+};
+
+}  // namespace
+
+int poll(PollFd* fds, std::size_t count, int timeout_us, WakeEvent wake, bool high_resolution) {
+    // Something already ready (the common case under load) costs one WSAPoll and no event set-up.
+    const int ready = ::WSAPoll(fds, static_cast<ULONG>(count), 0);
+    if (ready != 0 || timeout_us <= 0) return ready;
+    if (wake && ::WaitForSingleObject(wake, 0) == WAIT_OBJECT_0) return 0;
+
+    thread_local WaitHandles handles;
+    if (!handles.sockets) return ::WSAPoll(fds, static_cast<ULONG>(count), (timeout_us + 999) / 1000);
+
+    ::ResetEvent(handles.sockets);
+    for (std::size_t i = 0; i < count; ++i) {
+        long mask = 0;
+        if (fds[i].events & POLLIN) mask |= FD_READ | FD_ACCEPT | FD_CLOSE;
+        if (fds[i].events & POLLOUT) mask |= FD_WRITE | FD_CONNECT | FD_CLOSE;
+        // Enabling the events signals at once for data already there, so nothing is missed between the poll above
+        // and the wait below.
+        if (mask != 0) ::WSAEventSelect(fds[i].fd, handles.sockets, mask);
+    }
+
+    HANDLE objects[3];
+    DWORD n = 0;
+    objects[n++] = handles.sockets;
+    if (wake) objects[n++] = wake;
+    DWORD milliseconds = INFINITE;
+    const bool use_timer = high_resolution && handles.timer_high_resolution;
+    if (use_timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(timeout_us) * 10;  // 100 ns units, negative = relative
+        if (::SetWaitableTimer(handles.timer, &due, 0, nullptr, nullptr, FALSE)) {
+            objects[n++] = handles.timer;
+        } else {
+            milliseconds = static_cast<DWORD>((timeout_us + 999) / 1000);
+        }
+    } else {
+        milliseconds = static_cast<DWORD>((timeout_us + 999) / 1000);
+    }
+    ::WaitForMultipleObjects(n, objects, FALSE, milliseconds);
+
+    if (use_timer) ::CancelWaitableTimer(handles.timer);
+    // The sockets stay selected on the event: selecting again at the next wait re-arms them, so cancelling here would
+    // only cost one system call per socket per sleep. The event is reset before each wait.
+    return ::WSAPoll(fds, static_cast<ULONG>(count), 0);
+}
+#endif
+
 PollFd make_poll(const Socket& socket, short events) {
     PollFd fd{};
     fd.fd = socket.get();
