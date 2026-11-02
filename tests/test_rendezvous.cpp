@@ -1,0 +1,427 @@
+// Rendezvous server and Node::rendezvous (roadmap F1).
+
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <optional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rendezvous_wire.hpp"
+#include "test.hpp"
+#include "zephyr/rendezvous.hpp"
+#include "zephyr/zephyr.hpp"
+
+using namespace zephyr;
+namespace wire = zephyr::rendezvous_wire;
+using namespace std::chrono_literals;
+
+namespace {
+
+using ServerClock = RendezvousServer::Clock;
+
+Endpoint address(Byte last, std::uint16_t port) {
+    Endpoint endpoint;
+    endpoint.address = {203, 0, 113, last};
+    endpoint.port = port;
+    return endpoint;
+}
+
+std::optional<wire::Type> type_of(const RendezvousDatagram& datagram) {
+    wire::Reader in(datagram.data.data(), datagram.data.size());
+    return in.header();
+}
+
+wire::Cookie cookie_of(const RendezvousDatagram& challenge) {
+    wire::Reader in(challenge.data.data(), challenge.data.size());
+    wire::Nonce nonce{};
+    wire::Cookie cookie{};
+    (void)in.header();
+    ZCHECK(in.bytes(nonce) && in.bytes(cookie));
+    return cookie;
+}
+
+struct Introduction {
+    Endpoint peer;
+    PublicKey key{};
+    std::uint32_t delay_ms = 0;
+};
+
+Introduction introduction_of(const RendezvousDatagram& datagram) {
+    wire::Reader in(datagram.data.data(), datagram.data.size());
+    ZCHECK(in.header() == wire::Type::Introduce);
+    wire::Nonce nonce{};
+    Introduction out;
+    ZCHECK(in.bytes(nonce) && in.endpoint(out.peer) && in.bytes(out.key) && in.u32(out.delay_ms) && in.done());
+    return out;
+}
+
+std::vector<RendezvousDatagram> feed(RendezvousServer& server, const std::vector<Byte>& packet, const Endpoint& from,
+                                     ServerClock::time_point now) {
+    std::vector<RendezvousDatagram> out;
+    server.handle(BufferView(packet.data(), packet.size()), from, now, out);
+    return out;
+}
+
+wire::Nonce fresh_nonce() {
+    wire::Nonce nonce{};
+    random_bytes(nonce);
+    return nonce;
+}
+
+// Runs the challenge round trip and returns the accepted registration (and the server's answer to it in `answer`).
+std::vector<Byte> register_in(RendezvousServer& server, const Identity& identity, const std::string& room,
+                              const Endpoint& from, ServerClock::time_point now,
+                              std::vector<RendezvousDatagram>& answer) {
+    const auto first = feed(server, wire::encode_register(identity, fresh_nonce(), wire::Cookie{}, room), from, now);
+    ZCHECK_EQ(first.size(), 1u);
+    ZCHECK(type_of(first[0]) == wire::Type::Challenge);
+    ZCHECK(first[0].to == from);
+    auto packet = wire::encode_register(identity, fresh_nonce(), cookie_of(first[0]), room);
+    answer = feed(server, packet, from, now);
+    return packet;
+}
+
+Endpoint loopback(std::uint16_t port) {
+    Endpoint endpoint;
+    endpoint.address = {127, 0, 0, 1};
+    endpoint.port = port;
+    return endpoint;
+}
+
+NodeConfig local_config() {
+    NodeConfig config;
+    config.bind_address = "127.0.0.1";
+    return config;
+}
+
+}  // namespace
+
+ZTEST(rendezvous_server_introduces_a_pair_then_forgets_it) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    const Endpoint at_alice = address(1, 40001);
+    const Endpoint at_bob = address(2, 50002);
+
+    std::vector<RendezvousDatagram> answer;
+    (void)register_in(server, alice, "game-42", at_alice, t0, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    ZCHECK_EQ(server.rooms(), 1u);
+
+    (void)register_in(server, bob, "game-42", at_bob, t0 + 200ms, answer);
+    // Two copies of the introduction for each side.
+    ZCHECK_EQ(answer.size(), 4u);
+    std::size_t to_alice = 0;
+    std::size_t to_bob = 0;
+    for (const auto& datagram : answer) {
+        const Introduction intro = introduction_of(datagram);
+        ZCHECK_EQ(intro.delay_ms, 500u);
+        if (datagram.to == at_alice) {
+            ++to_alice;
+            ZCHECK(intro.peer == at_bob);
+            ZCHECK(intro.key == bob.public_key());
+        } else {
+            ZCHECK(datagram.to == at_bob);
+            ++to_bob;
+            ZCHECK(intro.peer == at_alice);
+            ZCHECK(intro.key == alice.public_key());
+        }
+    }
+    ZCHECK_EQ(to_alice, 2u);
+    ZCHECK_EQ(to_bob, 2u);
+    ZCHECK_EQ(server.rooms(), 0u);
+    ZCHECK_EQ(server.stats().introductions, 1u);
+
+    // Nothing is left once the nonces' cookies and the rate-limit buckets have run out.
+    server.expire(t0 + 2min);
+    ZCHECK_EQ(server.state_entries(), 0u);
+}
+
+ZTEST(rendezvous_server_answers_unverified_sources_with_a_smaller_challenge_only) {
+    RendezvousServer server;
+    const Identity alice;
+    const auto request = wire::encode_register(alice, fresh_nonce(), wire::Cookie{}, "room");
+    const auto out = feed(server, request, address(1, 1000), ServerClock::now());
+    ZCHECK_EQ(out.size(), 1u);
+    ZCHECK(type_of(out[0]) == wire::Type::Challenge);
+    ZCHECK(out[0].data.size() < request.size());  // no amplification towards a spoofed source
+    ZCHECK_EQ(server.rooms(), 0u);
+    ZCHECK_EQ(server.stats().challenges, 1u);
+
+    // Garbage and other message types are dropped without an answer.
+    ZCHECK(feed(server, std::vector<Byte>{'Z', 'R', 'V', 1, 3, 0, 0}, address(1, 1000), ServerClock::now()).empty());
+    ZCHECK(feed(server, std::vector<Byte>(40, 0x55), address(1, 1000), ServerClock::now()).empty());
+    ZCHECK_EQ(server.stats().malformed, 2u);
+}
+
+ZTEST(rendezvous_server_refuses_replayed_registrations) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    const Endpoint at_alice = address(1, 40001);
+    const Endpoint at_bob = address(2, 50002);
+
+    std::vector<RendezvousDatagram> answer;
+    const auto alice_packet = register_in(server, alice, "lobby", at_alice, t0, answer);
+    // The same datagram again (duplicated or replayed on the path): not a new registration.
+    ZCHECK(feed(server, alice_packet, at_alice, t0 + 10ms).empty());
+    ZCHECK_EQ(server.stats().replays, 1u);
+    ZCHECK_EQ(server.stats().refreshed, 0u);
+
+    (void)register_in(server, bob, "lobby", at_bob, t0 + 20ms, answer);
+    ZCHECK_EQ(server.stats().introductions, 1u);
+    ZCHECK_EQ(server.rooms(), 0u);
+
+    // Replayed after the introduction, from the same address: refused, no room comes back.
+    ZCHECK(feed(server, alice_packet, at_alice, t0 + 1s).empty());
+    ZCHECK_EQ(server.rooms(), 0u);
+    ZCHECK_EQ(server.stats().replays, 2u);
+
+    // Replayed from another address (an attacker who captured it): the cookie is bound to the address.
+    const auto from_elsewhere = feed(server, alice_packet, address(66, 6666), t0 + 1s);
+    ZCHECK_EQ(from_elsewhere.size(), 1u);
+    ZCHECK(type_of(from_elsewhere[0]) == wire::Type::Challenge);
+    ZCHECK_EQ(server.rooms(), 0u);
+
+    // Replayed once the cookie has expired (two periods): only a challenge, which the replayer cannot sign for.
+    const auto late = feed(server, alice_packet, at_alice, t0 + 2min);
+    ZCHECK_EQ(late.size(), 1u);
+    ZCHECK(type_of(late[0]) == wire::Type::Challenge);
+    ZCHECK_EQ(server.rooms(), 0u);
+}
+
+ZTEST(rendezvous_server_refuses_a_registration_for_someone_elses_key) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity mallory;
+    const Identity victim;
+    const Endpoint at_mallory = address(9, 9999);
+
+    // Mallory claims the victim's key but can only sign with her own.
+    const auto forge = [&](const wire::Cookie& cookie) {
+        auto packet = wire::encode_register(mallory, fresh_nonce(), cookie, "victim-room");
+        std::copy(victim.public_key().begin(), victim.public_key().end(), packet.begin() + 5 + 16 + 16);
+        return packet;
+    };
+    const auto challenge = feed(server, forge(wire::Cookie{}), at_mallory, t0);
+    ZCHECK_EQ(challenge.size(), 1u);
+    ZCHECK(feed(server, forge(cookie_of(challenge[0])), at_mallory, t0).empty());
+    ZCHECK_EQ(server.stats().bad_signature, 1u);
+    ZCHECK_EQ(server.rooms(), 0u);
+}
+
+ZTEST(rendezvous_server_expires_rooms) {
+    RendezvousConfig config;
+    config.room_ttl = 5s;
+    config.room_max_lifetime = 20s;
+    RendezvousServer server(config);
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+
+    std::vector<RendezvousDatagram> answer;
+    (void)register_in(server, alice, "slow", address(1, 1), t0, answer);
+    ZCHECK_EQ(server.rooms(), 1u);
+    server.expire(t0 + 4s);
+    ZCHECK_EQ(server.rooms(), 1u);
+    server.expire(t0 + 6s);
+    ZCHECK_EQ(server.rooms(), 0u);
+    ZCHECK_EQ(server.stats().rooms_expired, 1u);
+
+    // Bob comes too late: he opens a new room instead of being introduced to a peer that left.
+    (void)register_in(server, bob, "slow", address(2, 2), t0 + 7s, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    ZCHECK_EQ(server.stats().introductions, 0u);
+
+    // Refreshing keeps a room, but not past its maximum lifetime.
+    for (int second = 8; second <= 26; second += 2) {
+        (void)register_in(server, bob, "slow", address(2, 2), t0 + std::chrono::seconds(second), answer);
+    }
+    server.expire(t0 + 26s);
+    ZCHECK_EQ(server.rooms(), 1u);
+    server.expire(t0 + 28s);
+    ZCHECK_EQ(server.rooms(), 0u);
+}
+
+ZTEST(rendezvous_server_caps_rooms_and_rate) {
+    RendezvousConfig config;
+    config.max_rooms = 3;
+    config.max_rooms_per_source = 2;
+    config.rate_per_second = 1.0;
+    config.burst = 100.0;
+    RendezvousServer server(config);
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+
+    std::vector<RendezvousDatagram> answer;
+    (void)register_in(server, alice, "a", address(1, 1), t0, answer);
+    (void)register_in(server, alice, "b", address(1, 2), t0, answer);
+    (void)register_in(server, alice, "c", address(1, 3), t0, answer);  // same IP, third room
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Reject);
+    ZCHECK_EQ(server.rooms(), 2u);
+    (void)register_in(server, alice, "c", address(2, 1), t0, answer);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    (void)register_in(server, alice, "d", address(3, 1), t0, answer);  // fourth room in total
+    ZCHECK(type_of(answer[0]) == wire::Type::Reject);
+    ZCHECK_EQ(server.rooms(), 3u);
+    ZCHECK_EQ(server.stats().rejected, 2u);
+
+    // Rate limit per source IP: a burst of 100, then one datagram per second.
+    RendezvousConfig strict;
+    strict.rate_per_second = 1.0;
+    strict.burst = 5.0;
+    RendezvousServer limited(strict);
+    const auto request = wire::encode_register(alice, fresh_nonce(), wire::Cookie{}, "x");
+    std::size_t answered = 0;
+    for (int i = 0; i < 10; ++i) answered += feed(limited, request, address(7, static_cast<std::uint16_t>(i)), t0).size();
+    ZCHECK_EQ(answered, 5u);
+    ZCHECK_EQ(limited.stats().rate_limited, 5u);
+    ZCHECK_EQ(feed(limited, request, address(8, 1), t0).size(), 1u);         // another IP is not affected
+    ZCHECK_EQ(feed(limited, request, address(7, 1), t0 + 1100ms).size(), 1u);  // refilled
+}
+
+ZTEST(rendezvous_loopback_nodes_meet_and_connect) {
+    RendezvousService service;
+    ZCHECK(service.start(0, "127.0.0.1"));
+    const Endpoint server = loopback(service.port());
+
+    Node left(local_config());
+    Node right(local_config());
+    std::mutex mutex;
+    std::vector<std::pair<int, std::vector<Byte>>> received;
+    int connected = 0;
+    for (int side = 0; side < 2; ++side) {
+        Node& node = side == 0 ? left : right;
+        node.on_peer_connected([&](PeerHandle) {
+            std::lock_guard lock(mutex);
+            ++connected;
+        });
+        node.on_message([&, side](PeerHandle, std::span<const Byte> data, MessageInfo) {
+            std::lock_guard lock(mutex);
+            received.emplace_back(side, std::vector<Byte>(data.begin(), data.end()));
+        });
+    }
+    ZCHECK(left.start());
+    ZCHECK(right.start());
+
+    RendezvousOptions options;
+    options.timeout = 10s;
+    auto other = std::async(std::launch::async, [&] { return right.rendezvous(server, "loopback-room", options); });
+    std::this_thread::sleep_for(100ms);  // right waits in the room first
+    const auto mine = left.rendezvous(server, "loopback-room", options);
+    const auto theirs = other.get();
+    ZCHECK(mine);
+    ZCHECK(theirs);
+    ZCHECK(mine->public_endpoint == loopback(left.port()));
+    ZCHECK(theirs->public_endpoint == loopback(right.port()));
+    ZCHECK(mine->peer == loopback(right.port()));
+    ZCHECK(theirs->peer == loopback(left.port()));
+    ZCHECK(mine->peer_key == right.public_key());
+    ZCHECK(theirs->peer_key == left.public_key());
+    const auto apart = mine->start_at > theirs->start_at ? mine->start_at - theirs->start_at
+                                                         : theirs->start_at - mine->start_at;
+    ZCHECK(apart < 200ms);
+    ZCHECK_EQ(service.rooms(), 0u);
+    ZCHECK_EQ(service.stats().introductions, 1u);
+
+    // Both connect at the agreed time, each pinning the key the server gave.
+    const auto connect = [](Node& node, const RendezvousResult& result) {
+        std::this_thread::sleep_until(result.start_at);
+        ConnectOptions connect_options;
+        connect_options.transport = Transport::Udp;
+        connect_options.hole_punch = true;
+        connect_options.expected_key = result.peer_key;
+        const auto handle = node.connect(result.peer, connect_options);
+        return handle.has_value() || handle.error() == Error::AlreadyConnected;
+    };
+    auto right_connects = std::async(std::launch::async, [&] { return connect(right, *theirs); });
+    ZCHECK(connect(left, *mine));
+    ZCHECK(right_connects.get());
+    ZCHECK(ztest::wait_until([&] { return left.peers().size() == 1 && right.peers().size() == 1; }));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(mutex);
+        return connected == 2;
+    }));
+    const auto peer = left.peers().front();
+    ZCHECK(left.peer_identity(peer).value() == right.public_key());
+    const std::vector<Byte> hello = {'h', 'i'};
+    ZCHECK(left.send_to(peer, hello, SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(mutex);
+        return received.size() == 1;
+    }));
+    {
+        std::lock_guard lock(mutex);
+        ZCHECK_EQ(received[0].first, 1);
+        ZCHECK(received[0].second == hello);
+    }
+    left.stop();
+    right.stop();
+}
+
+ZTEST(rendezvous_peer_never_shows_up) {
+    RendezvousConfig config;
+    config.room_ttl = 300ms;
+    RendezvousService service(config);
+    ZCHECK(service.start(0, "127.0.0.1"));
+
+    Node lonely(local_config());
+    ZCHECK(lonely.start());
+    RendezvousOptions options;
+    options.timeout = 1200ms;
+    options.retry_interval = 200ms;
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = lonely.rendezvous(loopback(service.port()), "nobody-comes", options);
+    const auto waited = std::chrono::steady_clock::now() - started;
+    ZCHECK(!result);
+    ZCHECK(result.error() == Error::Timeout);
+    ZCHECK(waited >= 1100ms && waited < 3s);
+    ZCHECK(service.stats().registered == 1u);
+    ZCHECK(service.stats().refreshed >= 2u);  // the room is kept alive while the node waits
+
+    // It stops refreshing; the room expires on the server (swept on the server's idle poll).
+    ZCHECK(ztest::wait_until([&] { return service.rooms() == 0; }, 3s));
+    ZCHECK_EQ(service.stats().rooms_expired, 1u);
+
+    // Cancellation, invalid rooms, a second concurrent call, a stopped node.
+    options.timeout = 10s;
+    options.cancelled = [] { return true; };
+    ZCHECK(lonely.rendezvous(loopback(service.port()), "x", options).error() == Error::Closed);
+    ZCHECK(lonely.rendezvous(loopback(service.port()), "", {}).error() == Error::InvalidArgument);
+    ZCHECK(lonely.rendezvous(loopback(service.port()), "has space", {}).error() == Error::InvalidArgument);
+    ZCHECK(lonely.rendezvous(loopback(service.port()), std::string(65, 'r'), {}).error() == Error::InvalidArgument);
+    lonely.stop();
+    ZCHECK(lonely.rendezvous(loopback(service.port()), "x", {}).error() == Error::NotRunning);
+}
+
+ZTEST(rendezvous_node_reports_a_rejection) {
+    RendezvousConfig config;
+    config.max_rooms = 1;
+    RendezvousService service(config);
+    ZCHECK(service.start(0, "127.0.0.1"));
+    Node first(local_config());
+    Node second(local_config());
+    ZCHECK(first.start());
+    ZCHECK(second.start());
+
+    RendezvousOptions options;
+    options.timeout = 5s;
+    options.retry_interval = 500ms;
+    std::atomic<bool> give_up{false};
+    options.cancelled = [&] { return give_up.load(); };
+    auto waiting = std::async(std::launch::async, [&] { return first.rendezvous(loopback(service.port()), "one", options); });
+    ZCHECK(ztest::wait_until([&] { return service.rooms() == 1; }));
+    RendezvousOptions quick;
+    quick.timeout = 5s;
+    ZCHECK(second.rendezvous(loopback(service.port()), "two", quick).error() == Error::RendezvousRejected);
+    give_up = true;
+    ZCHECK(waiting.get().error() == Error::Closed);
+}
