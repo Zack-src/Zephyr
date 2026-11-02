@@ -25,8 +25,7 @@ Limits of the manual mode:
 
 - Two lines to carry by hand, and the two people have to be there at the same time.
 - A symmetric NAT or CGNAT (common on 4G/5G and some ISPs) cannot be punched. About 10 to 20 % of home connections.
-- UDP only. The probe's TCP phase and the simulated-loss phase (`udp-loss`, which needs a second node with
-  `udp_loss_simulation`) are skipped in punch mode.
+- UDP only. The probe's TCP phase is skipped in punch mode (the simulated-loss phase runs on the punched session).
 - One peer at a time: the probe server accepts the session it punched towards.
 
 ## 1. Rendezvous server on a VPS (roadmap F1)
@@ -69,8 +68,11 @@ continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (se
   fragments (more than ~1 350 B: one lost fragment drops the whole update; keep an update under one packet or split it
   by area of interest).
 - Delta compression of positions (send only what changed, with a periodic full snapshot) to cut the bytes, not the latency.
-- A packet-loss and delay simulator in the scene test (`udp_loss_simulation` exists; delay and jitter do not) to rehearse
-  bad networks without leaving the machine.
+- [x] A packet-loss and delay simulator in the scene test, to rehearse bad networks without leaving the machine. *Done
+  (roadmap F4):* `NodeConfig::network` (`NetworkConditions`: latency, jitter, duplication, reordering, bandwidth cap
+  with a tail-drop queue) next to `udp_loss_simulation`; `zephyr_probe --scene --latency/--jitter/--dup/--reorder/
+  --bandwidth/--net-loss`, the same on `zephyr_probe_server`, and `--dup/--reorder` on `zephyr_netem`. See
+  `docs/TEST_REEL.md`.
 - The congestion window (F1) is done (see `docs/OPTIMIZATION_PLAN_V2.md`) and matters for bulk reliable transfer only
   (23 to 25 MiB/s at 12.5 ms RTT with the old fixed window). It is not on the path of the scene stream. To validate on the
   real path: run the full battery again (the `*-rel` cases) and compare with `--no-cc` on both sides.
@@ -80,14 +82,24 @@ continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (se
 
 ## 4. Smaller items
 
-- Run the simulated-loss phase in punch mode: either a runtime `set_udp_loss_simulation`, or open a second node on the
-  same local port once the first session is closed (the NAT mapping should survive, to be measured).
-- Keep the NAT mapping alive between the STUN lookup and the connect if a person takes longer than ~30 s to paste.
-  Today the handshake retransmits every 100 ms after the connect, which refreshes it, but the window between the
-  lookup and the paste is not covered.
+- [x] Run the simulated-loss phase in punch mode. *Done:* `Node::set_udp_loss_simulation(double)` changes the loss of a
+  running node; in punch mode the probe runs the `udp-loss` phase on the same session (verified over loopback with
+  `--punch --stun none`). Test: `set_udp_loss_simulation_changes_the_loss_of_a_running_node`.
+- [x] Keep the NAT mapping alive between the STUN lookup and the connect. *Done:* after `discover_public_endpoint` the
+  node sends a STUN binding request to the same server every `NodeConfig::nat_keepalive_interval` (15 s, 0 = off) until
+  a UDP session exists (`NodeStats::nat_keepalives`). Tests with a fake STUN server:
+  `nat_keepalive_renews_the_mapping_until_a_session_starts`, `nat_keepalive_off_sends_nothing_after_the_lookup`. Not
+  validated against a real NAT: the 15 s period is under the usual 30 s UDP timeout but some boxes use less.
 - TCP hole punching (simultaneous open). Rarely worth it; QUIC-style UDP is the main path.
 - IPv6: no NAT to cross, only the firewall. The library is IPv4 only (`Endpoint` is 4 bytes).
 - Own STUN servers instead of Google's, so a test does not depend on a third party.
-- Hairpin NAT: two peers behind the same router cannot reach each other through the public address. Detect it and use
-  the local addresses.
+- [~] Hairpin NAT: two peers behind the same router cannot reach each other through the public address. *Done as far as
+  one machine can test:* `Node::test_hairpin(own_public)` sends a tagged datagram from the node's socket to its own
+  public address and reports whether it comes back (`--punch` runs it after the STUN lookup and prints the local address
+  to use when it does not); `Node::local_endpoints()` gives the local address (the interface the system routes to the
+  internet, found with a connected UDP socket that sends nothing); `choose_peer_endpoint` picks the peer's local
+  address when both public IPs are equal. Tested with loopback standing for a hairpinning router and a silent port for
+  one that drops. Not done: carrying the local address in the line exchanged by hand (and in the rendezvous
+  messages, which belong to the rendezvous work), and trying both addresses in parallel when the IPs differ
+  (double NAT); not validated on a real router.
 - Alternative that needs no code: a mesh VPN (Tailscale, ZeroTier). Zephyr runs on it unchanged.
