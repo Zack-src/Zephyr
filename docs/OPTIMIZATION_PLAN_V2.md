@@ -783,7 +783,7 @@ Priorities come from the friend's use case (central server, then direct exchange
 | F3 | IPv6 and dual-stack, with Happy Eyeballs. | Many mobile and CGNAT networks need it. |
 | F4 | Built-in network conditioner: latency, jitter, loss, duplication, reordering, bandwidth. | Testing games under real conditions. It extends `udp_loss_simulation`. |
 | F5 | Congestion control, pacing, bandwidth estimation and `PeerStats` (workstream F). | Behaviour on the internet, and adapting quality. |
-| F6 | Channel priorities and weights ("lanes"). | Voice and input ahead of bulk transfers. |
+| F6 | Channel priorities and weights ("lanes"). Implemented, opt-in (`NodeConfig::lanes`), see `docs/LANES_AND_CLOCK.md`. | Voice and input ahead of bulk transfers. |
 | F7 | Message packing and PMTU discovery (workstream B). | Performance. |
 | F8 | Stable C ABI, plus C#/Unity, Python and Rust bindings. | Use outside C++. |
 | F9 | Signed, expiring access tokens issued by the central server; rekeying; TOFU and revocation. | Lets the auth server control who can connect to whom. |
@@ -793,7 +793,7 @@ Just outside the top 10:
 
 - **Streams and file transfer** with resume and flow control.
 - **Lightweight RPC** with request IDs and timeouts.
-- **Clock synchronization** between peers, for interpolation and lag compensation.
+- **Clock synchronization** between peers, for interpolation and lag compensation. Implemented (`Node::sync_clock`, `Node::peer_clock`), see `docs/LANES_AND_CLOCK.md`.
 - **An AES-GCM backend.** Covered by workstream A.
 - **A WebRTC or WebTransport gateway** to reach browsers.
 - **Coroutine adapters** (`co_await node.receive()`).
