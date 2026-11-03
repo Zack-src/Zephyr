@@ -544,6 +544,7 @@ démarrage et rappelée par `zephyr_probe` dans la ligne `hello`.
 | `untrusted peer` | clé inattendue : `--expect-key` ou `--trust-key` ne correspond pas |
 | `server did not acknowledge the stream` | serveur tué pendant le test, ou `--timeout` trop court sur un lien très lent |
 | `checks 34/35` avec `udp-loss/unreliable` | perte mesurée trop éloignée du taux configuré (lien saturé, ou machine surchargée) |
+| `udp-loss/unreliable` avec une perte mesurée bien supérieure au taux configuré, `RcvbufErrors` qui monte dans `/proc/net/snmp` du serveur | tampon de réception UDP du serveur trop petit : Linux plafonne `SO_RCVBUF` à `net.core.rmem_max` (208 Ko par défaut), une rafale de quelques centaines de datagrammes le déborde. Le test fait une pause toutes les 16 émissions pour l'éviter ; pour un débit élevé sur le serveur, `sysctl -w net.core.rmem_max=8388608` |
 | débits très bas sur une seule machine | processus épinglé sur un cœur saturé, ou boucle réseau partagée avec un autre test |
 
 ## Tests qui demandent une personne

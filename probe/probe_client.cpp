@@ -1336,7 +1336,8 @@ private:
         return transport_ == Transport::Tcp || has_flag(flags, SendFlags::Reliable);
     }
 
-    StreamOutcome run_stream(const StreamCase& item, std::uint32_t count, bool verify, std::uint32_t duration_ms) {
+    StreamOutcome run_stream(const StreamCase& item, std::uint32_t count, bool verify, std::uint32_t duration_ms,
+                             bool paced = false) {
         StreamOutcome outcome;
         const std::uint32_t test = next_test_++;
 
@@ -1403,6 +1404,10 @@ private:
                 break;
             }
             ++sent;
+            // A burst of a few hundred datagrams sent back to back overflows a receive buffer the host kept small
+            // (Linux caps SO_RCVBUF at net.core.rmem_max, 208 KiB by default): the loss test measures the simulated
+            // loss, not the host's queue, so it leaves the receiver a moment every 16 messages.
+            if (paced && sent % 16 == 0) std::this_thread::sleep_for(1ms);
         }
         node_->flush();
         const auto sent_at = Clock::now();
@@ -1720,7 +1725,7 @@ private:
         }
 
         StreamCase unreliable{"unreliable/512B", 512, 0, SendFlags::None, false};
-        const StreamOutcome unrel = run_stream(unreliable, messages / 2, false, 0);
+        const StreamOutcome unrel = run_stream(unreliable, messages / 2, false, 0, true);
         const double measured =
             unrel.sent > 0 ? 100.0 * (1.0 - static_cast<double>(unrel.report.unique) / unrel.sent) : 0;
         const std::uint64_t unrel_retrans = unrel.after.retransmissions - unrel.before.retransmissions;
