@@ -54,6 +54,7 @@ set(ZEPHYR_SOURCES
     src/rendezvous.cpp
     src/relay.cpp
     src/stun_server.cpp
+    src/lan_discovery.cpp
     src/relay_client.cpp
     src/session.cpp
     src/tcp.cpp

@@ -191,6 +191,21 @@ an older build closes the session on the challenge; no path MTU check on the new
 the relay's loopback routes and do not migrate (the relay registration is refreshed by address instead). Real Wi-Fi to
 4G and antenna changes: manual tests in `docs/TEST_REEL.md`.
 
+## 3c. LAN discovery (roadmap F10): done
+
+`zephyr::LanDiscovery` (`include/zephyr/lan_discovery.hpp`): UDP broadcast on port 41999 (`LanDiscoveryConfig::port`),
+an announcement every 2 s with the node's public key, port and a name of at most 32 bytes, a list of the peers heard in
+the last 7 s, a callback on the first sighting. A node that starts sends a query with its first announcement and the
+others answer it alone (at most 20 answers per second). Announcements are unsigned hints; the key they name is pinned
+by `ConnectOptions::expected_key`. Limits: 1024 peers, 2000 datagrams per second read. Tests
+(`tests/test_lan_discovery.cpp`): two discoveries find each other (and never list themselves), a new node hears the
+others at once, a silent node leaves the list, malformed datagrams and limits, a found peer is connected to with its
+key pinned, and a real broadcast between two discoveries sharing a port. Tried on a real network (PC and a Linux VM on
+one LAN): `zephyr_probe_server --lan` on the VM, `zephyr_probe --lan` on the PC found it and ran the whole battery.
+Not done: IPv6 (multicast `ff02::` needs interface scopes), mDNS/DNS-SD compatibility, announcements on every interface
+of a multi-homed machine (the system picks the route for 255.255.255.255; `destinations` can name the subnet
+broadcast addresses). Wi-Fi access points with client isolation drop the broadcast: `docs/TEST_REEL.md`.
+
 ## 4. Smaller items
 
 - [x] Run the simulated-loss phase in punch mode. *Done:* `Node::set_udp_loss_simulation(double)` changes the loss of a

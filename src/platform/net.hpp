@@ -89,6 +89,9 @@ Result<void> set_nonblocking(Socket& socket);
 Result<void> set_nodelay(Socket& socket);
 Result<void> set_reuse_address(Socket& socket);
 Result<void> set_exclusive_address(Socket& socket);
+// Several sockets may bind the same address and port (discovery by broadcast); every one receives the broadcasts.
+Result<void> set_shared_address(Socket& socket);
+Result<void> set_broadcast(Socket& socket);
 Result<void> bind(Socket& socket, const Endpoint& endpoint);
 Result<void> listen(Socket& socket, int backlog);
 Result<std::uint16_t> local_port(Socket& socket);

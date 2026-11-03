@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <zephyr/lan_discovery.hpp>
 #include <zephyr/zephyr.hpp>
 
 #include "protocol.hpp"
@@ -98,6 +99,8 @@ struct Options {
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
     std::string relay;  // HOST:PORT of a zephyr relay server: fallback when punching fails
+    bool lan = false;  // find the server on the local network (broadcast) instead of giving HOST:PORT
+    int lan_port = 41999;
     bool ipv6 = false;  // NodeConfig::enable_ipv6: reach IPv6 hosts ([addr]:port) as well
     bool force_relay = false;  // go through the relay at once, to test that path
     int port = 0;
@@ -148,6 +151,8 @@ void usage() {
                  "                      --relay-port); the peer must pass the same option\n"
                  "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
                  "  --ipv6              dual-stack IPv6: reach IPv6 hosts too (give them as [ADDRESS]:PORT)\n"
+                 "  --lan               find the server on the local network (zephyr_probe_server --lan) instead of HOST:PORT\n"
+                 "  --lan-port N        UDP port of the local discovery (default 41999)\n"
                  "  --port N            local UDP port (default: any)\n"
                  "  --no-cc             turn congestion control off (fixed window of 256 packets), to compare\n"
                  "  --pacing            spread packets over the round trip (NodeConfig::pacing)\n"
@@ -276,6 +281,14 @@ bool parse(Options& options, int argc, char** argv) {
             options.room = *value;
         } else if (arg == "--ipv6") {
             options.ipv6 = true;
+        } else if (arg == "--lan") {
+            options.lan = true;
+        } else if (arg == "--lan-port") {
+            const auto value = next(arg);
+            if (!value || !parse_int(*value, options.lan_port) || options.lan_port < 1 || options.lan_port > 65535) {
+                std::cerr << "invalid --lan-port\n";
+                return false;
+            }
         } else if (arg == "--force-relay") {
             options.force_relay = true;
         } else if (arg == "--relay") {
@@ -374,7 +387,7 @@ bool parse(Options& options, int argc, char** argv) {
         options.loss_percent = 0.0;
         if (options.quick) options.scene_duration_s = std::min(options.scene_duration_s, 10);
     }
-    if (options.target.empty() && !options.punch) {
+    if (options.target.empty() && !options.punch && !options.lan) {
         std::cerr << "missing HOST:PORT\n";
         usage();
         return false;
@@ -709,6 +722,42 @@ public:
             std::cout << "punching towards " << target.to_string() << ", waiting for the peer (up to "
                       << probe::punch::kTimeout.count() << " s)\n"
                       << std::flush;
+        } else if (options_.lan) {
+            // A server announced itself by broadcast: the first one heard. Its key comes with the announcement, and is
+            // pinned, so a forged announcement can only make the connection fail.
+            zephyr::LanDiscoveryConfig lan_config;
+            lan_config.port = static_cast<std::uint16_t>(options_.lan_port);
+            lan_config.name = "zephyr_probe";
+            zephyr::LanDiscovery lan(node_->public_key(), node_->port(), lan_config);
+            if (const auto lan_started = lan.start(); !lan_started) {
+                results_.check(label_, "connect", false,
+                               "cannot listen for announcements: " + std::string(zephyr::to_string(lan_started.error())));
+                return false;
+            }
+            std::cout << "looking for a server on the local network (UDP port " << options_.lan_port << ", up to 15 s)\n"
+                      << std::flush;
+            std::optional<zephyr::LanPeer> server;
+            const auto until = Clock::now() + std::chrono::seconds(15);
+            while (!server && Clock::now() < until) {
+                for (const zephyr::LanPeer& peer : lan.peers()) {
+                    if (peer.name.rfind("zephyr_probe_server", 0) == 0) {
+                        server = peer;
+                        break;
+                    }
+                }
+                if (!server) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!server) {
+                results_.check(label_, "connect", false,
+                               "no server announced itself on the local network (broadcast blocked, or "
+                               "zephyr_probe_server not started with --lan on the same network)");
+                return false;
+            }
+            std::cout << "found " << server->name << " at " << server->endpoint.to_string() << " key "
+                      << zephyr::to_hex(server->key) << "\n"
+                      << std::flush;
+            target = server->endpoint;
+            connect_options.expected_key = server->key;
         } else {
             const auto parsed = Endpoint::parse(options_.target);
             if (!parsed) {

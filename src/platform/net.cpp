@@ -249,6 +249,16 @@ Result<void> set_exclusive_address(Socket& socket) {
     return {};
 }
 
+Result<void> set_shared_address(Socket& socket) {
+    if (!set_option(socket, SOL_SOCKET, SO_REUSEADDR, 1)) return Error::SocketFailure;
+    return {};
+}
+
+Result<void> set_broadcast(Socket& socket) {
+    if (!set_option(socket, SOL_SOCKET, SO_BROADCAST, 1)) return Error::SocketFailure;
+    return {};
+}
+
 Result<void> bind(Socket& socket, const Endpoint& endpoint) {
     Native address;
     if (!to_native(endpoint, socket.ipv6(), address)) return Error::InvalidArgument;
