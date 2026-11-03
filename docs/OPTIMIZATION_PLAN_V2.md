@@ -165,7 +165,7 @@ Risk: spurious retransmissions when packets are reordered.
 
 ### G. Receive in batches
 
-- [ ] **G0. Redo the lost receive-batching work** (an uncommitted prototype was lost in a worktree cleanup): batched UDP receive (G1/G2) and fewer copies (H1/H3), with the `bench` cases and the `tests/test_features.cpp` test that went with it.
+- [~] **G0. Redo the lost receive-batching work** *(measured again before rewriting it, and not rewritten: on a Linux VM with 8 cores, `zephyr_bench --filter recv` shows `recvfrom` at 8.75 µs per successful call in isolation but only 5.9% of the CPU samples of the whole flood (`perf`: `sendto` 22%, `recvfrom` 5.9%, `ppoll` 2.7%); a `recvmmsg` that removed all of it would give less than 6% on the receiver, and the loss in that case (82%) comes from the sender flooding a receive buffer capped by `net.core.rmem_max`, not from the cost of the calls. Same conclusion as P2.4 in `docs/PERFORMANCE_PLAN.md`. To be reconsidered with a real network card and a receiver that is the bottleneck.)* The original text: (an uncommitted prototype was lost in a worktree cleanup): batched UDP receive (G1/G2) and fewer copies (H1/H3), with the `bench` cases and the `tests/test_features.cpp` test that went with it.
 - [ ] **G1. Windows:** URO with `WSARecvMsg` and `UDP_COALESCED_INFO`, or RIO.
 - [ ] **G2. Linux:** `recvmmsg` with `UDP_GRO`. Keep a fallback to one datagram per call.
 - [~] **G3. Process a whole batch, then acknowledge once, then dispatch.** This works together with E3. *Partly done with E3:* acks owed during a batch are sent once, before the next dispatch or at the end of the batch; dispatch is not deferred to the end of the batch (it cost about 0.5 µs of round trip, see "workstream E, completed"). No `recvmmsg` yet (G2).
