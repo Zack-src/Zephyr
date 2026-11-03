@@ -51,7 +51,7 @@ inline Kind kind_of(const Byte* data) { return static_cast<Kind>(data[kMagic.siz
 inline std::vector<Byte> start(Kind kind, std::size_t reserve = 64) {
     std::vector<Byte> out;
     out.reserve(reserve);
-    out.insert(out.end(), kMagic.begin(), kMagic.end());
+    for (const Byte b : kMagic) out.push_back(b);  // (not insert: GCC 11 -O3 reports a false overflow there)
     out.push_back(static_cast<Byte>(kind));
     return out;
 }
