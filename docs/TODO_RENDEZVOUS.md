@@ -180,11 +180,15 @@ continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (se
 - Own STUN servers instead of Google's, so a test does not depend on a third party.
 - [~] Hairpin NAT: two peers behind the same router cannot reach each other through the public address. *Done as far as
   one machine can test:* `Node::test_hairpin(own_public)` sends a tagged datagram from the node's socket to its own
-  public address and reports whether it comes back (`--punch` runs it after the STUN lookup and prints the local address
-  to use when it does not); `Node::local_endpoints()` gives the local address (the interface the system routes to the
-  internet, found with a connected UDP socket that sends nothing); `choose_peer_endpoint` picks the peer's local
-  address when both public IPs are equal. Tested with loopback standing for a hairpinning router and a silent port for
-  one that drops. Not done: carrying the local address in the line exchanged by hand (and in the rendezvous
-  messages, which belong to the rendezvous work), and trying both addresses in parallel when the IPs differ
-  (double NAT); not validated on a real router.
+  public address and reports whether it comes back (`--punch` runs it after the STUN lookup); `Node::local_endpoints()`
+  gives the local address; `choose_peer_endpoint` picks the peer's local address when both public IPs are equal. And
+  since: the local address travels with the peer (the rendezvous `Register` carries it, signed, and the server hands it
+  to the other side as `RendezvousResult::peer_local`, wire version 4; the manual line is now `ADDRESS KEY LOCAL`, the
+  last field optional); `Node::connect_candidates(endpoints, options)` tries several addresses of one peer at once
+  (public and local, which also covers a double NAT) and keeps the first handshake that completes, the others closing
+  without an event; the probes use it when the peer gave a local address. Tests:
+  `rendezvous_server_passes_each_sides_local_address_to_the_other`, the loopback rendezvous test (`peer_local`),
+  `connect_candidates_keeps_the_address_that_answers_and_closes_the_others_quietly` (dead address first and last),
+  `connect_candidates_reports_every_failure_and_refuses_bad_arguments`. Not validated on a real router: see
+  `docs/TEST_REEL.md`, "Tests qui demandent une personne".
 - Alternative that needs no code: a mesh VPN (Tailscale, ZeroTier). Zephyr runs on it unchanged.

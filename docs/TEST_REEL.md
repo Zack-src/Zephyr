@@ -156,7 +156,7 @@ Send this line to your peer:
 
     88.161.243.197:9100 ea1de8a76bed35ea23990f5d0a563b86c27f1252f80228a6064238581c679421
 
-Paste the line your peer sent you (ADDRESS KEY) and press Enter:
+Paste the line your peer sent you (ADDRESS KEY [LOCAL]) and press Enter:
 >
 ```
 
@@ -360,7 +360,7 @@ de latence p99 échoue (21 ms contre un budget de 20) comme il le doit.
   renvoyer vers l'intérieur un paquet destiné à sa propre adresse externe). `--punch` teste cela après la recherche STUN
   (`Node::test_hairpin`) et l'affiche : si la box ne le fait pas, il indique l'adresse locale à donner à la place.
   `choose_peer_endpoint(own_public, peer_public, peer_local)` choisit l'adresse locale du pair quand les deux adresses
-  publiques ont la même IP. La ligne échangée à la main ne contient pas encore l'adresse locale : à donner à la main.
+  publiques ont la même IP. La ligne échangée à la main contient l'adresse locale en 3e champ (`IP:PORT CLÉ IP_LOCALE:PORT`) et le rendez-vous la transmet aussi : le testeur tente l'adresse publique et l'adresse locale du pair en parallèle (`Node::connect_candidates`), la première qui répond gagne.
 
 ## Options
 
@@ -558,4 +558,5 @@ résultat attendu est donné ; noter la date, les deux réseaux et le verdict.
 | Détection de NAT symétrique | même test depuis un box classique, puis depuis un partage de connexion 4G/5G (CGNAT) | box : `NAT mapping is stable across destinations` ; 4G/5G : `WARNING: the public port changes ...` (si le verdict manque, le port de sonde est filtré) |
 | Salon deviné | une troisième machine s'inscrit dans le salon avant l'ami, puis l'ami arrive avec `--expect-key` | l'ami reçoit `the room holds a different key` ; la troisième machine n'est jamais présentée |
 | Relais (NAT symétrique) | `zephyr_rendezvous --relay-port 9400` sur le VPS (ports UDP 9300, sonde, 9400 ouverts) ; une machine derrière un partage 4G/5G (CGNAT), l'autre sur une box normale : `zephyr_probe_server --rendezvous VPS:9300 --room X --relay VPS:9400 --relay-rate ...` puis `zephyr_probe --rendezvous VPS:9300 --room X --relay VPS:9400` | après 15 s : `falling back to the relay`, puis `udp/path  relayed`, batterie `PASS` (relancer le relais avec `--relay-rate 200000` pour que le test de débit ne soit pas limité) |
+| Deux PC derrière la même box | les deux PC sur le même réseau local (même box, pas de hairpin NAT idéalement), `zephyr_probe_server` et `zephyr_probe` avec `--rendezvous` (ou `--punch` : la ligne contient maintenant l'adresse locale en 3e champ) | `udp/path  direct`, la session s'établit via l'adresse locale si la box ne fait pas de hairpin NAT (`remote` = adresse 192.168.x.y) |
 | Introduction perdue | pendant le rendez-vous, couper une des deux connexions une seconde juste après l'arrivée du second pair (ou perdre les paquets avec un pare-feu) | la machine qui a raté l'introduction la reçoit à l'inscription suivante (pas d'attente jusqu'au délai) |

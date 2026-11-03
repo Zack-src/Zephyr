@@ -6,6 +6,7 @@
 //   - rendezvous: both sides register the same room on a zephyr_rendezvous server, which introduces them.
 // Then both ends connect at the same time and the NATs open for each other.
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -33,6 +34,7 @@ inline constexpr const char* kCheckStun = "stun1.l.google.com:19302";
 struct Peer {
     zephyr::Endpoint endpoint;
     std::optional<zephyr::PublicKey> key;
+    zephyr::Endpoint local;  // the peer's address on its own network (port 0 = unknown): tried at the same time
 };
 
 inline zephyr::Result<zephyr::Endpoint> discover(zephyr::Node& node, const std::string& stun) {
@@ -77,8 +79,11 @@ inline void announce(zephyr::Node& node, const std::string& stun) {
             }
         }
     }
-    std::cout << "key: " << key << "\n\nSend this line to your peer:\n\n    " << address << ' ' << key << "\n\n"
-              << std::flush;
+    // The local address goes last: a peer behind the same router (or behind a double NAT) tries it as well.
+    const auto locals = node.local_endpoints();
+    std::string line = address + ' ' + key;
+    if (!locals.empty()) line += ' ' + locals.front().to_string();
+    std::cout << "key: " << key << "\n\nSend this line to your peer:\n\n    " << line << "\n\n" << std::flush;
 }
 
 inline std::vector<std::string> split(const std::string& text) {
@@ -88,11 +93,11 @@ inline std::vector<std::string> split(const std::string& text) {
     return out;
 }
 
-// "ADDRESS" or "ADDRESS KEY", the line printed by the other side.
+// "ADDRESS", "ADDRESS KEY" or "ADDRESS KEY LOCAL_ADDRESS", the line printed by the other side.
 inline std::optional<Peer> parse_peer(const std::string& line, std::string& error) {
     const auto words = split(line);
-    if (words.empty() || words.size() > 2) {
-        error = "expected ADDRESS or ADDRESS KEY";
+    if (words.empty() || words.size() > 3) {
+        error = "expected ADDRESS, ADDRESS KEY or ADDRESS KEY LOCAL_ADDRESS";
         return std::nullopt;
     }
     const auto endpoint = zephyr::Endpoint::parse(words[0]);
@@ -109,6 +114,14 @@ inline std::optional<Peer> parse_peer(const std::string& line, std::string& erro
             return std::nullopt;
         }
         peer.key = *key;
+    }
+    if (words.size() == 3) {
+        const auto local = zephyr::Endpoint::parse(words[2]);
+        if (!local) {
+            error = "invalid local address '" + words[2] + "', expected HOST:PORT";
+            return std::nullopt;
+        }
+        peer.local = *local;
     }
     return peer;
 }
@@ -245,6 +258,7 @@ inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& ser
     Peer peer;
     peer.endpoint = met->peer;
     peer.key = met->peer_key;
+    peer.local = met->peer_local;
     return peer;
 }
 
@@ -255,11 +269,16 @@ inline zephyr::Result<zephyr::PeerHandle> connect_punched(zephyr::Node& node, co
     options.transport = zephyr::Transport::Udp;
     options.hole_punch = true;
     options.expected_key = peer.key;
-    const auto handle = node.connect(peer.endpoint, options);
+    // The public address and, when the peer gave one, its local address: behind the same router or a double NAT the
+    // public one may not work, and the first handshake to complete wins.
+    std::vector<zephyr::Endpoint> candidates = {peer.endpoint};
+    if (peer.local.port != 0 && peer.local != peer.endpoint) candidates.push_back(peer.local);
+    const auto handle = candidates.size() == 1 ? node.connect(peer.endpoint, options)
+                                               : node.connect_candidates(candidates, options);
     if (handle || handle.error() != zephyr::Error::AlreadyConnected) return handle;
     for (const zephyr::PeerHandle existing : node.peers()) {
         const auto remote = node.remote_endpoint(existing);
-        if (!remote || *remote != peer.endpoint) continue;
+        if (!remote || std::find(candidates.begin(), candidates.end(), *remote) == candidates.end()) continue;
         if (peer.key) {
             const auto identity = node.peer_identity(existing);
             if (!identity || *identity != *peer.key) {

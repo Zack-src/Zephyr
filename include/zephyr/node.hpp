@@ -215,6 +215,10 @@ struct RendezvousResult {
     PublicKey peer_key;        // pin it: ConnectOptions::expected_key
     // When both sides should call connect (with hole_punch): the server's delay, counted from the introduction.
     std::chrono::steady_clock::time_point start_at;
+    // The other peer's address on its own network, as it reported it (port 0 when unknown). Behind the same router
+    // (equal public addresses) a router without hairpin NAT only lets the peers reach each other through it: see
+    // choose_peer_endpoint and Node::connect_candidates.
+    Endpoint peer_local;
     // Does this node's NAT keep the same public port for another destination (the server's probe port)? true = it does
     // not (symmetric NAT): hole punching will most likely fail. Empty when the server has no probe port or did not
     // answer in time.
@@ -246,6 +250,12 @@ public:
 
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options = {});
     Result<PeerHandle> connect(std::string_view address, const ConnectOptions& options = {});
+    // Tries several addresses of the same peer at once (UDP only): its public address and its local one, for instance,
+    // when it may or may not be behind the same router, or when one address may sit behind a double NAT. The first
+    // handshake to complete wins; the other attempts are closed without any event. The handle returned is the first
+    // candidate's; the event for the session that worked (on_peer_connected) carries the handle of the winner, so use
+    // that one. If every attempt fails, each one reports its own error.
+    Result<PeerHandle> connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options = {});
 
     // Relay (roadmap F2), for peers that cannot reach each other directly (symmetric NAT, CGNAT). The node registers its
     // key on a zephyr relay server (include/zephyr/relay.hpp) and talks to the peer through it: the handshake and all

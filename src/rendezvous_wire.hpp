@@ -6,10 +6,12 @@
 // socket can carry the three kinds. Integers are big endian.
 //
 //   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) expect(1) [expect_key(32)]
-//                                signature(64)       expect is 1 when the client names the key it expects to meet
+//                                local(6) signature(64)  expect is 1 when the client names the key it expects to meet;
+//                                local is the sender's own address on its network (port 0 = unknown), for a peer behind
+//                                the same router, which may not reach it through the public address (hairpin NAT)
 //   Challenge  server -> client  nonce(16) cookie(16) observed(6)
 //   Registered server -> client  nonce(16) observed(6) room_ttl_s(2) probe_port(2)
-//   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4) probe_port(2)
+//   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4) probe_port(2) peer_local(6)
 //   Reject     server -> client  nonce(16) reason(1)
 //   Probe      client -> server  nonce(16) padding, at least 32 bytes in all   (sent to the probe port)
 //   Observed   server -> client  nonce(16) observed(6)                         (sent from the probe port)
@@ -37,7 +39,7 @@
 
 namespace zephyr::rendezvous_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 3};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 4};
 inline constexpr std::size_t kNonceSize = 16;
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kMaxRoom = 64;
@@ -156,13 +158,15 @@ struct Register {
     PublicKey key{};
     std::string room;
     std::optional<PublicKey> expect;  // the key the sender wants to meet
+    Endpoint local;                   // the sender's address on its own network, port 0 when unknown
     Signature signature{};
     std::size_t signed_size = 0;  // bytes covered by the signature
 };
 
 // Builds a signed Register.
 inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& nonce, const Cookie& cookie,
-                                         std::string_view room, const std::optional<PublicKey>& expect = std::nullopt) {
+                                         std::string_view room, const std::optional<PublicKey>& expect = std::nullopt,
+                                         const Endpoint& local = {}) {
     Writer out(Type::Register);
     out.bytes(nonce);
     out.bytes(cookie);
@@ -171,6 +175,7 @@ inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& 
     out.bytes(reinterpret_cast<const Byte*>(room.data()), room.size());
     out.u8(expect ? 1 : 0);
     if (expect) out.bytes(*expect);
+    out.endpoint(local);
     const Signature signature = identity.sign(BufferView(out.data().data(), out.data().size()));
     out.bytes(signature);
     return std::move(out.data());
@@ -193,6 +198,7 @@ inline std::optional<Register> decode_register(Reader& in) {
         if (!in.bytes(expected)) return std::nullopt;
         message.expect = expected;
     }
+    if (!in.endpoint(message.local)) return std::nullopt;
     message.signed_size = in.offset();
     if (!in.bytes(message.signature) || !in.done()) return std::nullopt;
     if (!valid_room(message.room)) return std::nullopt;

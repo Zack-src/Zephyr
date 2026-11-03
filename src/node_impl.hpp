@@ -343,6 +343,8 @@ struct Peer : std::enable_shared_from_this<Peer> {
     Endpoint remote;
     bool initiator;
     bool punch = false;
+    std::uint32_t group = 0;  // connect_candidates: attempts of one group end when one of them completes
+    bool quiet = false;       // closed without events (a candidate that lost)
     std::atomic<Phase> phase{Phase::Handshaking};
     bool announced = false;
     bool keys_ready = false;
@@ -524,6 +526,7 @@ public:
     std::size_t poll(std::size_t max_events);
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
+    Result<PeerHandle> connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options);
     Result<void> relay_listen(const Endpoint& relay);
     Result<PeerHandle> connect_via_relay(const Endpoint& relay, const PublicKey& peer_key, const ConnectOptions& options);
     bool is_relayed(PeerHandle handle) const;
@@ -740,6 +743,7 @@ private:
     std::vector<PeerId> id_scratch_;
     std::mt19937 loss_rng_;
     std::uint64_t next_peer_id_ = 1;
+    std::uint32_t next_group_ = 1;
 
     Outbox* outbox_ = nullptr;
     Clock::time_point now_{};

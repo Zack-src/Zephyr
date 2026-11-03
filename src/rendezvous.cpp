@@ -45,6 +45,7 @@ struct Source {
 struct Room {
     PublicKey key{};
     std::optional<PublicKey> expect;  // the key it wants to meet
+    Endpoint local;                   // its address on its own network
     Endpoint endpoint;
     wire::Nonce nonce{};
     std::uint32_t source = 0;
@@ -57,6 +58,7 @@ struct Room {
 struct Introduced {
     Endpoint peer;
     PublicKey peer_key{};
+    Endpoint peer_local;
     Clock::time_point until{};
 };
 
@@ -144,7 +146,7 @@ struct RendezvousServer::Impl {
     }
 
     void introduce(std::vector<RendezvousDatagram>& out, const Endpoint& to, const wire::Nonce& nonce,
-                   const Endpoint& peer, const PublicKey& key) {
+                   const Endpoint& peer, const PublicKey& key, const Endpoint& peer_local) {
         wire::Writer message(wire::Type::Introduce);
         message.bytes(nonce);
         message.endpoint(peer);
@@ -152,6 +154,7 @@ struct RendezvousServer::Impl {
         const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(config.start_delay).count();
         message.u32(static_cast<std::uint32_t>(std::clamp<long long>(delay, 0, 60'000)));
         message.u16(config.probe_port);
+        message.endpoint(peer_local);
         // No state is kept once the pair is introduced, so a lost introduction cannot be sent again later: send it
         // twice now. The copy is ignored by a client that already has the first.
         push(out, to, message.data());
@@ -234,13 +237,14 @@ struct RendezvousServer::Impl {
                 push(out, from, std::move(reject.data()));
                 return;
             }
-            introduce(out, room->second.endpoint, room->second.nonce, from, message->key);
-            introduce(out, from, message->nonce, room->second.endpoint, room->second.key);
+            introduce(out, room->second.endpoint, room->second.nonce, from, message->key, message->local);
+            introduce(out, from, message->nonce, room->second.endpoint, room->second.key, room->second.local);
             ++stats.introductions;
             if (config.introduction_memory.count() > 0 && introduced.size() + 2 <= config.max_rooms) {
                 const auto until = now + config.introduction_memory;
-                introduced[introduced_id(message->room, room->second.key)] = {from, message->key, until};
-                introduced[introduced_id(message->room, message->key)] = {room->second.endpoint, room->second.key, until};
+                introduced[introduced_id(message->room, room->second.key)] = {from, message->key, message->local, until};
+                introduced[introduced_id(message->room, message->key)] = {room->second.endpoint, room->second.key,
+                                                                         room->second.local, until};
             }
             drop_room(room);
             return;
@@ -250,7 +254,8 @@ struct RendezvousServer::Impl {
             // Already introduced a moment ago: this side missed its introduction. Tell it again.
             const auto again = introduced.find(introduced_id(message->room, message->key));
             if (again != introduced.end() && again->second.until > now) {
-                introduce(out, from, message->nonce, again->second.peer, again->second.peer_key);
+                introduce(out, from, message->nonce, again->second.peer, again->second.peer_key,
+                          again->second.peer_local);
                 ++stats.reintroductions;
                 return;
             }
@@ -272,6 +277,7 @@ struct RendezvousServer::Impl {
             Room created;
             created.key = message->key;
             created.expect = message->expect;
+            created.local = message->local;
             created.source = ip;
             created.created = now;
             room = rooms.emplace(message->room, created).first;
@@ -288,6 +294,7 @@ struct RendezvousServer::Impl {
             ++stats.refreshed;
         }
         room->second.expect = message->expect;
+        room->second.local = message->local;
         room->second.endpoint = from;
         room->second.nonce = message->nonce;
         room->second.refreshed = now;

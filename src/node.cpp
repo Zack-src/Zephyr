@@ -77,6 +77,9 @@ Result<RendezvousResult> Node::rendezvous(const Endpoint& server, std::string_vi
 std::uint16_t Node::port() const noexcept { return impl_->port(); }
 const PublicKey& Node::public_key() const noexcept { return impl_->public_key(); }
 std::vector<PeerHandle> Node::peers() const { return impl_->peers(); }
+Result<PeerHandle> Node::connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options) {
+    return impl_->connect_candidates(candidates, options);
+}
 Result<void> Node::relay_listen(const Endpoint& relay) { return impl_->relay_listen(relay); }
 Result<PeerHandle> Node::connect_via_relay(const Endpoint& relay, const PublicKey& peer_key,
                                            const ConnectOptions& options) {
@@ -719,7 +722,9 @@ void NodeImpl::close_peer(Peer& peer, Error reason) {
     event.peer = PeerHandle{peer.id};
     event.error = reason;
     event.endpoint = peer.remote;
-    if (peer.announced) {
+    if (peer.quiet) {
+        // a candidate that lost to another address of the same peer: nothing to report
+    } else if (peer.announced) {
         event.kind = Event::Kind::Disconnected;
         emit(std::move(event));
     } else if (peer.initiator) {
@@ -761,6 +766,14 @@ void NodeImpl::establish(Peer& peer) {
     peer.last_rx = now_;
     if (peer.handshake_rtt) seed_rtt(peer, *peer.handshake_rtt);
     announce(peer);
+    if (peer.group != 0) {
+        // The first address of a group that completes wins; the other attempts end quietly.
+        for (const auto& [id, other] : peers_) {
+            if (id == peer.id || other->group != peer.group || other->phase == Peer::Phase::Closing) continue;
+            other->quiet = true;
+            close_peer(*other, Error::Closed);
+        }
+    }
 }
 
 bool NodeImpl::is_trusted(const Peer& peer, const PublicKey& key) const {
@@ -829,6 +842,35 @@ void NodeImpl::seed_rtt(Peer& peer, Clock::duration sample) {
     Reliability& rel = peer.reliability;
     if (rel.has_rtt) return;
     update_rtt(peer, sample);
+}
+
+Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options) {
+    if (candidates.empty() || options.transport != Transport::Udp) return Error::InvalidArgument;
+    Outbox& box = local_outbox();
+    Result<PeerHandle> result = Error::NotRunning;
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
+        result = [&]() -> Result<PeerHandle> {
+            if (!running_) return Error::NotRunning;
+            const std::uint32_t group = next_group_++;
+            std::optional<PeerHandle> first;
+            for (const Endpoint& endpoint : candidates) {
+                if (find_udp_peer(endpoint) != nullptr) continue;  // a duplicate, or already talking to it
+                Peer& peer = create_peer(Transport::Udp, endpoint, true);
+                peer.punch = options.hole_punch;
+                peer.expected_key = options.expected_key;
+                peer.group = group;
+                start_handshake(peer);
+                if (!first) first = PeerHandle{peer.id};
+            }
+            if (!first) return Error::AlreadyConnected;
+            wake();
+            return *first;
+        }();
+    }
+    execute(box);
+    return result;
 }
 
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {

@@ -49,6 +49,7 @@ struct Introduction {
     PublicKey key{};
     std::uint32_t delay_ms = 0;
     std::uint16_t probe_port = 0;
+    Endpoint peer_local;
 };
 
 Introduction introduction_of(const RendezvousDatagram& datagram) {
@@ -58,7 +59,7 @@ Introduction introduction_of(const RendezvousDatagram& datagram) {
     Introduction out;
     std::uint16_t probe_port = 0;
     ZCHECK(in.bytes(nonce) && in.endpoint(out.peer) && in.bytes(out.key) && in.u32(out.delay_ms) &&
-           in.u16(probe_port) && in.done());
+           in.u16(probe_port) && in.endpoint(out.peer_local) && in.done());
     out.probe_port = probe_port;
     return out;
 }
@@ -266,6 +267,40 @@ ZTEST(rendezvous_server_only_introduces_keys_that_match_what_each_side_expects) 
     ZCHECK_EQ(answer.size(), 1u);
     ZCHECK_EQ(reject_reason(answer[0]), static_cast<Byte>(wire::Reason::KeyMismatch));
     ZCHECK_EQ(server.rooms(), 1u);
+}
+
+ZTEST(rendezvous_server_passes_each_sides_local_address_to_the_other) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    const Endpoint at_alice = address(1, 40001);
+    const Endpoint at_bob = address(1, 50002);  // the same public address: two machines behind one router
+    Endpoint alice_local;
+    alice_local.address = {192, 168, 1, 10};
+    alice_local.port = 40001;
+    Endpoint bob_local;
+    bob_local.address = {192, 168, 1, 20};
+    bob_local.port = 50002;
+
+    const auto enter = [&](const Identity& who, const Endpoint& from, const Endpoint& local, ServerClock::time_point now) {
+        const auto first = feed(server, wire::encode_register(who, fresh_nonce(), wire::Cookie{}, "lan", std::nullopt, local),
+                                from, now);
+        ZCHECK_EQ(first.size(), 1u);
+        return feed(server,
+                    wire::encode_register(who, fresh_nonce(), cookie_of(first[0]), "lan", std::nullopt, local), from, now);
+    };
+    ZCHECK_EQ(enter(alice, at_alice, alice_local, t0).size(), 1u);
+    const auto answer = enter(bob, at_bob, bob_local, t0 + 100ms);
+    ZCHECK_EQ(answer.size(), 4u);
+    for (const auto& datagram : answer) {
+        const Introduction intro = introduction_of(datagram);
+        ZCHECK(intro.peer_local == (datagram.to == at_alice ? bob_local : alice_local));
+    }
+    // A side that missed its introduction gets the same local address again.
+    const auto again = enter(alice, at_alice, alice_local, t0 + 1s);
+    ZCHECK_EQ(again.size(), 2u);
+    ZCHECK(introduction_of(again[0]).peer_local == bob_local);
 }
 
 ZTEST(rendezvous_server_answers_probes_from_its_probe_port_without_amplifying) {
@@ -509,6 +544,11 @@ ZTEST(rendezvous_loopback_nodes_meet_and_connect) {
     ZCHECK(theirs->peer == loopback(left.port()));
     ZCHECK(mine->peer_key == right.public_key());
     ZCHECK(theirs->peer_key == left.public_key());
+    // Each side reported its address on its own network, and the server passed it on.
+    if (!right.local_endpoints().empty()) {
+        ZCHECK(mine->peer_local == right.local_endpoints().front());
+        ZCHECK(theirs->peer_local == left.local_endpoints().front());
+    }
     // No NAT on loopback: the server's second port sees the same port as its first. The side that arrived second
     // never got a Registered and probes after the introduction.
     ZCHECK(mine->symmetric_nat.has_value() && !*mine->symmetric_nat);
@@ -700,6 +740,97 @@ ZTEST(rendezvous_node_refuses_a_room_held_by_another_key) {
     ZCHECK(met->peer_key == squatter.public_key());
     give_up = true;
     (void)held.get();
+}
+
+
+// A UDP port that is bound and never answers.
+struct SilentPort {
+    SilentPort() {
+        auto opened = net::open_udp();
+        ZCHECK(opened);
+        socket = std::move(opened.value());
+        ZCHECK(net::bind(socket, loopback_endpoint()));
+        port = net::local_port(socket).value();
+    }
+    static Endpoint loopback_endpoint() {
+        Endpoint endpoint;
+        endpoint.address = {127, 0, 0, 1};
+        endpoint.port = 0;
+        return endpoint;
+    }
+    net::Socket socket;
+    std::uint16_t port = 0;
+};
+
+// connect_candidates (hairpin NAT, double NAT): several addresses of one peer, the first handshake to complete wins.
+ZTEST(connect_candidates_keeps_the_address_that_answers_and_closes_the_others_quietly) {
+    for (const bool dead_first : {true, false}) {
+        Node target(local_config());
+        ZCHECK(target.start());
+        NodeConfig config = local_config();
+        Node caller(config);
+        std::atomic<int> errors{0};
+        std::mutex mutex;
+        std::vector<PeerHandle> connected;
+        caller.on_error([&](const Endpoint&, Error) { ++errors; });
+        caller.on_peer_connected([&](PeerHandle peer) {
+            std::lock_guard lock(mutex);
+            connected.push_back(peer);
+        });
+        ZCHECK(caller.start());
+
+        SilentPort silent;
+        std::vector<Endpoint> candidates = {loopback(silent.port), loopback(target.port())};
+        if (!dead_first) std::swap(candidates[0], candidates[1]);
+
+        ConnectOptions options;
+        options.transport = Transport::Udp;
+        options.expected_key = target.public_key();
+        const auto first = caller.connect_candidates(candidates, options);
+        ZCHECK(first);
+        ZCHECK(ztest::wait_until([&] {
+            std::lock_guard lock(mutex);
+            return connected.size() == 1;
+        }));
+        ZCHECK(ztest::wait_until([&] { return caller.peers().size() == 1; }));
+        const PeerHandle winner = caller.peers().front();
+        ZCHECK(caller.remote_endpoint(winner).value() == loopback(target.port()));
+        ZCHECK(caller.peer_identity(winner).value() == target.public_key());
+        {
+            std::lock_guard lock(mutex);
+            ZCHECK(connected.front() == winner);
+        }
+        // The losing attempt ended without an error event, and the session works.
+        std::this_thread::sleep_for(300ms);
+        ZCHECK_EQ(errors.load(), 0);
+        ZCHECK_EQ(caller.peers().size(), 1u);
+        ZCHECK(caller.send_to(winner, std::vector<Byte>{1, 2, 3}, SendFlags::Reliable));
+        caller.stop();
+        target.stop();
+    }
+}
+
+ZTEST(connect_candidates_reports_every_failure_and_refuses_bad_arguments) {
+    NodeConfig config = local_config();
+    config.handshake_timeout = 400ms;
+    Node caller(config);
+    std::atomic<int> errors{0};
+    caller.on_error([&](const Endpoint&, Error) { ++errors; });
+    ZCHECK(caller.start());
+    SilentPort silent_a;
+    SilentPort silent_b;
+    const std::vector<Endpoint> candidates = {loopback(silent_a.port), loopback(silent_b.port)};
+
+    ConnectOptions options;
+    options.transport = Transport::Udp;
+    ZCHECK(caller.connect_candidates(candidates, options));
+    ZCHECK(ztest::wait_until([&] { return errors.load() == 2; }));  // nobody answered: one error per attempt
+    ZCHECK(caller.peers().empty());
+
+    ZCHECK(caller.connect_candidates({}, options).error() == Error::InvalidArgument);
+    ConnectOptions tcp;
+    tcp.transport = Transport::Tcp;
+    ZCHECK(caller.connect_candidates(candidates, tcp).error() == Error::InvalidArgument);
 }
 
 ZTEST(rendezvous_peer_never_shows_up) {

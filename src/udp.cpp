@@ -390,7 +390,9 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
             random_bytes(nonce);
             sent.push_back(nonce);
             if (sent.size() > 32) sent.pop_front();
-            const auto packet = wire::encode_register(identity_, nonce, cookie, room, options.expected_peer);
+            Endpoint local;  // this node's address on its own network, for a peer behind the same router
+            if (const auto addresses = local_endpoints(); !addresses.empty()) local = addresses.front();
+            const auto packet = wire::encode_register(identity_, nonce, cookie, room, options.expected_peer, local);
             {
                 std::shared_lock io(io_mutex_);
                 if (!running_) return Error::NotRunning;
@@ -458,7 +460,7 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
                 std::uint16_t probe_port = 0;
                 if (introduced) break;  // the second copy
                 if (!in.endpoint(result.peer) || !in.bytes(result.peer_key) || !in.u32(delay_ms) ||
-                    !in.u16(probe_port) || !in.done()) {
+                    !in.u16(probe_port) || !in.endpoint(result.peer_local) || !in.done()) {
                     break;
                 }
                 if (result.peer_key == identity_.public_key()) break;
