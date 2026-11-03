@@ -307,7 +307,12 @@ Congested run_congested(bool lanes) {
 ZTEST(udp_without_lanes_voice_waits_behind_the_whole_bulk_transfer) {
     const Congested result = run_congested(false);
     ZCHECK(result.complete);
-    ZCHECK_EQ(result.bulk_after_last_voice, 0u);  // FIFO, as always
+    // FIFO: the voice messages leave behind the whole backlog. Delivery is ordered per channel, so a bulk packet lost
+    // near the end of the backlog is repaired after the voice messages arrived: a few messages at most (5 % loss),
+    // against at least a third of the backlog with lanes.
+    const std::size_t backlog = result.bulk_total - result.bulk_received_at_voice;
+    ZCHECK(backlog > 500);
+    ZCHECK(result.bulk_after_last_voice * 10 <= backlog);
 }
 
 ZTEST(udp_with_lanes_voice_overtakes_a_bulk_transfer_under_congestion) {
