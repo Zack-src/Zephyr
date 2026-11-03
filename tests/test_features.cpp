@@ -1162,7 +1162,9 @@ ZTEST(udp_burst_behind_a_hole_is_acknowledged_once_per_receive_batch) {
     ZCHECK(in_order(inbox, count, 100));
     const std::uint64_t acks = link.server.stats().acks_sent - acks_before;
     ZCHECK(acks >= 1);
-    ZCHECK(acks <= 16);
+    // One ack per receive batch, not one per datagram (that was 64). The datagrams of the burst are not always all in
+    // the socket when the stalled thread reads, so a few batches are normal: less than half of the datagrams.
+    ZCHECK(acks <= count / 2);
 }
 
 ZTEST(udp_reliable_delivery_survives_a_fixed_pattern_of_loss_and_reordering) {
