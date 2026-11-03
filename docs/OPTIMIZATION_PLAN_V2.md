@@ -820,9 +820,9 @@ Just outside the top 10:
 - **Coroutine adapters** (`co_await node.receive()`).
 - **An optional `zephyr/extras` module:** quantization of positions and rotations, delta compression against the last acknowledged state, snapshot interpolation.
 - **Quality:**
-  - fuzzing of the parsers (header, fragments, acks, handshake);
-  - Linux and macOS CI, and checking the Makefile there;
-  - sanitizers.
+  - fuzzing of the parsers (header, fragments, acks, handshake). *Done: `fuzz/targets.hpp`, `tests/test_fuzz.cpp` on every build, libFuzzer programs with clang (`-DZEPHYR_BUILD_FUZZERS=ON`), see `docs/FUZZING.md`; not done: the handling of a packet after decryption;*
+  - Linux and macOS CI, and checking the Makefile there. *Done: `.github/workflows/ci.yml` (Linux with g++ and clang, Makefile and CMake, Windows, macOS, libFuzzer); the workflow has not run on GitHub yet, and macOS has never been tried;*
+  - sanitizers. *Done: ASan and UBSan clean on Linux, TSan clean with GCC 13 (`docs/FUZZING.md`).*
 
 ## 6. Success criteria
 

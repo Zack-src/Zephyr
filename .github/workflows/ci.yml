@@ -1,0 +1,129 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-make:
+    name: Linux, Makefile (g++)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build everything
+        run: make -j"$(nproc)" all
+      - name: Tests
+        run: build/make/release/bin/zephyr_tests
+
+  linux-cmake:
+    name: Linux, CMake (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DZEPHYR_BUILD_PROBES=ON -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+      - name: Build
+        run: cmake --build build/cmake -j"$(nproc)"
+      - name: Tests
+        run: ctest --test-dir build/cmake --output-on-failure
+
+  sanitizers:
+    name: Linux, ASan and UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the tests
+        run: >
+          make -j"$(nproc)" tests BUILD=asan
+          CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
+          CFLAGS="-fsanitize=address,undefined -g -O1"
+          SYSLIBS="-pthread -fsanitize=address,undefined"
+      - name: Tests, with a longer fuzz run
+        env:
+          ZEPHYR_FUZZ_ITERATIONS: "20000"
+        run: build/make/asan/bin/zephyr_tests
+
+  thread-sanitizer:
+    name: Linux, TSan
+    runs-on: ubuntu-24.04
+    # One test (udp_burst_behind_a_hole_is_acknowledged_once_per_receive_batch) counts acks and is sensitive to TSan's
+    # slowdown; the job reports races, which is what it is for.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the tests
+        run: >
+          make -j"$(nproc)" tests BUILD=tsan
+          CXXFLAGS="-fsanitize=thread -g -O1"
+          CFLAGS="-fsanitize=thread -g -O1"
+          SYSLIBS="-pthread -fsanitize=thread"
+      - name: Tests
+        # A kernel with a high mmap randomisation makes TSan stop at start-up ("unexpected memory mapping"): lower it,
+        # and run without address randomisation.
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          setarch "$(uname -m)" -R build/make/tsan/bin/zephyr_tests 2>&1 | tee tsan.log
+          if grep -q "WARNING: ThreadSanitizer" tsan.log; then exit 1; fi
+
+  windows:
+    name: Windows, MSVC
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build/cmake -DZEPHYR_BUILD_PROBES=ON
+      - name: Build
+        run: cmake --build build/cmake --config Release --parallel
+      - name: Tests
+        run: ctest --test-dir build/cmake -C Release --output-on-failure
+
+  macos:
+    name: macOS, Makefile (clang)
+    runs-on: macos-14
+    # Not tried on a Mac yet: until the first green run this job reports but does not block.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build everything
+        run: make -j"$(sysctl -n hw.ncpu)" all
+      - name: Tests
+        run: build/make/release/bin/zephyr_tests
+
+  fuzzers:
+    name: libFuzzer (clang), one minute per target
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build/fuzz -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_C_COMPILER=clang -DZEPHYR_BUILD_FUZZERS=ON -DZEPHYR_BUILD_TESTS=OFF
+          -DZEPHYR_BUILD_PROBES=OFF -DZEPHYR_BUILD_BENCHMARKS=OFF -DZEPHYR_BUILD_EXAMPLES=OFF
+          -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined"
+          -DCMAKE_C_FLAGS="-fsanitize=fuzzer-no-link,address,undefined"
+      - name: Build
+        run: cmake --build build/fuzz -j"$(nproc)"
+      - name: Run each target for a minute
+        run: |
+          for target in header frames_body handshake rendezvous relay stun invitation endpoint_text; do
+            mkdir -p "corpus/$target"
+            "build/fuzz/fuzz/zephyr_fuzz_$target" "corpus/$target" -max_total_time=60 -timeout=10
+          done
+      - name: Keep what the fuzzers found
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: |
+            crash-*
+            leak-*
+            timeout-*
