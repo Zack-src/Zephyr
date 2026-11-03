@@ -110,6 +110,8 @@ struct NodeConfig {
     // While no UDP session exists, a node that did a STUN lookup (discover_public_endpoint) sends a binding request
     // to that server this often, so the NAT mapping the person is about to paste does not expire. 0 turns it off.
     std::chrono::milliseconds nat_keepalive_interval{15'000};
+    // How long relay_listen / connect_via_relay wait for the relay to accept this node's registration (Error::Timeout).
+    std::chrono::milliseconds relay_registration_timeout{5'000};
 
     // Limits the reliable UDP packets in flight to a window that follows the path (slow start, then CUBIC; it shrinks
     // on loss). Off: a fixed window of 256 packets, which caps the rate at 256 packets per round trip. Unreliable
@@ -244,6 +246,17 @@ public:
 
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options = {});
     Result<PeerHandle> connect(std::string_view address, const ConnectOptions& options = {});
+
+    // Relay (roadmap F2), for peers that cannot reach each other directly (symmetric NAT, CGNAT). The node registers its
+    // key on a zephyr relay server (include/zephyr/relay.hpp) and talks to the peer through it: the handshake and all
+    // traffic stay end to end, the relay forwards ciphertext only. Both sides call connect_via_relay with the other's key
+    // (the rendezvous server gives it), at the same time; the session is pinned to that key. One relay per node. A node
+    // that only wants to be reachable through the relay calls relay_listen once; it then accepts peers that connect to
+    // it through the relay. is_relayed tells which sessions go through it.
+    Result<void> relay_listen(const Endpoint& relay);
+    Result<PeerHandle> connect_via_relay(const Endpoint& relay, const PublicKey& peer_key,
+                                         const ConnectOptions& options = {});
+    bool is_relayed(PeerHandle peer) const;
     void disconnect(PeerHandle peer);
 
     Result<void> send_to(PeerHandle peer, std::span<const std::uint8_t> data, SendFlags flags = SendFlags::None,

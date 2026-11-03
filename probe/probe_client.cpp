@@ -97,6 +97,8 @@ struct Options {
     std::string stun = probe::punch::kDefaultStun;
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
+    std::string relay;  // HOST:PORT of a zephyr relay server: fallback when punching fails
+    bool force_relay = false;  // go through the relay at once, to test that path
     int port = 0;
     bool transport_set = false;
     bool no_cc = false;
@@ -141,6 +143,9 @@ void usage() {
                  "                      lines (needs --room; the peer's key comes from the server and is pinned,\n"
                  "                      --expect-key must then match it)\n"
                  "  --room NAME         room name agreed with the peer (1 to 64 characters, no spaces)\n"
+                 "  --relay HOST:PORT   when punching has not worked after 15 s, go through this relay (zephyr_rendezvous\n"
+                 "                      --relay-port); the peer must pass the same option\n"
+                 "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
                  "  --port N            local UDP port (default: any)\n"
                  "  --no-cc             turn congestion control off (fixed window of 256 packets), to compare\n"
                  "  --pacing            spread packets over the round trip (NodeConfig::pacing)\n"
@@ -267,6 +272,12 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.room = *value;
+        } else if (arg == "--force-relay") {
+            options.force_relay = true;
+        } else if (arg == "--relay") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.relay = *value;
         } else if (arg == "--port") {
             const auto value = next(arg);
             if (!value || !parse_int(*value, options.port) || options.port < 0 || options.port > 65535) {
@@ -330,6 +341,14 @@ bool parse(Options& options, int argc, char** argv) {
     }
     if (options.rendezvous.empty() != options.room.empty()) {
         std::cerr << "--rendezvous and --room go together\n";
+        return false;
+    }
+    if (options.force_relay && options.relay.empty()) {
+        std::cerr << "--force-relay needs --relay HOST:PORT\n";
+        return false;
+    }
+    if (!options.relay.empty() && !options.punch) {
+        std::cerr << "--relay is a fallback for hole punching: use it with --punch or --rendezvous\n";
         return false;
     }
     if (!options.rendezvous.empty() && !options.target.empty()) {
@@ -713,12 +732,60 @@ public:
         bool ready = false;
         {
             std::unique_lock lock(state_.mutex);
-            const auto wait = options_.punch
-                                  ? std::chrono::duration_cast<std::chrono::milliseconds>(probe::punch::kTimeout)
-                                  : op_timeout();
+            const auto punch_wait = !options_.relay.empty() && punched
+                                        ? (options_.force_relay ? std::chrono::seconds(0) : probe::punch::kRelayAfter)
+                                        : probe::punch::kTimeout;
+            const auto wait = options_.punch ? std::chrono::duration_cast<std::chrono::milliseconds>(punch_wait)
+                                             : op_timeout();
             ready = state_.cv.wait_until(lock, started + wait, [&] {
                 return state_.connected || state_.disconnected || state_.errors > 0;
             });
+        }
+        // Hole punching did not work in time: the same handshake goes through the relay, which only forwards
+        // ciphertext. The peer does the same after the same delay, since both pass --relay.
+        bool through_relay = false;
+        if (!options_.relay.empty() && punched && punched->key) {
+            bool up = false;
+            {
+                std::lock_guard lock(state_.mutex);
+                up = state_.connected && !state_.disconnected;
+            }
+            if (!up) {
+                const auto relay = Endpoint::parse(options_.relay);
+                if (!relay) {
+                    results_.check(label_, "relay", false, "invalid --relay, expected HOST:PORT");
+                    return false;
+                }
+                std::cout << "hole punching did not work after "
+                          << (options_.force_relay ? 0 : probe::punch::kRelayAfter.count())
+                          << " s: falling back to the relay " << relay->to_string() << "\n"
+                          << std::flush;
+                node_->disconnect(peer_);
+                {
+                    // The abandoned attempt reports its end; wait for it so that it is not taken for the relayed one.
+                    std::unique_lock lock(state_.mutex);
+                    state_.cv.wait_for(lock, std::chrono::seconds(2), [&] { return state_.disconnected; });
+                }
+                {
+                    std::lock_guard lock(state_.mutex);
+                    state_.connected = false;
+                    state_.disconnected = false;
+                    state_.errors = 0;
+                    state_.error = Error::None;
+                }
+                const auto relayed = node_->connect_via_relay(*relay, *punched->key);
+                if (!relayed) {
+                    results_.check(label_, "relay", false,
+                                   "cannot reach the relay: " + std::string(zephyr::to_string(relayed.error())));
+                    return false;
+                }
+                peer_ = *relayed;
+                through_relay = true;
+                std::unique_lock lock(state_.mutex);
+                ready = state_.cv.wait_until(lock, Clock::now() + probe::punch::kTimeout, [&] {
+                    return state_.connected || state_.disconnected || state_.errors > 0;
+                });
+            }
         }
         if (!ready) {
             results_.check(label_, "handshake", false,
@@ -752,6 +819,9 @@ public:
         const double elapsed = millis(Clock::now() - started);
         results_.check(label_, "handshake", true, fixed(elapsed, 2) + " ms");
         results_.metric("connect", label_, "handshake_ms", elapsed, "ms");
+        if (punched) {
+            results_.check(label_, "path", true, through_relay ? "relayed (hole punching did not work)" : "direct");
+        }
         return true;
     }
 

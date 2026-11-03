@@ -23,6 +23,7 @@
 #include "congestion.hpp"
 #include "lanes.hpp"
 #include "platform/net.hpp"
+#include "relay_client.hpp"
 #include "zephyr/core/buffer_pool.hpp"
 #include "zephyr/crypto/cipher.hpp"
 #include "zephyr/crypto/handshake.hpp"
@@ -523,6 +524,9 @@ public:
     std::size_t poll(std::size_t max_events);
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
+    Result<void> relay_listen(const Endpoint& relay);
+    Result<PeerHandle> connect_via_relay(const Endpoint& relay, const PublicKey& peer_key, const ConnectOptions& options);
+    bool is_relayed(PeerHandle handle) const;
     void set_udp_loss_simulation(double probability) { loss_.store(probability, std::memory_order_relaxed); }
     void set_network_conditions(const NetworkConditions& conditions) { conditioner_.set(conditions); }
     Result<bool> test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout);
@@ -530,6 +534,7 @@ public:
 
     std::uint16_t port() const noexcept { return port_; }
     const PublicKey& public_key() const noexcept { return identity_.public_key(); }
+    const Identity& identity() const noexcept { return identity_; }
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;
     Result<PublicKey> peer_identity(PeerHandle handle) const;
@@ -757,6 +762,9 @@ private:
     std::mutex rendezvous_mutex_;
     std::condition_variable rendezvous_cv_;
     std::optional<Endpoint> rendezvous_server_;
+    // Relay client (F2): the loopback routes that carry relayed sessions. relay_mutex_ is a leaf lock.
+    mutable std::mutex relay_mutex_;
+    std::unique_ptr<RelayClient> relay_;
     std::uint16_t rendezvous_probe_port_ = 0;  // the server's second port (Probe/Observed), once Registered said it
     std::deque<std::vector<Byte>> rendezvous_inbox_;
     // NAT keep-alive: after a STUN lookup, binding requests go to the same server until a UDP session starts (mutex_).

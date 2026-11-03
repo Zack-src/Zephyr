@@ -52,6 +52,8 @@ set(ZEPHYR_SOURCES
     src/transport/endpoint.cpp
     src/node.cpp
     src/rendezvous.cpp
+    src/relay.cpp
+    src/relay_client.cpp
     src/session.cpp
     src/tcp.cpp
     src/udp.cpp

@@ -492,6 +492,58 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
     }
 }
 
+// --- Relay (F2) ------------------------------------------------------------------------------------------------------
+
+// Starts the relay client for `relay`, or reuses the one running. One relay per node.
+static Result<RelayClient*> ensure_relay(NodeImpl& self, std::unique_ptr<RelayClient>& slot, const Endpoint& relay,
+                                         bool accept_incoming, std::uint16_t node_port,
+                                         std::chrono::milliseconds timeout) {
+    if (slot) {
+        if (!(slot->relay() == relay)) return Error::InvalidArgument;
+        if (accept_incoming) slot->accept_incoming(true);
+        return slot.get();
+    }
+    auto client = std::make_unique<RelayClient>(self.identity(), relay, node_port, accept_incoming);
+    if (auto started = client->start(timeout); !started) return started.error();
+    slot = std::move(client);
+    return slot.get();
+}
+
+Result<void> NodeImpl::relay_listen(const Endpoint& relay) {
+    if (!running_) return Error::NotRunning;
+    std::lock_guard lock(relay_mutex_);
+    auto client = ensure_relay(*this, relay_, relay, true, port_, config_.relay_registration_timeout);
+    if (!client) return client.error();
+    return {};
+}
+
+Result<PeerHandle> NodeImpl::connect_via_relay(const Endpoint& relay, const PublicKey& peer_key,
+                                               const ConnectOptions& options) {
+    if (!running_) return Error::NotRunning;
+    if (peer_key == identity_.public_key()) return Error::InvalidArgument;
+    Endpoint local;
+    {
+        std::lock_guard lock(relay_mutex_);
+        auto client = ensure_relay(*this, relay_, relay, false, port_, config_.relay_registration_timeout);
+        if (!client) return client.error();
+        auto route = client.value()->route(peer_key);
+        if (!route) return route.error();
+        local = route.value();
+    }
+    ConnectOptions through = options;
+    through.transport = Transport::Udp;
+    through.hole_punch = true;  // both sides handshake at the same time
+    through.expected_key = peer_key;
+    return connect(local, through);
+}
+
+bool NodeImpl::is_relayed(PeerHandle handle) const {
+    const auto remote = remote_endpoint(handle);
+    if (!remote) return false;
+    std::lock_guard lock(relay_mutex_);
+    return relay_ && relay_->is_route(remote.value());
+}
+
 // --- Staging (B3) ---------------------------------------------------------------------------------------------------
 
 // Room for one more packet at the end of the peer's batch. Marks the peer so its packets go out when the lock scope

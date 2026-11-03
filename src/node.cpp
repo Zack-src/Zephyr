@@ -77,6 +77,12 @@ Result<RendezvousResult> Node::rendezvous(const Endpoint& server, std::string_vi
 std::uint16_t Node::port() const noexcept { return impl_->port(); }
 const PublicKey& Node::public_key() const noexcept { return impl_->public_key(); }
 std::vector<PeerHandle> Node::peers() const { return impl_->peers(); }
+Result<void> Node::relay_listen(const Endpoint& relay) { return impl_->relay_listen(relay); }
+Result<PeerHandle> Node::connect_via_relay(const Endpoint& relay, const PublicKey& peer_key,
+                                           const ConnectOptions& options) {
+    return impl_->connect_via_relay(relay, peer_key, options);
+}
+bool Node::is_relayed(PeerHandle peer) const { return impl_->is_relayed(peer); }
 Result<Endpoint> Node::remote_endpoint(PeerHandle peer) const { return impl_->remote_endpoint(peer); }
 Result<PublicKey> Node::peer_identity(PeerHandle peer) const { return impl_->peer_identity(peer); }
 Result<PeerStats> Node::peer_stats(PeerHandle peer) const { return impl_->peer_stats(peer); }
@@ -586,6 +592,10 @@ void NodeImpl::run() {
 }
 
 void NodeImpl::shutdown() {
+    {
+        std::lock_guard relay_lock(relay_mutex_);
+        relay_.reset();
+    }
     {
         std::lock_guard lock(mutex_);
         Scope scope(*this, loop_outbox_);

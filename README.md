@@ -66,6 +66,7 @@ node.send_to(peer.value(), payload, zephyr::SendFlags::Compress | zephyr::SendFl
   - Avec `NodeConfig::dispatch = DispatchMode::Manual`, ils ne s'exécutent que dans `node.poll()`, sur le thread qui l'appelle (par exemple en début de frame).
   - `on_authenticate` reste synchrone, appelé pendant le handshake.
 - `stats()` donne les compteurs internes : datagrammes, appels système, envois groupés, acks, réémissions. Les compteurs sont atomiques et lus sans verrou : chacun est exact, mais l'ensemble n'est pas un instantané cohérent. `messages_queued` ne compte que les envois acceptés dans la file. `stats()`, `peers()`, `remote_endpoint()` et `peer_identity()` n'attendent pas le thread réseau.
+- Relais (`include/zephyr/relay.hpp`) : quand la perforation échoue (NAT symétrique, CGNAT), `connect_via_relay(relay, clé_du_pair)` fait passer la session par un `RelayService` (`zephyr_rendezvous --relay-port`). Le handshake et tout le trafic restent de bout en bout : le relais ne transmet que du chiffré et ne garde aucun état de session. Les deux côtés appellent `connect_via_relay` en même temps ; `relay_listen(relay)` suffit à un nœud qui veut seulement être joignable ; `is_relayed(peer)` dit quelles sessions passent par le relais. Voir `docs/TODO_RENDEZVOUS.md`.
 - `discover_public_endpoint(stun_server)` donne l'adresse publique vue par un serveur STUN (sur le même socket UDP que les sessions).
 
 ### Sécurité
@@ -163,6 +164,6 @@ dépannage) : `docs/TEST_REEL.md`. Reste à faire (serveur de rendez-vous, relai
 ## Limites actuelles
 
 - IPv4 uniquement.
-- UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets de 1 400 octets au plus, sans découverte du MTU du chemin. Contrôle de congestion sans pacing : une montée en charge envoie des rafales (voir `docs/OPTIMIZATION_PLAN_V2.md`, F1), et sur une file d'attente très courte le débit fiable reste sous celui de la fenêtre fixe. QUIC n'est pas implémenté.
+- UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets de 1 400 octets au plus, sans découverte du MTU du chemin. Contrôle de congestion sans pacing : une montée en charge envoie des rafales (voir `docs/OPTIMIZATION_PLAN_V2.md`, F1), et sur une file d'attente très courte le débit fiable reste sous celui de la fenêtre fixe. QUIC n'est pas implémenté. Le relais ne transporte que de l'UDP et plafonne le débit par IP (5 000 datagrammes/s par défaut).
 - Le hole punching suppose que les deux pairs connaissent leurs adresses publiques respectives (via STUN puis un canal de signalisation à fournir par l'application) et appellent `connect` en même temps.
 - L'API est à base de callbacks ; pas d'adaptation coroutines pour l'instant.

@@ -100,7 +100,35 @@ Still to do:
   is a manual test (`docs/TEST_REEL.md`, "Tests qui demandent une personne").
 - Same server can later introduce peers for the path-optimization work (`docs/TODO_PATH_OPTIMIZATION.md`, step 2).
 
-## 2. Relay fallback (roadmap F2)
+## 2. Relay fallback (roadmap F2): done, to be tried on a real symmetric NAT
+
+*Done:* `zephyr::RelayServer` / `RelayService` (`include/zephyr/relay.hpp`, `src/relay.cpp`), `zephyr_rendezvous
+--relay-port N` (same process, another UDP port), and on the client `Node::connect_via_relay(relay, peer_key)`,
+`Node::relay_listen(relay)` and `Node::is_relayed(peer)`. The probes take `--relay HOST:PORT` (fallback after 15 s of
+failed punching, `udp/path` says `relayed` or `direct`) and `--force-relay` (skip the wait, to test the relay path).
+
+How it works: a node registers its public key on the relay from its own UDP socket (signed, after echoing a stateless
+cookie, like the rendezvous server). Data goes `client -> relay -> client` in a 37 byte envelope naming the destination
+key (source key on the way out); the relay keeps no session state, only the key-to-address table, and sees only
+ciphertext. On the node, `RelayClient` (`src/relay_client.cpp`) presents each remote peer as a loopback UDP endpoint: the
+node connects to `127.0.0.1:P` like to any UDP peer, so the Zephyr handshake, rekeying, congestion control, lanes, the
+clock sync and every other feature run end to end through the relay unchanged. Both sides call `connect_via_relay` at
+the same time (simultaneous open), each pinning the other's key; the keys come from the rendezvous server.
+
+Abuse limits of the relay: a token bucket per source IP (5 000 datagrams/s, burst 10 000 by default, `--relay-rate`),
+stateless cookie before any state, signed registrations, registrations expire after 40 s without refresh (the client
+refreshes every 10 s), at most 8 keys per source IP and 100 000 in all, Data only from a registered address, and a reply
+never larger than the datagram that caused it. Tests (`tests/test_relay.cpp`): forwarding keeps size and names the
+source, an unverified source gets a smaller challenge and creates nothing, forged and stolen registrations, spoofed
+sources and unknown destinations, expiry and empty state, a key that moves, caps, rate limit, two nodes exchanging
+reliable and fragmented messages through a real relay on loopback, a listening node accepting a peer, traffic for an
+unregistered key dropped, and the registration timeout. The whole probe battery passes through the relay on loopback
+(19 of 19, with `--relay-rate` raised: the default rate limit drops a bulk flood on purpose).
+
+Still to do: try it between a symmetric NAT or CGNAT and a normal box (`docs/TEST_REEL.md`, "Tests qui demandent une
+personne"); a TCP relay for networks that block UDP altogether; a measure of the relay's cost in latency and
+throughput; the same relay for the path-optimization tunnel (`docs/TODO_PATH_OPTIMIZATION.md`, step 4); the old text
+below is the original plan.
 
 When punching fails (symmetric NAT, CGNAT), traffic goes through a relay that only forwards opaque, already-encrypted
 datagrams (DERP-style). It can live in the same process as the rendezvous server.

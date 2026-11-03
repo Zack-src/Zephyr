@@ -178,6 +178,9 @@ inline std::optional<Peer> obtain_peer(const std::string& given, const std::stri
 // instead of by hand. The registration leaves from the node's socket, so the address the server reports is the NAT
 // mapping the session will use. The peer's key comes from the server's answer and is pinned; --expect-key (a key given
 // out of band) is stronger: it must match, or someone else took the room.
+// With --relay, hole punching is given this long before both sides fall back to the relay.
+inline constexpr std::chrono::seconds kRelayAfter{15};
+
 inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& server, const std::string& room,
                                       const std::string& expect_key, const std::function<bool()>& cancelled) {
     const auto endpoint = zephyr::Endpoint::parse(server);

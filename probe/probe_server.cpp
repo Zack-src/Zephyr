@@ -98,6 +98,8 @@ struct Options {
     std::string expect_key;
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
+    std::string relay;  // HOST:PORT of a zephyr relay server (zephyr_rendezvous --relay-port): fallback when punching fails
+    bool force_relay = false;  // go through the relay at once, to test that path
     probe::conditions::Options net;
 };
 
@@ -123,6 +125,9 @@ void usage() {
                  "  --rendezvous HOST:PORT  hole punching through a zephyr_rendezvous server instead of pasting\n"
                  "                      lines (needs --room; the peer's key comes from the server and is pinned)\n"
                  "  --room NAME         room name agreed with the peer (1 to 64 characters, no spaces)\n"
+                 "  --relay HOST:PORT   when punching has not worked after 15 s, go through this relay (zephyr_rendezvous\n"
+                 "                      --relay-port); the peer must pass the same option\n"
+                 "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
                  "  --help              show this text\n"
               << probe::conditions::kUsage;
 }
@@ -205,6 +210,12 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.room = *value;
+        } else if (arg == "--force-relay") {
+            options.force_relay = true;
+        } else if (arg == "--relay") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.relay = *value;
         } else {
             std::cerr << "unknown option: " << arg << "\n";
             usage();
@@ -213,6 +224,10 @@ bool parse(Options& options, int argc, char** argv) {
     }
     if (options.rendezvous.empty() != options.room.empty()) {
         std::cerr << "--rendezvous and --room go together\n";
+        return false;
+    }
+    if (!options.relay.empty() && !options.punch) {
+        std::cerr << "--relay is a fallback for hole punching: use it with --punch, --peer or --rendezvous\n";
         return false;
     }
     if (!options.rendezvous.empty() && !options.peer.empty()) {
@@ -327,6 +342,10 @@ public:
         if (options_.punch) punch();
         while (g_stop == 0) {
             std::this_thread::sleep_for(100ms);
+            if (punching_ && !relayed_ && !options_.relay.empty() && connected_.load() == 0 &&
+                Clock::now() - punch_started_ > (options_.force_relay ? 0s : probe::punch::kRelayAfter)) {
+                relay_fallback();
+            }
             if (punching_ && connected_.load() == 0 && Clock::now() - punch_started_ > probe::punch::kTimeout) {
                 punching_ = false;
                 std::cout << "no peer after " << probe::punch::kTimeout.count()
@@ -375,8 +394,31 @@ private:
             return;
         }
         log_line("punching towards " + peer->endpoint.to_string() + ", waiting for the peer");
+        punch_key_ = peer->key;
+        punch_handle_ = *handle;
         punch_started_ = Clock::now();
         punching_ = true;
+    }
+
+    // Hole punching did not work in time: the same handshake goes through the relay, which only forwards ciphertext.
+    // The peer does the same after the same delay, since both pass --relay.
+    void relay_fallback() {
+        relayed_ = true;
+        const auto relay = zephyr::Endpoint::parse(options_.relay);
+        if (!relay || !punch_key_) {
+            std::cerr << (relay ? "no peer key to reach through the relay\n" : "invalid --relay, expected HOST:PORT\n");
+            return;
+        }
+        std::cout << "hole punching did not work after " << probe::punch::kRelayAfter.count()
+                  << " s: falling back to the relay " << relay->to_string() << "\n"
+                  << std::flush;
+        if (punch_handle_) node_->disconnect(*punch_handle_);
+        const auto handle = node_->connect_via_relay(*relay, *punch_key_);
+        if (!handle) {
+            std::cerr << "relay failed: " << zephyr::to_string(handle.error()) << "\n";
+            return;
+        }
+        punch_started_ = Clock::now();  // a fresh wait for the relayed handshake
     }
 
     std::string label(PeerHandle peer) const { return "peer " + std::to_string(peer.id.value); }
@@ -786,6 +828,9 @@ private:
     std::unique_ptr<Node> node_;
     std::atomic<int> connected_{0};
     bool punching_ = false;
+    bool relayed_ = false;
+    std::optional<zephyr::PublicKey> punch_key_;
+    std::optional<PeerHandle> punch_handle_;
     Clock::time_point punch_started_;
     std::map<std::uint64_t, PeerInfo> peers_;
     std::map<StreamKey, ActiveStream> streams_;
