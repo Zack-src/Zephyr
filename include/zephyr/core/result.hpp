@@ -30,6 +30,7 @@ enum class Error : std::uint8_t {
     Closed,
     StunFailed,
     RendezvousRejected,
+    RendezvousPeerMismatch,
 };
 
 constexpr std::string_view to_string(Error error) noexcept {
@@ -56,6 +57,7 @@ constexpr std::string_view to_string(Error error) noexcept {
         case Error::Closed: return "closed";
         case Error::StunFailed: return "stun failure";
         case Error::RendezvousRejected: return "rejected by the rendezvous server";
+        case Error::RendezvousPeerMismatch: return "the room holds a different key than the expected peer's";
     }
     return "unknown";
 }

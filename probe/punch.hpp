@@ -203,11 +203,14 @@ inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& ser
     zephyr::RendezvousOptions options;
     options.timeout = kTimeout;
     options.cancelled = cancelled;
+    options.expected_peer = pinned;
     const auto met = node.rendezvous(*endpoint, room, options);
     if (!met) {
         std::cerr << "rendezvous failed: " << zephyr::to_string(met.error());
         if (met.error() == zephyr::Error::Timeout) {
             std::cerr << " (no peer joined the room, or the server cannot be reached: UDP port filtered?)";
+        } else if (met.error() == zephyr::Error::RendezvousPeerMismatch) {
+            std::cerr << " (someone else is in room '" << room << "': use another room name)";
         } else if (met.error() == zephyr::Error::InvalidArgument) {
             std::cerr << " (room names are 1 to 64 printable characters, no spaces)";
         }

@@ -79,8 +79,14 @@ Still to do:
   (`RendezvousStats::reintroductions`). Tests: `rendezvous_server_repeats_the_introduction_to_a_side_that_missed_it`,
   `rendezvous_server_can_forget_a_pair_at_once`. The pair is no longer forgotten at once, so a side that restarts in
   the same room within 10 s with the same key is told about the old peer.
-- The room name is the only shared secret: whoever guesses it first can take the peer's place (the pinned key then only
-  proves that the session reaches whoever registered). `--expect-key` closes it; signed invitations (F9) would too.
+- [x] The room name was the only shared secret. *Done:* `RendezvousOptions::expected_peer` (`--expect-key` in the
+  probes) is sent, signed, with the registration. The server introduces two keys only if each side that named an
+  expected key meets exactly that key; a newcomer who does not match is refused with `Error::RendezvousPeerMismatch`
+  and the room keeps waiting (`RendezvousStats::key_mismatches`). Someone who guesses the room name can no longer take
+  the friend's place, nor make the friend connect to them. Without `expected_peer` the old behaviour stays (first come).
+  Wire version 3. Tests: `rendezvous_server_only_introduces_keys_that_match_what_each_side_expects`,
+  `rendezvous_node_refuses_a_room_held_by_another_key`. Signed, expiring invitations from a central server (F9) are
+  still to do.
 - [x] Symmetric-NAT warning in rendezvous mode. *Done:* the server opens a second UDP port (the next one, or any free
   one) and announces it in `Registered` and `Introduce` (wire version 2). The client sends a padded `Probe` to it from
   the session socket and the server answers `Observed` with the address it saw. A public port that differs from the one

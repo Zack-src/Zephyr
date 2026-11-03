@@ -89,6 +89,26 @@ std::vector<Byte> register_in(RendezvousServer& server, const Identity& identity
     return packet;
 }
 
+// Like register_in, naming the key the sender expects to meet.
+void register_expecting(RendezvousServer& server, const Identity& identity, const std::string& room,
+                        const PublicKey& expect, const Endpoint& from, ServerClock::time_point now,
+                        std::vector<RendezvousDatagram>& answer) {
+    const auto first =
+        feed(server, wire::encode_register(identity, fresh_nonce(), wire::Cookie{}, room, expect), from, now);
+    ZCHECK_EQ(first.size(), 1u);
+    ZCHECK(type_of(first[0]) == wire::Type::Challenge);
+    answer = feed(server, wire::encode_register(identity, fresh_nonce(), cookie_of(first[0]), room, expect), from, now);
+}
+
+Byte reject_reason(const RendezvousDatagram& datagram) {
+    wire::Reader in(datagram.data.data(), datagram.data.size());
+    ZCHECK(in.header() == wire::Type::Reject);
+    wire::Nonce nonce{};
+    Byte reason = 0;
+    ZCHECK(in.bytes(nonce) && in.u8(reason) && in.done());
+    return reason;
+}
+
 Endpoint loopback(std::uint16_t port) {
     Endpoint endpoint;
     endpoint.address = {127, 0, 0, 1};
@@ -207,6 +227,45 @@ ZTEST(rendezvous_server_can_forget_a_pair_at_once) {
     ZCHECK_EQ(answer.size(), 1u);
     ZCHECK(type_of(answer[0]) == wire::Type::Registered);
     ZCHECK_EQ(server.stats().reintroductions, 0u);
+}
+
+ZTEST(rendezvous_server_only_introduces_keys_that_match_what_each_side_expects) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    const Identity mallory;
+    const Endpoint at_alice = address(1, 40001);
+    const Endpoint at_bob = address(2, 50002);
+    const Endpoint at_mallory = address(3, 60003);
+    std::vector<RendezvousDatagram> answer;
+
+    // Alice waits for Bob's key. Whoever guesses the room name first is turned away and the room goes on waiting.
+    register_expecting(server, alice, "secret-ish", bob.public_key(), at_alice, t0, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    register_expecting(server, mallory, "secret-ish", alice.public_key(), at_mallory, t0 + 100ms, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK_EQ(reject_reason(answer[0]), static_cast<Byte>(wire::Reason::KeyMismatch));
+    (void)register_in(server, mallory, "secret-ish", at_mallory, t0 + 200ms, answer);  // expects nobody in particular
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK_EQ(reject_reason(answer[0]), static_cast<Byte>(wire::Reason::KeyMismatch));
+    ZCHECK_EQ(server.rooms(), 1u);
+    ZCHECK_EQ(server.stats().introductions, 0u);
+    ZCHECK_EQ(server.stats().key_mismatches, 2u);
+
+    // Bob arrives, expecting Alice: introduced.
+    register_expecting(server, bob, "secret-ish", alice.public_key(), at_bob, t0 + 300ms, answer);
+    ZCHECK_EQ(answer.size(), 4u);
+    ZCHECK_EQ(server.stats().introductions, 1u);
+    ZCHECK_EQ(server.rooms(), 0u);
+
+    // The other direction: the one who waits names nobody, the newcomer expects someone else.
+    (void)register_in(server, alice, "other", at_alice, t0 + 20s, answer);
+    register_expecting(server, bob, "other", mallory.public_key(), at_bob, t0 + 21s, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK_EQ(reject_reason(answer[0]), static_cast<Byte>(wire::Reason::KeyMismatch));
+    ZCHECK_EQ(server.rooms(), 1u);
 }
 
 ZTEST(rendezvous_server_answers_probes_from_its_probe_port_without_amplifying) {
@@ -606,6 +665,41 @@ ZTEST(rendezvous_client_gives_no_nat_verdict_without_a_probe_port) {
     ZCHECK(theirs);
     ZCHECK(!mine->symmetric_nat.has_value());
     ZCHECK(!theirs->symmetric_nat.has_value());
+}
+
+ZTEST(rendezvous_node_refuses_a_room_held_by_another_key) {
+    RendezvousService service;
+    ZCHECK(service.start(0, "127.0.0.1"));
+    const Endpoint server = loopback(service.port());
+    Node squatter(local_config());
+    Node friend_node(local_config());
+    Node wanted(local_config());
+    ZCHECK(squatter.start());
+    ZCHECK(friend_node.start());
+    ZCHECK(wanted.start());
+
+    std::atomic<bool> give_up{false};
+    RendezvousOptions waiting;
+    waiting.timeout = 10s;
+    waiting.cancelled = [&] { return give_up.load(); };
+    auto held = std::async(std::launch::async, [&] { return squatter.rendezvous(server, "guessed", waiting); });
+    ZCHECK(ztest::wait_until([&] { return service.rooms() == 1; }));
+
+    // The friend asked for the wanted node's key: the squatter's room is refused, with the specific error.
+    RendezvousOptions friend_options;
+    friend_options.timeout = 5s;
+    friend_options.expected_peer = wanted.public_key();
+    ZCHECK(friend_node.rendezvous(server, "guessed", friend_options).error() == Error::RendezvousPeerMismatch);
+    ZCHECK_EQ(service.stats().introductions, 0u);
+    ZCHECK_EQ(service.rooms(), 1u);
+
+    // Naming the squatter's key instead is accepted.
+    friend_options.expected_peer = squatter.public_key();
+    const auto met = friend_node.rendezvous(server, "guessed", friend_options);
+    ZCHECK(met);
+    ZCHECK(met->peer_key == squatter.public_key());
+    give_up = true;
+    (void)held.get();
 }
 
 ZTEST(rendezvous_peer_never_shows_up) {

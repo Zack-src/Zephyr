@@ -44,6 +44,7 @@ struct Source {
 
 struct Room {
     PublicKey key{};
+    std::optional<PublicKey> expect;  // the key it wants to meet
     Endpoint endpoint;
     wire::Nonce nonce{};
     std::uint32_t source = 0;
@@ -222,6 +223,17 @@ struct RendezvousServer::Impl {
 
         auto room = rooms.find(message->room);
         if (room != rooms.end() && room->second.key != message->key) {
+            // Each side that named the key it expects must meet exactly that key. Otherwise the newcomer is turned
+            // away and the room keeps waiting for the right one.
+            if ((room->second.expect && *room->second.expect != message->key) ||
+                (message->expect && *message->expect != room->second.key)) {
+                ++stats.key_mismatches;
+                wire::Writer reject(wire::Type::Reject);
+                reject.bytes(message->nonce);
+                reject.u8(static_cast<Byte>(wire::Reason::KeyMismatch));
+                push(out, from, std::move(reject.data()));
+                return;
+            }
             introduce(out, room->second.endpoint, room->second.nonce, from, message->key);
             introduce(out, from, message->nonce, room->second.endpoint, room->second.key);
             ++stats.introductions;
@@ -259,6 +271,7 @@ struct RendezvousServer::Impl {
             }
             Room created;
             created.key = message->key;
+            created.expect = message->expect;
             created.source = ip;
             created.created = now;
             room = rooms.emplace(message->room, created).first;
@@ -274,6 +287,7 @@ struct RendezvousServer::Impl {
             }
             ++stats.refreshed;
         }
+        room->second.expect = message->expect;
         room->second.endpoint = from;
         room->second.nonce = message->nonce;
         room->second.refreshed = now;

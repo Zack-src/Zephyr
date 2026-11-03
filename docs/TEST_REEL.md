@@ -224,7 +224,8 @@ punching towards 203.0.113.7:51234, waiting for the peer (up to 180 s)
 - La clé reçue du serveur est **épinglée** : la session est refusée si l'autre PC n'a pas cette clé. Le serveur ne voit
   que des adresses et des clés publiques ; le contenu reste chiffré de bout en bout. Mais quiconque devine le nom du
   salon peut s'y inscrire à la place de l'ami : choisir un nom peu devinable, ou ajouter `--expect-key CLÉ` (la clé
-  de l'ami, reçue par un autre canal) pour refuser tout autre arrivant (`someone else joined room`).
+  de l'ami, reçue par un autre canal) la clé attendue est envoyée au serveur (signée avec l'inscription), qui refuse alors tout autre arrivant dans le
+  salon (`the room holds a different key`) et laisse le salon attendre le bon.
 - Le serveur ouvre aussi un **second port UDP** (le port suivant, ou un port libre) et l'annonce aux clients : le
   testeur lui envoie une sonde depuis le socket de la session et compare l'adresse publique vue des deux ports. Si le
   port change, il affiche `WARNING: the public port changes with the destination (symmetric NAT or CGNAT)` ; sinon
@@ -555,4 +556,5 @@ résultat attendu est donné ; noter la date, les deux réseaux et le verdict.
 | --- | --- | --- |
 | Rendezvous sur VPS | `zephyr_rendezvous` sur un VPS (port UDP 9300 **et** le port de sonde ouverts), puis `zephyr_probe_server --rendezvous` et `zephyr_probe --rendezvous` depuis deux connexions domestiques différentes, même salon | les deux affichent `peer:` puis la batterie passe (`RESULT: PASS`) |
 | Détection de NAT symétrique | même test depuis un box classique, puis depuis un partage de connexion 4G/5G (CGNAT) | box : `NAT mapping is stable across destinations` ; 4G/5G : `WARNING: the public port changes ...` (si le verdict manque, le port de sonde est filtré) |
+| Salon deviné | une troisième machine s'inscrit dans le salon avant l'ami, puis l'ami arrive avec `--expect-key` | l'ami reçoit `the room holds a different key` ; la troisième machine n'est jamais présentée |
 | Introduction perdue | pendant le rendez-vous, couper une des deux connexions une seconde juste après l'arrivée du second pair (ou perdre les paquets avec un pare-feu) | la machine qui a raté l'introduction la reçoit à l'inscription suivante (pas d'attente jusqu'au délai) |

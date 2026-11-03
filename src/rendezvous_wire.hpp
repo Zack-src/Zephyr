@@ -5,7 +5,8 @@
 // packet (magic 0x5A50 little endian, first byte 0x50) nor a STUN message (first two bits zero), so the node's UDP
 // socket can carry the three kinds. Integers are big endian.
 //
-//   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) signature(64)
+//   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) expect(1) [expect_key(32)]
+//                                signature(64)       expect is 1 when the client names the key it expects to meet
 //   Challenge  server -> client  nonce(16) cookie(16) observed(6)
 //   Registered server -> client  nonce(16) observed(6) room_ttl_s(2) probe_port(2)
 //   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4) probe_port(2)
@@ -36,7 +37,7 @@
 
 namespace zephyr::rendezvous_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 2};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 3};
 inline constexpr std::size_t kNonceSize = 16;
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kMaxRoom = 64;
@@ -59,6 +60,7 @@ enum class Type : Byte {
 enum class Reason : Byte {
     TooManyRooms = 1,      // the server holds its maximum of waiting rooms
     TooManyForSource = 2,  // this source address already waits in too many rooms
+    KeyMismatch = 3,       // the room's key is not the one this client expects, or it expects another key than yours
 };
 
 inline bool is_rendezvous(const Byte* data, std::size_t size) {
@@ -153,19 +155,22 @@ struct Register {
     Cookie cookie{};
     PublicKey key{};
     std::string room;
+    std::optional<PublicKey> expect;  // the key the sender wants to meet
     Signature signature{};
     std::size_t signed_size = 0;  // bytes covered by the signature
 };
 
 // Builds a signed Register.
 inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& nonce, const Cookie& cookie,
-                                         std::string_view room) {
+                                         std::string_view room, const std::optional<PublicKey>& expect = std::nullopt) {
     Writer out(Type::Register);
     out.bytes(nonce);
     out.bytes(cookie);
     out.bytes(identity.public_key());
     out.u8(static_cast<Byte>(room.size()));
     out.bytes(reinterpret_cast<const Byte*>(room.data()), room.size());
+    out.u8(expect ? 1 : 0);
+    if (expect) out.bytes(*expect);
     const Signature signature = identity.sign(BufferView(out.data().data(), out.data().size()));
     out.bytes(signature);
     return std::move(out.data());
@@ -181,6 +186,13 @@ inline std::optional<Register> decode_register(Reader& in) {
     if (room_size == 0 || room_size > kMaxRoom) return std::nullopt;
     message.room.resize(room_size);
     if (!in.bytes(reinterpret_cast<Byte*>(message.room.data()), room_size)) return std::nullopt;
+    Byte expects = 0;
+    if (!in.u8(expects) || expects > 1) return std::nullopt;
+    if (expects == 1) {
+        PublicKey expected{};
+        if (!in.bytes(expected)) return std::nullopt;
+        message.expect = expected;
+    }
     message.signed_size = in.offset();
     if (!in.bytes(message.signature) || !in.done()) return std::nullopt;
     if (!valid_room(message.room)) return std::nullopt;

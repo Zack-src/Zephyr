@@ -201,6 +201,10 @@ struct RendezvousOptions {
     std::chrono::milliseconds retry_interval{1000};
     // Polled while waiting; returning true gives up with Error::Closed.
     std::function<bool()> cancelled;
+    // The key the other peer must have, given out of band. Sent (signed) with the registration: the server introduces
+    // two keys only if each one's expectation, when it has one, matches the other, so someone who guesses the room name
+    // is refused (Error::RendezvousPeerMismatch) instead of taking the friend's place.
+    std::optional<PublicKey> expected_peer;
 };
 
 struct RendezvousResult {
@@ -268,7 +272,8 @@ public:
                                               std::chrono::milliseconds timeout = std::chrono::seconds(3));
 
     // Registers this node's key in `room` on a zephyr_rendezvous server and blocks until a second key joins the room
-    // (or the timeout: Error::Timeout; a refusal from the server: Error::RendezvousRejected). Room names are 1 to 64
+    // (or the timeout: Error::Timeout; a refusal from the server: Error::RendezvousRejected; a key that is not
+    // options.expected_peer: Error::RendezvousPeerMismatch). Room names are 1 to 64
     // printable ASCII characters without spaces. The registration is signed with the node's identity. Then connect to
     // result.peer with hole_punch and expected_key = result.peer_key, at result.start_at.
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room,

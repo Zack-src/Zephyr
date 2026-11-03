@@ -390,7 +390,7 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
             random_bytes(nonce);
             sent.push_back(nonce);
             if (sent.size() > 32) sent.pop_front();
-            const auto packet = wire::encode_register(identity_, nonce, cookie, room);
+            const auto packet = wire::encode_register(identity_, nonce, cookie, room, options.expected_peer);
             {
                 std::shared_lock io(io_mutex_);
                 if (!running_) return Error::NotRunning;
@@ -483,7 +483,8 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
             case wire::Type::Reject: {
                 Byte reason = 0;
                 if (!in.u8(reason) || !in.done()) break;
-                return Error::RendezvousRejected;
+                return reason == static_cast<Byte>(wire::Reason::KeyMismatch) ? Error::RendezvousPeerMismatch
+                                                                              : Error::RendezvousRejected;
             }
             default:
                 break;

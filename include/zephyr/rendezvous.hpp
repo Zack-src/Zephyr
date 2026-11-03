@@ -68,6 +68,7 @@ struct RendezvousStats {
     std::uint64_t reintroductions = 0;  // introductions sent again to a side that registered after the pair was formed
     std::uint64_t rejected = 0;       // room caps
     std::uint64_t probes = 0;         // probes answered
+    std::uint64_t key_mismatches = 0;  // arrivals turned away because of an expected key
     std::uint64_t rooms_expired = 0;
 };
 
