@@ -585,6 +585,31 @@ void NodeImpl::path_seen(Peer& peer, const Endpoint& from) {
     send_path_packet(peer, PacketKind::PathChallenge, probe.token, from);
 }
 
+Result<void> NodeImpl::probe_path(PeerHandle handle, const Endpoint& candidate) {
+    if (candidate.v6 && !config_.enable_ipv6) return Error::InvalidArgument;
+    Outbox& box = local_outbox();
+    Result<void> result = Error::NotRunning;
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
+        result = [&]() -> Result<void> {
+            if (!running_) return Error::NotRunning;
+            Peer* peer = find_peer(handle.id);
+            if (peer == nullptr) return Error::PeerNotFound;
+            if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
+            if (peer->transport != Transport::Udp || !config_.allow_migration || peer->remote == candidate) {
+                return Error::InvalidArgument;
+            }
+            now_ = Clock::now();
+            path_seen(*peer, candidate);
+            wake();
+            return {};
+        }();
+    }
+    execute(box);
+    return result;
+}
+
 // A small sealed packet to `to`, which is not the peer's usual address: what is already staged for the usual address
 // goes first, and the packet leaves in a batch of its own.
 void NodeImpl::send_path_packet(Peer& peer, PacketKind kind, const std::array<Byte, 8>& token, const Endpoint& to) {

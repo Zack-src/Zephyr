@@ -161,7 +161,14 @@ ZTEST(relay_server_drops_data_from_unregistered_sources_and_for_unknown_destinat
     ZCHECK(feed(server, wire::encode_data(nobody.public_key(), payload.data(), 3), at_alice, t0 + 1s).empty());
     ZCHECK_EQ(server.stats().unknown_destination, 1u);
     // Unregistered source (a spoofed address, for instance), known destination.
-    ZCHECK(feed(server, wire::encode_data(alice.public_key(), payload.data(), 3), address(9, 9), t0 + 1s).empty());
+    // It is told so, with a datagram smaller than the one it sent (no amplification).
+    const auto spoofed_data = wire::encode_data(alice.public_key(), payload.data(), 3);
+    const auto told = feed(server, spoofed_data, address(9, 9), t0 + 1s);
+    ZCHECK_EQ(told.size(), 1u);
+    ZCHECK(told[0].to == address(9, 9));
+    ZCHECK_EQ(told[0].data.size(), wire::kHeader);
+    ZCHECK(told[0].data.size() < spoofed_data.size());
+    ZCHECK(wire::kind_of(told[0].data.data()) == wire::Kind::Unregistered);
     ZCHECK_EQ(server.stats().unregistered_source, 1u);
     // Malformed: no payload, payload too big, not a relay message.
     ZCHECK(feed(server, wire::encode_data(alice.public_key(), payload.data(), 0), at_alice, t0 + 1s).empty());
@@ -190,7 +197,10 @@ ZTEST(relay_server_expires_registrations_and_forgets_everything) {
     ZCHECK_EQ(server.clients(), 1u);
     ZCHECK_EQ(server.stats().expired, 1u);
     ZCHECK(feed(server, wire::encode_data(bob.public_key(), payload.data(), 1), address(1, 1), t0 + 13s).empty());
-    ZCHECK(feed(server, wire::encode_data(alice.public_key(), payload.data(), 1), address(2, 2), t0 + 13s).empty());
+    // Bob's registration expired: he is told, and his data goes nowhere.
+    const auto bob_told = feed(server, wire::encode_data(alice.public_key(), payload.data(), 1), address(2, 2), t0 + 13s);
+    ZCHECK_EQ(bob_told.size(), 1u);
+    ZCHECK(wire::kind_of(bob_told[0].data.data()) == wire::Kind::Unregistered);
 
     server.expire(t0 + 5min);
     ZCHECK_EQ(server.clients(), 0u);

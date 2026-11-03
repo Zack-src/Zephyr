@@ -556,6 +556,7 @@ public:
     const Identity& identity() const noexcept { return identity_; }
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;
+    Result<void> probe_path(PeerHandle handle, const Endpoint& candidate);
     Result<PublicKey> peer_identity(PeerHandle handle) const;
     Result<PeerStats> peer_stats(PeerHandle handle) const;
     Result<void> set_lane(std::uint8_t channel, Lane lane);

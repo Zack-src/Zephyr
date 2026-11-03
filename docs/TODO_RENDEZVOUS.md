@@ -185,11 +185,18 @@ reset (they adapt). Tests (`tests/test_migration.cpp`, with a NAT box that chang
 that cannot answer does not take the session, and does once it can; migration off sends no challenge; replayed, forged and
 noise packets from another address move nothing; the trial decryptions are rate limited.
 
-Not done: both peers moving at the same time (each side only sees the other's address change, so two simultaneous moves
-leave both unable to reach the other until one is reachable again: the keepalive and a new `connect` cover it); a peer of
-an older build closes the session on the challenge; no path MTU check on the new path (B5); relayed sessions go through
-the relay's loopback routes and do not migrate (the relay registration is refreshed by address instead). Real Wi-Fi to
-4G and antenna changes: manual tests in `docs/TEST_REEL.md`.
+Both peers moving at the same moment: neither can reach the other's new address by itself (each only sees packets from a
+place it does not know), so the application has to learn the new addresses (it meets again through the rendezvous server,
+same room and expected key) and call `Node::probe_path(peer, new_address)`: the peer at that address is challenged, the
+challenge reaches the other side from an address it does not know, which answers and challenges back, and both sessions
+move (test `probe_path_recovers_a_session_when_both_peers_moved_at_once`, two NATs that both change and kill their old
+addresses). Relayed sessions: the node reaches the relay through its relay client, whose socket leaves from whatever
+interface is current, so the session itself needs no migration; the relay now answers Data from an address it does not
+know with a 5-byte `Unregistered` notice and the client registers again at once (the 10 s refresh used to be the only
+way back): test `relayed_session_follows_a_node_that_changed_network_within_a_round_trip`. Not done: a peer of an older
+build closes the session on the challenge; no path MTU check on the new path (needs B5, the path MTU discovery, which
+does not exist yet); a relay older than this change does not send the notice (the client falls back on its 10 s
+refresh). Real Wi-Fi to 4G and antenna changes: manual tests in `docs/TEST_REEL.md`.
 
 ## 3c. LAN discovery (roadmap F10): done
 

@@ -106,6 +106,7 @@ Result<RelayClient::Route*> RelayClient::make_route(const PublicKey& peer) {
 }
 
 void RelayClient::send_register() {
+    last_register_ = std::chrono::steady_clock::now();
     const auto packet = wire::encode_register(identity_, cookie_);
     (void)net::send_to(socket_, packet.data(), packet.size(), relay_);
 }
@@ -126,6 +127,16 @@ void RelayClient::handle_relay(const Byte* data, std::size_t size) {
             }
             registered_cv_.notify_all();
             next_register_ = std::chrono::steady_clock::now() + kRefresh;
+            return;
+        }
+        case wire::Kind::Unregistered: {
+            // The relay does not know this address any more: the node moved to another network, or the registration
+            // expired. Register again now, not at the next refresh (the retry delay bounds how often).
+            if (size != wire::kHeader) return;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_register_ >= kRetry) {
+                next_register_ = now;
+            }
             return;
         }
         case wire::Kind::Data: {

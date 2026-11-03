@@ -202,6 +202,8 @@ struct RelayServer::Impl {
         const auto source = by_address.find(from);
         if (source == by_address.end() || source->second.expires <= now) {
             ++stats.unregistered_source;
+            // Tell it (5 bytes for a datagram of 38 or more): a node that changed network registers again at once.
+            out.push_back({from, wire::start(wire::Kind::Unregistered)});
             return;
         }
         PublicKey destination{};

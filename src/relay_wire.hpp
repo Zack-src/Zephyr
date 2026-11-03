@@ -9,6 +9,10 @@
 //   Registered  relay -> client  ttl_s(2) observed
 //   Data        client -> relay  dest_key(32) payload                  payload: 1 to kMaxPayload bytes
 //   Data        relay -> client  source_key(32) payload
+//   Unregistered relay -> client (nothing)                              sent to an address that sends Data without being
+//                                registered (it moved to another network, or its registration expired): the client
+//                                registers again at once instead of waiting for its next refresh. 5 bytes, smaller
+//                                than the Data (38 at least) that causes it
 //
 // Integers are big endian; an endpoint is a family byte (4 or 6), the address (4 or 16 bytes), then the port (2). A Register (117 bytes) is larger than
 // the Challenge (21) it can cause from an unverified source.
@@ -40,6 +44,7 @@ enum class Kind : Byte {
     Challenge = 2,
     Registered = 3,
     Data = 4,
+    Unregistered = 5,
 };
 
 inline bool is_relay(const Byte* data, std::size_t size) {

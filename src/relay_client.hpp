@@ -76,6 +76,7 @@ private:
     bool registered_ = false;
     relay_wire::Cookie cookie_{};
     std::chrono::steady_clock::time_point next_register_{};
+    std::chrono::steady_clock::time_point last_register_{};  // when a Register was last sent
 };
 
 }  // namespace zephyr

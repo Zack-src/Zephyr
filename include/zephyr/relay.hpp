@@ -56,7 +56,7 @@ struct RelayStats {
     std::uint64_t rejected = 0;  // caps
     std::uint64_t forwarded = 0;
     std::uint64_t forwarded_bytes = 0;
-    std::uint64_t unregistered_source = 0;  // Data from an address that is not registered (or expired)
+    std::uint64_t unregistered_source = 0;  // Data from an address that is not registered (or expired); each is told so
     std::uint64_t unknown_destination = 0;
     std::uint64_t expired = 0;
 };

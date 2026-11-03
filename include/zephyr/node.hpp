@@ -338,6 +338,14 @@ public:
     const PublicKey& public_key() const noexcept;
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle peer) const;
+    // Both peers changed address at the same moment (Wi-Fi to 4G on both sides): neither can reach the other's new
+    // address by itself, since each only sees packets from a place it does not know. When the application learns where
+    // the peer is now (it met again through the rendezvous server, with the same room and expected key), this asks the
+    // peer at that address to prove it holds the session: it is sent a challenge, and the session moves there when the
+    // answer comes back (on_peer_migrated). The peer, receiving the challenge from an address it does not know, does
+    // the same for ours. The session keeps using the old address until then. UDP sessions only; Error::PeerNotFound,
+    // Error::PeerNotReady, Error::InvalidArgument (a TCP session, migration off, or the address it is already at).
+    Result<void> probe_path(PeerHandle peer, const Endpoint& candidate);
     Result<PublicKey> peer_identity(PeerHandle peer) const;
     Result<PeerStats> peer_stats(PeerHandle peer) const;
 

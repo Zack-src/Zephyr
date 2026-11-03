@@ -98,6 +98,7 @@ Result<PeerHandle> Node::connect_via_relay(const Endpoint& relay, const PublicKe
 }
 bool Node::is_relayed(PeerHandle peer) const { return impl_->is_relayed(peer); }
 Result<Endpoint> Node::remote_endpoint(PeerHandle peer) const { return impl_->remote_endpoint(peer); }
+Result<void> Node::probe_path(PeerHandle peer, const Endpoint& candidate) { return impl_->probe_path(peer, candidate); }
 Result<PublicKey> Node::peer_identity(PeerHandle peer) const { return impl_->peer_identity(peer); }
 Result<PeerStats> Node::peer_stats(PeerHandle peer) const { return impl_->peer_stats(peer); }
 Result<void> Node::set_lane(std::uint8_t channel, Lane lane) { return impl_->set_lane(channel, lane); }
