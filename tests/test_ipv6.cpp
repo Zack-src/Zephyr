@@ -324,6 +324,13 @@ ZTEST(rendezvous_over_ipv6_introduces_two_nodes_that_then_connect) {
     ZCHECK(theirs->peer == v6_loopback(pair.left.port()));
     ZCHECK(mine->peer_key == pair.right.public_key());
     ZCHECK(mine->symmetric_nat.has_value() && !*mine->symmetric_nat);
+    // Each side told the server its global IPv6 address, when it has one, and the server passed it on.
+    for (const Endpoint& address : pair.right.local_endpoints()) {
+        if (address.v6) ZCHECK(mine->peer_local6 == address);
+    }
+    for (const Endpoint& address : pair.left.local_endpoints()) {
+        if (address.v6) ZCHECK(theirs->peer_local6 == address);
+    }
 
     const auto connect = [](Node& node, const RendezvousResult& result) {
         std::this_thread::sleep_until(result.start_at);

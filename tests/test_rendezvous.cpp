@@ -50,6 +50,7 @@ struct Introduction {
     std::uint32_t delay_ms = 0;
     std::uint16_t probe_port = 0;
     Endpoint peer_local;
+    Endpoint peer_local6;
 };
 
 Introduction introduction_of(const RendezvousDatagram& datagram) {
@@ -59,7 +60,7 @@ Introduction introduction_of(const RendezvousDatagram& datagram) {
     Introduction out;
     std::uint16_t probe_port = 0;
     ZCHECK(in.bytes(nonce) && in.endpoint(out.peer) && in.bytes(out.key) && in.u32(out.delay_ms) &&
-           in.u16(probe_port) && in.endpoint(out.peer_local) && in.done());
+           in.u16(probe_port) && in.endpoint(out.peer_local) && in.endpoint(out.peer_local6) && in.done());
     out.probe_port = probe_port;
     return out;
 }
@@ -301,6 +302,54 @@ ZTEST(rendezvous_server_passes_each_sides_local_address_to_the_other) {
     const auto again = enter(alice, at_alice, alice_local, t0 + 1s);
     ZCHECK_EQ(again.size(), 2u);
     ZCHECK(introduction_of(again[0]).peer_local == bob_local);
+}
+
+ZTEST(rendezvous_server_passes_each_sides_ipv6_address_to_the_other) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    const Endpoint at_alice = address(1, 40001);
+    const Endpoint at_bob = address(2, 50002);
+    Endpoint alice4;
+    alice4.address = {192, 168, 1, 10};
+    alice4.port = 40001;
+    std::array<Byte, 16> a6{};
+    a6[0] = 0x20;
+    a6[1] = 0x01;
+    a6[15] = 1;
+    std::array<Byte, 16> b6 = a6;
+    b6[15] = 2;
+    const Endpoint alice6 = Endpoint::from_ipv6(a6, 40001);
+    const Endpoint bob6 = Endpoint::from_ipv6(b6, 50002);
+
+    const auto enter = [&](const Identity& who, const Endpoint& from, const Endpoint& local, const Endpoint& local6,
+                           ServerClock::time_point now) {
+        const auto first = feed(
+            server, wire::encode_register(who, fresh_nonce(), wire::Cookie{}, "dual", std::nullopt, local, local6), from, now);
+        ZCHECK_EQ(first.size(), 1u);
+        return feed(server,
+                    wire::encode_register(who, fresh_nonce(), cookie_of(first[0]), "dual", std::nullopt, local, local6),
+                    from, now);
+    };
+    ZCHECK_EQ(enter(alice, at_alice, alice4, alice6, t0).size(), 1u);
+    // Bob has no IPv4 local address, only an IPv6 one.
+    const auto answer = enter(bob, at_bob, Endpoint{}, bob6, t0 + 100ms);
+    ZCHECK_EQ(answer.size(), 4u);
+    for (const auto& datagram : answer) {
+        const Introduction intro = introduction_of(datagram);
+        if (datagram.to == at_alice) {
+            ZCHECK(intro.peer_local6 == bob6);
+            ZCHECK_EQ(intro.peer_local.port, 0u);
+        } else {
+            ZCHECK(intro.peer_local6 == alice6);
+            ZCHECK(intro.peer_local == alice4);
+        }
+    }
+    // A side that missed its introduction gets the IPv6 address again.
+    const auto again = enter(alice, at_alice, alice4, alice6, t0 + 1s);
+    ZCHECK_EQ(again.size(), 2u);
+    ZCHECK(introduction_of(again[0]).peer_local6 == bob6);
 }
 
 ZTEST(rendezvous_server_answers_probes_from_its_probe_port_without_amplifying) {

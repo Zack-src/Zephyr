@@ -211,8 +211,11 @@ the relay's loopback routes and do not migrate (the relay registration is refres
   dual-stack sockets, two IPv6 nodes over TCP and UDP, one node serving IPv4 and IPv6 peers, an IPv4-only node refusing
   IPv6, a name with both addresses, STUN over IPv6, rendezvous and relay over IPv6). The whole probe battery passes over
   `[::1]` and over IPv4 on the same dual-stack server (35 of 35). Not done: the TCP half of Happy Eyeballs is not a
-  race (an address that accepts the connection and then fails is not retried on the next one); an IPv6 local address in
-  the rendezvous `Register` (the IPv4 one is sent); no real IPv6 network tried (`docs/TEST_REEL.md`).
+  race (an address that accepts the connection and then fails is not retried on the next one); no real IPv6 network tried
+  (`docs/TEST_REEL.md`). The rendezvous `Register` carries the node's IPv6 address next to the IPv4 one (wire version 6,
+  `RendezvousResult::peer_local6`, tried by `zephyr_probe` among the connect candidates): two dual-stack peers reach each
+  other over IPv6 even when the rendezvous server was reached over IPv4. Test:
+  `rendezvous_server_passes_each_sides_ipv6_address_to_the_other`.
 - [x] Own STUN server instead of Google's. *Done:* `zephyr::StunServer` / `StunService` (`include/zephyr/stun_server.hpp`;
   Binding requests only, XOR-MAPPED-ADDRESS, token bucket per source IP) and `zephyr_rendezvous --stun-port 3478`;
   `zephyr_probe --punch --stun HOST:3478` uses it. The rendezvous server already reports the observed address in

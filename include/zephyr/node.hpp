@@ -236,6 +236,10 @@ struct RendezvousResult {
     // (equal public addresses) a router without hairpin NAT only lets the peers reach each other through it: see
     // choose_peer_endpoint and Node::connect_candidates.
     Endpoint peer_local;
+    // The other peer's IPv6 address (port 0 when it has none or this node did not tell the server it has one). A
+    // dual-stack peer is reachable there directly, whatever the IPv4 NATs do: try it with the others in
+    // Node::connect_candidates.
+    Endpoint peer_local6;
     // Does this node's NAT keep the same public port for another destination (the server's probe port)? true = it does
     // not (symmetric NAT): hole punching will most likely fail. Empty when the server has no probe port or did not
     // answer in time.

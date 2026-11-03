@@ -35,6 +35,7 @@ struct Peer {
     zephyr::Endpoint endpoint;
     std::optional<zephyr::PublicKey> key;
     zephyr::Endpoint local;  // the peer's address on its own network (port 0 = unknown): tried at the same time
+    zephyr::Endpoint local6;  // its IPv6 address (port 0 = none): tried too when this node has IPv6
 };
 
 inline zephyr::Result<zephyr::Endpoint> discover(zephyr::Node& node, const std::string& stun) {
@@ -259,6 +260,7 @@ inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& ser
     peer.endpoint = met->peer;
     peer.key = met->peer_key;
     peer.local = met->peer_local;
+    peer.local6 = met->peer_local6;
     return peer;
 }
 
@@ -273,6 +275,9 @@ inline zephyr::Result<zephyr::PeerHandle> connect_punched(zephyr::Node& node, co
     // public one may not work, and the first handshake to complete wins.
     std::vector<zephyr::Endpoint> candidates = {peer.endpoint};
     if (peer.local.port != 0 && peer.local != peer.endpoint) candidates.push_back(peer.local);
+    const auto addresses = node.local_endpoints();
+    const bool has_ipv6 = std::any_of(addresses.begin(), addresses.end(), [](const auto& e) { return e.v6; });
+    if (has_ipv6 && peer.local6.port != 0 && peer.local6 != peer.endpoint) candidates.push_back(peer.local6);
     const auto handle = candidates.size() == 1 ? node.connect(peer.endpoint, options)
                                                : node.connect_candidates(candidates, options);
     if (handle || handle.error() != zephyr::Error::AlreadyConnected) return handle;

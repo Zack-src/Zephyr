@@ -6,12 +6,13 @@
 // socket can carry the three kinds. Integers are big endian. An endpoint is a family byte (4 or 6), the address (4 or 16 bytes) and the port (2).
 //
 //   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) expect(1) [expect_key(32)]
-//                                local signature(64)  expect is 1 when the client names the key it expects to meet;
+//                                local local6 signature(64)  expect is 1 when the client names the key it expects to meet;
 //                                local is the sender's own address on its network (port 0 = unknown), for a peer behind
-//                                the same router, which may not reach it through the public address (hairpin NAT)
+//                                the same router, which may not reach it through the public address (hairpin NAT);
+//                                local6 is its IPv6 address, the one a dual-stack peer can reach directly
 //   Challenge  server -> client  nonce(16) cookie(16) observed
 //   Registered server -> client  nonce(16) observed room_ttl_s(2) probe_port(2)
-//   Introduce  server -> client  nonce(16) peer peer_key(32) start_in_ms(4) probe_port(2) peer_local
+//   Introduce  server -> client  nonce(16) peer peer_key(32) start_in_ms(4) probe_port(2) peer_local peer_local6
 //   Reject     server -> client  nonce(16) reason(1)
 //   Probe      client -> server  nonce(16) padding, at least 32 bytes in all   (sent to the probe port)
 //   Observed   server -> client  nonce(16) observed                         (sent from the probe port)
@@ -39,7 +40,7 @@
 
 namespace zephyr::rendezvous_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 5};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 6};
 inline constexpr std::size_t kNonceSize = 16;
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kMaxRoom = 64;
@@ -178,6 +179,7 @@ struct Register {
     std::string room;
     std::optional<PublicKey> expect;  // the key the sender wants to meet
     Endpoint local;                   // the sender's address on its own network, port 0 when unknown
+    Endpoint local6;                  // its IPv6 address, port 0 when it has none
     Signature signature{};
     std::size_t signed_size = 0;  // bytes covered by the signature
 };
@@ -185,7 +187,7 @@ struct Register {
 // Builds a signed Register.
 inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& nonce, const Cookie& cookie,
                                          std::string_view room, const std::optional<PublicKey>& expect = std::nullopt,
-                                         const Endpoint& local = {}) {
+                                         const Endpoint& local = {}, const Endpoint& local6 = {}) {
     Writer out(Type::Register);
     out.bytes(nonce);
     out.bytes(cookie);
@@ -195,6 +197,7 @@ inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& 
     out.u8(expect ? 1 : 0);
     if (expect) out.bytes(*expect);
     out.endpoint(local);
+    out.endpoint(local6);
     const Signature signature = identity.sign(BufferView(out.data().data(), out.data().size()));
     out.bytes(signature);
     return std::move(out.data());
@@ -217,7 +220,7 @@ inline std::optional<Register> decode_register(Reader& in) {
         if (!in.bytes(expected)) return std::nullopt;
         message.expect = expected;
     }
-    if (!in.endpoint(message.local)) return std::nullopt;
+    if (!in.endpoint(message.local) || !in.endpoint(message.local6)) return std::nullopt;
     message.signed_size = in.offset();
     if (!in.bytes(message.signature) || !in.done()) return std::nullopt;
     if (!valid_room(message.room)) return std::nullopt;
