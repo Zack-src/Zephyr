@@ -1414,16 +1414,18 @@ ZTEST(udp_queued_messages_of_all_kinds_share_packets_and_keep_their_semantics) {
         bytes += size_of(i);
     }
     link.client.flush();
-    const NodeStats after = link.client.stats();
     stall.release();
-    // One message per datagram, this took more than 800 datagrams. Packets are closed at the end of each group of 64
-    // queued entries, and a piece is not cut below kMinHeadPiece, so some room is left here and there.
-    const std::size_t packets = after.datagrams_sent - before.datagrams_sent;
-    ZCHECK(packets <= bytes / 1000 + kCount / 64 + 4);
-    ZCHECK(after.messages_packed - before.messages_packed >= kCount - packets);
 
     ZCHECK(ztest::wait_until([&] { return log.size() == kCount; }));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // One message per datagram, this took more than 800 datagrams. Packets are closed at the end of each group of 64
+    // queued entries, and a piece is not cut below kMinHeadPiece, so some room is left here and there. The count is
+    // taken once everything went out: the reliable messages beyond the first window only leave as acks come back,
+    // which the held network thread could not process at flush() time.
+    const NodeStats after = link.client.stats();
+    const std::size_t packets = after.datagrams_sent - before.datagrams_sent;
+    ZCHECK(packets <= bytes / 1000 + kCount / 64 + 4);
+    ZCHECK(after.messages_packed - before.messages_packed >= kCount - packets);
     ZCHECK_EQ(log.size(), static_cast<std::size_t>(kCount));
     std::lock_guard lock(log.mutex);
     ZCHECK(log.intact);
