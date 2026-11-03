@@ -26,6 +26,7 @@ Node::~Node() = default;
 void Node::on_peer_connected(PeerCallback callback) { impl_->set_on_connected(std::move(callback)); }
 void Node::on_peer_disconnected(DisconnectCallback callback) { impl_->set_on_disconnected(std::move(callback)); }
 void Node::on_message(MessageCallback callback) { impl_->set_on_message(std::move(callback)); }
+void Node::on_peer_migrated(MigrationCallback callback) { impl_->set_on_migrated(std::move(callback)); }
 void Node::on_error(ErrorCallback callback) { impl_->set_on_error(std::move(callback)); }
 void Node::on_authenticate(AuthCallback callback) { impl_->set_on_authenticate(std::move(callback)); }
 
@@ -146,6 +147,8 @@ NodeStats AtomicStats::load() const noexcept {
     out.decryption_failures = get(decryption_failures);
     out.key_updates = get(key_updates);
     out.nat_keepalives = get(nat_keepalives);
+    out.migrations = get(migrations);
+    out.path_challenges = get(path_challenges);
     out.congestion_events = get(congestion_events);
     return out;
 }
@@ -213,6 +216,10 @@ void NodeImpl::set_on_disconnected(Node::DisconnectCallback callback) {
 
 void NodeImpl::set_on_message(Node::MessageCallback callback) {
     update_callbacks([&](Callbacks& c) { c.message = std::move(callback); });
+}
+
+void NodeImpl::set_on_migrated(Node::MigrationCallback callback) {
+    update_callbacks([&](Callbacks& c) { c.migrated = std::move(callback); });
 }
 
 void NodeImpl::set_on_error(Node::ErrorCallback callback) {
@@ -445,6 +452,9 @@ void NodeImpl::invoke(Event& event, const Callbacks& callbacks) {
             return;
         case Event::Kind::Failed:
             if (callbacks.error) callbacks.error(event.endpoint, event.error);
+            return;
+        case Event::Kind::Migrated:
+            if (callbacks.migrated) callbacks.migrated(event.peer, event.previous, event.endpoint);
             return;
         case Event::Kind::Message:
             if (callbacks.message) callbacks.message(event.peer, BufferView(event.data.data(), event.size), event.info);

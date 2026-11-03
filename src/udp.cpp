@@ -157,12 +157,20 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
         }
     }
 
+    // An authenticated packet from an address nobody is known at may be a session that moved (Wi-Fi to 4G, a new NAT
+    // port): find the session it belongs to.
+    if (sealed == nullptr && !handshake) sealed = find_migrating_peer(from, *header, data);
+
     // The receive state is the loop thread's own, and the loop alone reaps peers: open without the lock.
     if (sealed != nullptr) {
         const Opened opened = open_sealed(*sealed, *header, data, nullptr);
         std::lock_guard lock(mutex_);
         Scope scope(*this, loop_outbox_);
+        rx_from_ = from;
         on_opened(*sealed, *header, opened, data + kHeaderSize, nullptr);
+        if (opened == Opened::Ok && !(sealed->remote == from) && sealed->phase == Peer::Phase::Established) {
+            path_seen(*sealed, from);
+        }
     }
     execute(loop_outbox_);
 }
@@ -513,6 +521,114 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
     }
 }
 
+// --- Connection migration ---------------------------------------------------------------------------------------------
+
+// The established UDP session that `frame` authenticates under, when it came from an address no session is known at.
+// Nothing is committed: the real open happens afterwards. A token bucket bounds the trial decryptions an attacker's
+// stream of random packets can cost.
+Peer* NodeImpl::find_migrating_peer(const Endpoint& from, const PacketHeader& header, Byte* frame) {
+    (void)from;
+    if (!config_.allow_migration || header.length < kTagSize || header.length > kMaxDatagram + kFrameOverhead) {
+        return nullptr;
+    }
+    const auto now = Clock::now();
+    const double rate = std::max(config_.migration_attempts_per_second, 1.0);
+    if (migration_refill_ == Clock::time_point{}) {
+        migration_tokens_ = rate;
+    } else {
+        migration_tokens_ = std::min(rate, migration_tokens_ + std::chrono::duration<double>(now - migration_refill_).count() * rate);
+    }
+    migration_refill_ = now;
+    if (migration_tokens_ < 1.0) return nullptr;
+    migration_tokens_ -= 1.0;
+
+    if (migration_scratch_.size() < header.length) migration_scratch_.resize(kMaxDatagram + kFrameOverhead);
+    const std::size_t size = header.length - kTagSize;
+    std::shared_lock directory(peers_mutex_);
+    for (const auto& entry : peers_) {
+        Peer* candidate = entry.second.get();
+        if (candidate->transport != Transport::Udp || candidate->phase != Peer::Phase::Established ||
+            !candidate->keys_ready || !candidate->window.accepts(header.sequence)) {
+            continue;
+        }
+        Byte* body = frame + kHeaderSize;
+        if (candidate->rx.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
+                               migration_scratch_.data(), false)) {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+// A packet of `peer` authenticated from `from`, which is not where the peer is. Ask `from` to prove it receives.
+void NodeImpl::path_seen(Peer& peer, const Endpoint& from) {
+    if (!config_.allow_migration || peer.transport != Transport::Udp) return;
+    if (peer.path_probe && peer.path_probe->to == from) {
+        // Still validating this address: ask again, not more than every 100 ms (the challenge may have been lost).
+        if (now_ - peer.path_probe->sent < 100ms) return;
+        peer.path_probe->sent = now_;
+        send_path_packet(peer, PacketKind::PathChallenge, peer.path_probe->token, from);
+        return;
+    }
+    Peer::PathProbe probe;
+    probe.to = from;
+    random_bytes(probe.token);
+    probe.sent = now_;
+    peer.path_probe = probe;
+    send_path_packet(peer, PacketKind::PathChallenge, probe.token, from);
+}
+
+// A small sealed packet to `to`, which is not the peer's usual address: what is already staged for the usual address
+// goes first, and the packet leaves in a batch of its own.
+void NodeImpl::send_path_packet(Peer& peer, PacketKind kind, const std::array<Byte, 8>& token, const Endpoint& to) {
+    close_packet(peer);
+    push_batch(peer);
+    peer.send_override = to;
+    send_sealed(peer, kind, 0, token.data(), token.size());
+    close_packet(peer);
+    push_batch(peer);
+    peer.send_override.reset();
+    if (kind == PacketKind::PathChallenge) bump(stats_.path_challenges);
+}
+
+void NodeImpl::on_path_challenge(Peer& peer, const Byte* body, std::size_t size) {
+    if (size != 8) return violation(peer);
+    std::array<Byte, 8> token{};
+    std::memcpy(token.data(), body, 8);
+    // Answered from here, to the address the challenge came from (this is the proof the challenger is waiting for).
+    send_path_packet(peer, PacketKind::PathResponse, token, rx_from_);
+}
+
+void NodeImpl::on_path_response(Peer& peer, const Byte* body, std::size_t size) {
+    if (size != 8) return violation(peer);
+    if (!peer.path_probe || peer.path_probe->to != rx_from_ || std::memcmp(peer.path_probe->token.data(), body, 8) != 0) {
+        return;  // unsolicited, stale, or from another address than the one challenged
+    }
+    migrate(peer, peer.path_probe->to);
+}
+
+// The session now lives at `to`. Called with mutex_ held.
+void NodeImpl::migrate(Peer& peer, const Endpoint& to) {
+    const Endpoint previous = peer.remote;
+    peer.path_probe.reset();
+    {
+        std::unique_lock directory(peers_mutex_);
+        const auto taken = udp_peers_.find(to);
+        if (taken != udp_peers_.end() && taken->second != peer.id) return;  // another session is already there
+        const auto old = udp_peers_.find(previous);
+        if (old != udp_peers_.end() && old->second == peer.id) udp_peers_.erase(old);
+        udp_peers_[to] = peer.id;
+        peer.remote = to;
+    }
+    bump(stats_.migrations);
+    Event event;
+    event.kind = Event::Kind::Migrated;
+    event.peer = PeerHandle{peer.id};
+    event.endpoint = to;
+    event.previous = previous;
+    emit(std::move(event));
+}
+
 // --- Relay (F2) ------------------------------------------------------------------------------------------------------
 
 // Starts the relay client for `relay`, or reuses the one running. One relay per node.
@@ -682,7 +798,7 @@ void NodeImpl::push_batch(Peer& peer) {
         while (first + 1 < out.count && !out.frames[first].seal) ++first;
         out.keys = peer.tx.keys_for(out.frames[first].sequence);
     }
-    out.to = peer.remote;
+    out.to = peer.send_override ? *peer.send_override : peer.remote;
     out.generation = io_generation_;
     account(out);
     if (outbox_ != nullptr) {

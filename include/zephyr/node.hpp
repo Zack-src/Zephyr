@@ -78,6 +78,16 @@ struct NodeConfig {
     // address. Off by default: the node is IPv4 only, as before. start() fails with Error::SocketFailure when the system
     // has no IPv6.
     bool enable_ipv6 = false;
+    // Connection migration for UDP sessions. When an authenticated packet of an established session arrives from a new
+    // address (the peer went from Wi-Fi to 4G, its NAT changed the port, its router rebooted), the node challenges that
+    // address and, once the challenge is answered from it, sends the session's traffic there from then on
+    // (on_peer_migrated). The packet must authenticate under the session's keys and be new (a replay never moves a
+    // session), and nothing is sent to the new address before it proves it receives, so a forwarded or spoofed packet
+    // cannot redirect the session. Packets from unknown addresses cost a trial decryption against each established
+    // session, so they are limited to migration_attempts_per_second. A peer of an older build closes the session on the
+    // challenge (unknown packet kind).
+    bool allow_migration = true;
+    double migration_attempts_per_second = 50.0;
     std::optional<Identity> identity;
     std::vector<PublicKey> trusted_peers;
 
@@ -175,6 +185,8 @@ struct NodeStats {
     // cipher suite; a TCP session at the first one.
     std::uint64_t decryption_failures = 0;
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
+    std::uint64_t migrations = 0;        // sessions that moved to a new address (connection migration), once validated
+    std::uint64_t path_challenges = 0;   // challenges sent to a new address
     std::uint64_t nat_keepalives = 0;  // STUN requests sent to keep the NAT mapping alive before a session
     // Times the UDP congestion window was cut after losses (at most one per round trip and peer).
     std::uint64_t congestion_events = 0;
@@ -236,6 +248,9 @@ public:
     using DisconnectCallback = std::function<void(PeerHandle, Error)>;
     using MessageCallback = std::function<void(PeerHandle, std::span<const std::uint8_t>, MessageInfo)>;
     using ErrorCallback = std::function<void(const Endpoint&, Error)>;
+    // A UDP session moved to another address of its peer (Wi-Fi to 4G, a NAT that changed the port): (peer, previous,
+    // current). See NodeConfig::allow_migration.
+    using MigrationCallback = std::function<void(PeerHandle, const Endpoint&, const Endpoint&)>;
     using AuthCallback = std::function<bool(const PublicKey&, const Endpoint&)>;
 
     explicit Node(NodeConfig config = {});
@@ -247,6 +262,7 @@ public:
     void on_peer_disconnected(DisconnectCallback callback);
     void on_message(MessageCallback callback);
     void on_error(ErrorCallback callback);
+    void on_peer_migrated(MigrationCallback callback);
     void on_authenticate(AuthCallback callback);
 
     Result<void> start();

@@ -342,6 +342,14 @@ struct Peer : std::enable_shared_from_this<Peer> {
     Transport transport;
     Endpoint remote;
     bool initiator;
+    // Connection migration: the address being validated, and where the next packet goes when it is not the usual one.
+    struct PathProbe {
+        Endpoint to;
+        std::array<Byte, 8> token{};
+        Clock::time_point sent{};
+    };
+    std::optional<PathProbe> path_probe;
+    std::optional<Endpoint> send_override;
     bool punch = false;
     std::uint32_t group = 0;  // connect_candidates: attempts of one group end when one of them completes
     bool quiet = false;       // closed without events (a candidate that lost)
@@ -403,12 +411,13 @@ struct HairpinPending {
 };
 
 struct Event {
-    enum class Kind : std::uint8_t { Connected, Disconnected, Message, Failed };
+    enum class Kind : std::uint8_t { Connected, Disconnected, Message, Failed, Migrated };
 
     Kind kind = Kind::Message;
     PeerHandle peer;
     Error error = Error::None;
     Endpoint endpoint;
+    Endpoint previous;  // Migrated: the address the session left (endpoint is the new one)
     MessageInfo info;
     PooledBuffer data;
     std::size_t size = 0;
@@ -441,6 +450,8 @@ struct AtomicStats {
     std::atomic<std::uint64_t> decryption_failures{0};
     std::atomic<std::uint64_t> key_updates{0};
     std::atomic<std::uint64_t> nat_keepalives{0};
+    std::atomic<std::uint64_t> migrations{0};
+    std::atomic<std::uint64_t> path_challenges{0};
     std::atomic<std::uint64_t> congestion_events{0};
 
     NodeStats load() const noexcept;
@@ -455,6 +466,7 @@ struct Callbacks {
     Node::DisconnectCallback disconnected;
     Node::MessageCallback message;
     Node::ErrorCallback error;
+    Node::MigrationCallback migrated;
 };
 
 // I/O staged by a thread while it holds the node lock, run by the same thread once the lock is released.
@@ -505,6 +517,7 @@ public:
     void set_on_disconnected(Node::DisconnectCallback callback);
     void set_on_message(Node::MessageCallback callback);
     void set_on_error(Node::ErrorCallback callback);
+    void set_on_migrated(Node::MigrationCallback callback);
     void set_on_authenticate(Node::AuthCallback callback);
 
     Result<void> start();
@@ -579,6 +592,17 @@ private:
     static Outbox& local_outbox();
 
     Result<void> bind_sockets(const Endpoint& base);
+    // Connection migration (see NodeConfig::allow_migration). The loop thread owns migration_tokens_ and rx_from_.
+    Peer* find_migrating_peer(const Endpoint& from, const PacketHeader& header, Byte* frame);
+    void path_seen(Peer& peer, const Endpoint& from);
+    void send_path_packet(Peer& peer, PacketKind kind, const std::array<Byte, 8>& token, const Endpoint& to);
+    void on_path_challenge(Peer& peer, const Byte* body, std::size_t size);
+    void on_path_response(Peer& peer, const Byte* body, std::size_t size);
+    void migrate(Peer& peer, const Endpoint& to);
+    double migration_tokens_ = 0.0;
+    Clock::time_point migration_refill_{};
+    Endpoint rx_from_;  // the source address of the datagram being processed (loop thread)
+    std::vector<Byte> migration_scratch_;
     bool node_loopback_v6_ = false;  // the node listens on ::1 only: the relay client reaches it there
     void run();
     void shutdown();
