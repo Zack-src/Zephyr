@@ -527,6 +527,8 @@ public:
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
     Result<PeerHandle> connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options);
+    bool ipv6_enabled() const noexcept { return config_.enable_ipv6; }
+    bool node_loopback_v6() const noexcept { return node_loopback_v6_; }
     Result<void> relay_listen(const Endpoint& relay);
     Result<PeerHandle> connect_via_relay(const Endpoint& relay, const PublicKey& peer_key, const ConnectOptions& options);
     bool is_relayed(PeerHandle handle) const;
@@ -577,6 +579,7 @@ private:
     static Outbox& local_outbox();
 
     Result<void> bind_sockets(const Endpoint& base);
+    bool node_loopback_v6_ = false;  // the node listens on ::1 only: the relay client reaches it there
     void run();
     void shutdown();
     void wake();

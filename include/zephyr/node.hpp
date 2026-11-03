@@ -73,6 +73,11 @@ struct NodeConfig {
     SecurityLevel security_level = SecurityLevel::Standard;
 
     std::string bind_address = ZEPHYR_DEFAULT_BIND_ADDRESS;
+    // Dual-stack IPv6 (roadmap F3): the node's TCP and UDP sockets accept and reach both IPv6 and IPv4 peers. The default
+    // bind address "0.0.0.0" then means "::" (every IPv4 and IPv6 address); an IPv6 literal such as "::1" binds only that
+    // address. Off by default: the node is IPv4 only, as before. start() fails with Error::SocketFailure when the system
+    // has no IPv6.
+    bool enable_ipv6 = false;
     std::optional<Identity> identity;
     std::vector<PublicKey> trusted_peers;
 

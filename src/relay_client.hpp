@@ -23,7 +23,9 @@ namespace zephyr {
 class RelayClient {
 public:
     // `node_port`: the port of the node's UDP socket, on loopback.
-    RelayClient(const Identity& identity, const Endpoint& relay, std::uint16_t node_port, bool accept_incoming);
+    // `node_v6`: the node listens on ::1 (and not on 127.0.0.1).
+    RelayClient(const Identity& identity, const Endpoint& relay, std::uint16_t node_port, bool accept_incoming,
+                bool node_v6 = false);
     ~RelayClient();
     RelayClient(const RelayClient&) = delete;
     RelayClient& operator=(const RelayClient&) = delete;

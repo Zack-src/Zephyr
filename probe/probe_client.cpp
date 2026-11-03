@@ -98,6 +98,7 @@ struct Options {
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
     std::string relay;  // HOST:PORT of a zephyr relay server: fallback when punching fails
+    bool ipv6 = false;  // NodeConfig::enable_ipv6: reach IPv6 hosts ([addr]:port) as well
     bool force_relay = false;  // go through the relay at once, to test that path
     int port = 0;
     bool transport_set = false;
@@ -146,6 +147,7 @@ void usage() {
                  "  --relay HOST:PORT   when punching has not worked after 15 s, go through this relay (zephyr_rendezvous\n"
                  "                      --relay-port); the peer must pass the same option\n"
                  "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
+                 "  --ipv6              dual-stack IPv6: reach IPv6 hosts too (give them as [ADDRESS]:PORT)\n"
                  "  --port N            local UDP port (default: any)\n"
                  "  --no-cc             turn congestion control off (fixed window of 256 packets), to compare\n"
                  "  --pacing            spread packets over the round trip (NodeConfig::pacing)\n"
@@ -272,6 +274,8 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.room = *value;
+        } else if (arg == "--ipv6") {
+            options.ipv6 = true;
         } else if (arg == "--force-relay") {
             options.force_relay = true;
         } else if (arg == "--relay") {
@@ -633,6 +637,7 @@ public:
         // The scene test has no loss phase of its own: --net-loss applies to its UDP stream.
         if (mode_ == Mode::Scene && transport_ == Transport::Udp) config.udp_loss_simulation = options_.net.loss_percent / 100.0;
         config.congestion_control = !options_.no_cc;
+        config.enable_ipv6 = options_.ipv6;
         config.pacing = options_.pacing;
         if (options_.punch) config.handshake_timeout = probe::punch::kTimeout;
 

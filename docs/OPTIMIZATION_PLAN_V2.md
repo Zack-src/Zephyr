@@ -801,7 +801,7 @@ Priorities come from the friend's use case (central server, then direct exchange
 |---|---|---|
 | F1 | UDP rendezvous plus a reference signaling server (`zephyr_rendezvous`). It brokers the exchange of public addresses and coordinates `connect` timing. *Done (loopback-tested, not yet on a VPS): `include/zephyr/rendezvous.hpp`, `Node::rendezvous`, see `docs/TODO_RENDEZVOUS.md`.* | Makes hole punching usable without writing a signaling layer. |
 | F2 | Relay fallback, DERP-style. The relay only forwards encrypted traffic. | Connects peers when hole punching fails, behind symmetric NAT or CGNAT. |
-| F3 | IPv6 and dual-stack, with Happy Eyeballs. | Many mobile and CGNAT networks need it. |
+| F3 | IPv6 and dual-stack, with Happy Eyeballs. *Done on loopback (`NodeConfig::enable_ipv6`), see `docs/TODO_RENDEZVOUS.md`.* | Many mobile and CGNAT networks need it. |
 | F4 | Built-in network conditioner: latency, jitter, loss, duplication, reordering, bandwidth. **Done:** `NodeConfig::network` (`NetworkConditions`), `Node::set_network_conditions`, `Node::set_udp_loss_simulation`; probe options in `docs/TEST_REEL.md`. | Testing games under real conditions. It extends `udp_loss_simulation`. |
 | F5 | Congestion control, pacing, bandwidth estimation and `PeerStats` (workstream F). | Behaviour on the internet, and adapting quality. |
 | F6 | Channel priorities and weights ("lanes"). Implemented, opt-in (`NodeConfig::lanes`), see `docs/LANES_AND_CLOCK.md`. | Voice and input ahead of bulk transfers. |

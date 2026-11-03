@@ -6,11 +6,11 @@
 //
 //   Register    client -> relay  cookie(16) key(32) signature(64)      signature over every byte before it
 //   Challenge   relay -> client  cookie(16)                            the client registers again with it
-//   Registered  relay -> client  ttl_s(2) observed(6)
+//   Registered  relay -> client  ttl_s(2) observed
 //   Data        client -> relay  dest_key(32) payload                  payload: 1 to kMaxPayload bytes
 //   Data        relay -> client  source_key(32) payload
 //
-// Integers are big endian; an endpoint is the IPv4 address (4) then the port (2). A Register (117 bytes) is larger than
+// Integers are big endian; an endpoint is a family byte (4 or 6), the address (4 or 16 bytes), then the port (2). A Register (117 bytes) is larger than
 // the Challenge (21) it can cause from an unverified source.
 
 #include <array>
@@ -25,7 +25,7 @@
 
 namespace zephyr::relay_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'L', 1};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'L', 2};
 inline constexpr std::size_t kHeader = kMagic.size() + 1;  // magic + kind
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kKeySize = 32;
@@ -56,8 +56,15 @@ inline std::vector<Byte> start(Kind kind, std::size_t reserve = 64) {
     return out;
 }
 
+// family (4 or 6), the address, the port.
 inline void put_endpoint(std::vector<Byte>& out, const Endpoint& endpoint) {
-    out.insert(out.end(), endpoint.address.begin(), endpoint.address.end());
+    if (endpoint.v6) {
+        out.push_back(6);
+        out.insert(out.end(), endpoint.address6.begin(), endpoint.address6.end());
+    } else {
+        out.push_back(4);
+        out.insert(out.end(), endpoint.address.begin(), endpoint.address.end());
+    }
     out.push_back(static_cast<Byte>(endpoint.port >> 8));
     out.push_back(static_cast<Byte>(endpoint.port));
 }

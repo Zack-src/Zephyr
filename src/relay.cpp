@@ -11,6 +11,7 @@
 #include "monocypher.h"
 #include "platform/net.hpp"
 #include "relay_wire.hpp"
+#include "source_key.hpp"
 
 namespace zephyr {
 
@@ -20,11 +21,7 @@ namespace {
 
 using Clock = RelayServer::Clock;
 
-std::uint32_t ip_of(const Endpoint& endpoint) {
-    return (static_cast<std::uint32_t>(endpoint.address[0]) << 24) |
-           (static_cast<std::uint32_t>(endpoint.address[1]) << 16) |
-           (static_cast<std::uint32_t>(endpoint.address[2]) << 8) | endpoint.address[3];
-}
+std::uint32_t ip_of(const Endpoint& endpoint) { return source_key(endpoint); }
 
 struct Source {
     double tokens = 0.0;
@@ -65,7 +62,9 @@ struct RelayServer::Impl {
     wire::Cookie cookie(std::uint64_t period, const Endpoint& from, const PublicKey& key) const {
         std::vector<Byte> input;
         for (int shift = 56; shift >= 0; shift -= 8) input.push_back(static_cast<Byte>(period >> shift));
+        input.push_back(from.v6 ? 6 : 4);
         input.insert(input.end(), from.address.begin(), from.address.end());
+        input.insert(input.end(), from.address6.begin(), from.address6.end());
         input.push_back(static_cast<Byte>(from.port >> 8));
         input.push_back(static_cast<Byte>(from.port));
         input.insert(input.end(), key.begin(), key.end());
@@ -306,9 +305,9 @@ RelayService::~RelayService() { stop(); }
 
 Result<void> RelayService::start(std::uint16_t port, const std::string& bind_address) {
     if (impl_->running.load()) return Error::AlreadyRunning;
-    auto base = Endpoint::parse(bind_address + ":" + std::to_string(port));
+    auto base = Endpoint::parse(Endpoint::join(bind_address, port));
     if (!base) return Error::InvalidArgument;
-    auto opened = net::open_udp();
+    auto opened = net::open_udp(base->v6);  // a bind address of "::" makes a dual-stack socket
     if (!opened) return opened.error();
     net::Socket socket = std::move(opened.value());
     if (auto r = net::set_exclusive_address(socket); !r) return r;

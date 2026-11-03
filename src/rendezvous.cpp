@@ -13,6 +13,7 @@
 #include "monocypher.h"
 #include "platform/net.hpp"
 #include "rendezvous_wire.hpp"
+#include "source_key.hpp"
 #include "zephyr/crypto/identity.hpp"
 
 namespace zephyr {
@@ -23,11 +24,7 @@ namespace {
 
 using Clock = RendezvousServer::Clock;
 
-std::uint32_t ip_of(const Endpoint& endpoint) {
-    return (static_cast<std::uint32_t>(endpoint.address[0]) << 24) |
-           (static_cast<std::uint32_t>(endpoint.address[1]) << 16) |
-           (static_cast<std::uint32_t>(endpoint.address[2]) << 8) | endpoint.address[3];
-}
+std::uint32_t ip_of(const Endpoint& endpoint) { return source_key(endpoint); }
 
 struct NonceHash {
     std::size_t operator()(const wire::Nonce& nonce) const noexcept {
@@ -405,9 +402,9 @@ RendezvousService::~RendezvousService() { stop(); }
 
 Result<void> RendezvousService::start(std::uint16_t port, const std::string& bind_address) {
     if (impl_->running.load()) return Error::AlreadyRunning;
-    auto base = Endpoint::parse(bind_address + ":" + std::to_string(port));
+    auto base = Endpoint::parse(Endpoint::join(bind_address, port));
     if (!base) return Error::InvalidArgument;
-    auto opened = net::open_udp();
+    auto opened = net::open_udp(base->v6);
     if (!opened) return opened.error();
     net::Socket socket = std::move(opened.value());
     if (auto r = net::set_exclusive_address(socket); !r) return r;
@@ -420,7 +417,7 @@ Result<void> RendezvousService::start(std::uint16_t port, const std::string& bin
     std::uint16_t probe_port = 0;
     for (const std::uint16_t wanted : {static_cast<std::uint16_t>(bound.value() + 1), static_cast<std::uint16_t>(0)}) {
         if (wanted == 0 && bound.value() == 65535) continue;
-        auto second = net::open_udp();
+        auto second = net::open_udp(base->v6);
         if (!second) continue;
         net::Socket probe = std::move(second.value());
         auto where = *base;

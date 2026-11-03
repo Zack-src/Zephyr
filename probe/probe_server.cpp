@@ -99,6 +99,7 @@ struct Options {
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
     std::string relay;  // HOST:PORT of a zephyr relay server (zephyr_rendezvous --relay-port): fallback when punching fails
+    bool ipv6 = false;  // NodeConfig::enable_ipv6: listen on IPv6 as well (the default bind address then means "::")
     bool force_relay = false;  // go through the relay at once, to test that path
     probe::conditions::Options net;
 };
@@ -128,6 +129,7 @@ void usage() {
                  "  --relay HOST:PORT   when punching has not worked after 15 s, go through this relay (zephyr_rendezvous\n"
                  "                      --relay-port); the peer must pass the same option\n"
                  "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
+                 "  --ipv6              dual-stack IPv6: listen on IPv6 and IPv4 (the default --bind then means '::')\n"
                  "  --help              show this text\n"
               << probe::conditions::kUsage;
 }
@@ -210,6 +212,8 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.room = *value;
+        } else if (arg == "--ipv6") {
+            options.ipv6 = true;
         } else if (arg == "--force-relay") {
             options.force_relay = true;
         } else if (arg == "--relay") {
@@ -286,6 +290,7 @@ public:
         config.bind_address = options_.bind;
         config.enable_compression = true;
         config.congestion_control = !options_.no_cc;
+        config.enable_ipv6 = options_.ipv6;
         config.pacing = options_.pacing;
         config.network = probe::conditions::to_library(options_.net);
         config.udp_loss_simulation = options_.net.loss_percent / 100.0;

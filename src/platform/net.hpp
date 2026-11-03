@@ -18,6 +18,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #endif
@@ -37,14 +39,15 @@ using PollFd = pollfd;
 class Socket {
 public:
     Socket() noexcept = default;
-    explicit Socket(NativeSocket fd) noexcept : fd_(fd) {}
+    explicit Socket(NativeSocket fd, bool ipv6 = false) noexcept : fd_(fd), ipv6_(ipv6) {}
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
-    Socket(Socket&& other) noexcept : fd_(std::exchange(other.fd_, kInvalidSocket)) {}
+    Socket(Socket&& other) noexcept : fd_(std::exchange(other.fd_, kInvalidSocket)), ipv6_(other.ipv6_) {}
     Socket& operator=(Socket&& other) noexcept {
         if (this != &other) {
             reset();
             fd_ = std::exchange(other.fd_, kInvalidSocket);
+            ipv6_ = other.ipv6_;
         }
         return *this;
     }
@@ -52,10 +55,13 @@ public:
 
     NativeSocket get() const noexcept { return fd_; }
     bool valid() const noexcept { return fd_ != kInvalidSocket; }
+    // An IPv6 socket is dual-stack: it also talks to IPv4 peers, through IPv4-mapped addresses (which Endpoint hides).
+    bool ipv6() const noexcept { return ipv6_; }
     void reset() noexcept;
 
 private:
     NativeSocket fd_ = kInvalidSocket;
+    bool ipv6_ = false;
 };
 
 enum class IoStatus : std::uint8_t { Ok, WouldBlock, Closed, Failed };
@@ -69,11 +75,16 @@ enum class ConnectState : std::uint8_t { Connected, InProgress };
 
 Result<void> initialize();
 
-Result<Socket> open_tcp();
-Result<Socket> open_udp();
+// ipv6: a dual-stack IPv6 socket (IPv4 peers keep working) instead of an IPv4-only one. Fails when the system has no IPv6.
+Result<Socket> open_tcp(bool ipv6 = false);
+Result<Socket> open_udp(bool ipv6 = false);
+// Is IPv6 usable on this machine?
+bool ipv6_available();
 // The IPv4 address of the interface the system would use to reach the internet (a connected UDP socket sends
 // nothing). Fails without a route.
 Result<std::array<Byte, 4>> primary_local_address();
+// Same for IPv6 (2001:db8::/32 is reserved for documentation). Fails without a route.
+Result<std::array<Byte, 16>> primary_local_address6();
 Result<void> set_nonblocking(Socket& socket);
 Result<void> set_nodelay(Socket& socket);
 Result<void> set_reuse_address(Socket& socket);

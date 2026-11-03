@@ -164,7 +164,7 @@ dépannage) : `docs/TEST_REEL.md`. Reste à faire (serveur de rendez-vous, relai
 
 ## Limites actuelles
 
-- IPv4 uniquement.
+- IPv6 : `NodeConfig::enable_ipv6` (désactivé par défaut). Les sockets TCP et UDP deviennent double pile : `bind_address` `0.0.0.0` (le défaut) veut alors dire `::`, un pair IPv4 apparaît comme un `Endpoint` IPv4 (jamais `::ffff:a.b.c.d`). Les adresses IPv6 s'écrivent `[adresse]:port`. `connect("nom:port")` essaie toutes les adresses d'un nom, IPv6 d'abord : en UDP toutes à la fois (la première poignée de main qui aboutit gagne, `connect_candidates`), en TCP à la suite. Rendez-vous, relais et STUN prennent des adresses IPv6 (format de fil avec un octet de famille). Les sondes ont `--ipv6`. Pas encore d'adresse locale IPv6 dans le hole punching manuel de bout en bout sur un vrai réseau : à essayer, voir `docs/TEST_REEL.md`.
 - UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets de 1 400 octets au plus, sans découverte du MTU du chemin. Contrôle de congestion sans pacing : une montée en charge envoie des rafales (voir `docs/OPTIMIZATION_PLAN_V2.md`, F1), et sur une file d'attente très courte le débit fiable reste sous celui de la fenêtre fixe. QUIC n'est pas implémenté. Le relais ne transporte que de l'UDP et plafonne le débit par IP (5 000 datagrammes/s par défaut).
 - Le hole punching suppose que les deux pairs connaissent leurs adresses publiques respectives (via STUN puis un canal de signalisation à fournir par l'application) et appellent `connect` en même temps.
 - L'API est à base de callbacks ; pas d'adaptation coroutines pour l'instant.

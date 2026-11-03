@@ -12,7 +12,12 @@ constexpr std::size_t kMaxRoutes = 256;
 constexpr auto kRefresh = std::chrono::seconds(10);
 constexpr auto kRetry = std::chrono::milliseconds(200);
 
-Endpoint loopback(std::uint16_t port) {
+Endpoint loopback(std::uint16_t port, bool v6 = false) {
+    if (v6) {
+        std::array<Byte, 16> address{};
+        address[15] = 1;
+        return Endpoint::from_ipv6(address, port);
+    }
     Endpoint endpoint;
     endpoint.address = {127, 0, 0, 1};
     endpoint.port = port;
@@ -21,23 +26,25 @@ Endpoint loopback(std::uint16_t port) {
 
 }  // namespace
 
-RelayClient::RelayClient(const Identity& identity, const Endpoint& relay, std::uint16_t node_port, bool accept_incoming)
-    : identity_(identity), relay_(relay), node_(loopback(node_port)), accept_incoming_(accept_incoming) {}
+RelayClient::RelayClient(const Identity& identity, const Endpoint& relay, std::uint16_t node_port, bool accept_incoming,
+                         bool node_v6)
+    : identity_(identity), relay_(relay), node_(loopback(node_port, node_v6)), accept_incoming_(accept_incoming) {}
 
 RelayClient::~RelayClient() { stop(); }
 
 Result<void> RelayClient::start(std::chrono::milliseconds timeout) {
     if (running_.load()) return Error::AlreadyRunning;
-    auto opened = net::open_udp();
+    // The socket that reaches the relay is of the relay's family (an IPv6 relay needs an IPv6 socket).
+    auto opened = net::open_udp(relay_.v6);
     if (!opened) return opened.error();
     net::Socket socket = std::move(opened.value());
     if (auto r = net::set_nonblocking(socket); !r) return r;
-    Endpoint any;  // 0.0.0.0:0
+    Endpoint any = relay_.v6 ? Endpoint::from_ipv6({}, 0) : Endpoint{};  // port 0, any address
     if (auto r = net::bind(socket, any); !r) return r;
     const auto port = net::local_port(socket);
     if (!port) return port.error();
     socket_ = std::move(socket);
-    wake_target_ = loopback(port.value());
+    wake_target_ = loopback(port.value(), relay_.v6);
     next_register_ = std::chrono::steady_clock::now();
     running_ = true;
     thread_ = std::thread([this] { run(); });
@@ -83,16 +90,16 @@ bool RelayClient::is_route(const Endpoint& endpoint) const {
 
 Result<RelayClient::Route*> RelayClient::make_route(const PublicKey& peer) {
     if (routes_.size() >= kMaxRoutes) return Error::WouldBlock;
-    auto opened = net::open_udp();
+    auto opened = net::open_udp(node_.v6);  // the routes talk to the node on loopback, in its family
     if (!opened) return opened.error();
     auto route = std::make_unique<Route>();
     route->peer = peer;
     route->socket = std::move(opened.value());
     if (auto r = net::set_nonblocking(route->socket); !r) return r.error();
-    if (auto r = net::bind(route->socket, loopback(0)); !r) return r.error();
+    if (auto r = net::bind(route->socket, loopback(0, node_.v6)); !r) return r.error();
     const auto port = net::local_port(route->socket);
     if (!port) return port.error();
-    route->local = loopback(port.value());
+    route->local = loopback(port.value(), node_.v6);
     routes_.push_back(std::move(route));
     wake();  // the loop polls the new socket from now on
     return routes_.back().get();

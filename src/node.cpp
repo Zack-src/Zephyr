@@ -38,9 +38,24 @@ Result<PeerHandle> Node::connect(const Endpoint& endpoint, const ConnectOptions&
 }
 
 Result<PeerHandle> Node::connect(std::string_view address, const ConnectOptions& options) {
-    auto endpoint = Endpoint::parse(address);
-    if (!endpoint) return endpoint.error();
-    return impl_->connect(endpoint.value(), options);
+    // A name can have several addresses, IPv6 and IPv4 (Happy Eyeballs). Without IPv6 on this node only IPv4 ones count.
+    auto all = Endpoint::parse_all(address);
+    if (!all) return all.error();
+    std::vector<Endpoint> usable;
+    for (const Endpoint& endpoint : all.value()) {
+        if (!endpoint.v6 || impl_->ipv6_enabled()) usable.push_back(endpoint);
+    }
+    if (usable.empty()) return Error::ResolveFailed;
+    if (usable.size() == 1) return impl_->connect(usable.front(), options);
+    // UDP: one handshake per address at the same time, the first to complete wins.
+    if (options.transport == Transport::Udp) return impl_->connect_candidates(usable, options);
+    // TCP: the addresses in turn, IPv6 first, until one starts (a connection that fails later is not retried).
+    Result<PeerHandle> last = Error::ConnectFailed;
+    for (const Endpoint& endpoint : usable) {
+        last = impl_->connect(endpoint, options);
+        if (last) return last;
+    }
+    return last;
 }
 
 void Node::disconnect(PeerHandle peer) { impl_->disconnect(peer); }
@@ -209,9 +224,19 @@ void NodeImpl::set_on_authenticate(Node::AuthCallback callback) {
     on_authenticate_ = std::move(callback);
 }
 
-Result<void> NodeImpl::bind_sockets(const Endpoint& base) {
+Result<void> NodeImpl::bind_sockets(const Endpoint& requested) {
+    const bool ipv6 = config_.enable_ipv6;
+    Endpoint base = requested;
+    if (ipv6) {
+        if (!net::ipv6_available()) return Error::SocketFailure;
+        // "0.0.0.0" asks for every address: with IPv6 that is "::", which takes IPv4 peers too.
+        if (!base.v6 && base.address == std::array<Byte, 4>{}) base = Endpoint::from_ipv6({}, base.port);
+    } else if (base.v6) {
+        return Error::InvalidArgument;  // an IPv6 bind address needs NodeConfig::enable_ipv6
+    }
+    node_loopback_v6_ = ipv6 && base.v6 && base.is_loopback();
     const auto attempt = [&](std::uint16_t port) -> Result<void> {
-        auto tcp = net::open_tcp();
+        auto tcp = net::open_tcp(ipv6);
         if (!tcp) return tcp.error();
         net::Socket listener = std::move(tcp.value());
         (void)net::set_reuse_address(listener);
@@ -222,7 +247,7 @@ Result<void> NodeImpl::bind_sockets(const Endpoint& base) {
         const auto bound = net::local_port(listener);
         if (!bound) return bound.error();
 
-        auto udp = net::open_udp();
+        auto udp = net::open_udp(ipv6);
         if (!udp) return udp.error();
         net::Socket datagram = std::move(udp.value());
         if (auto r = net::set_exclusive_address(datagram); !r) return r;
@@ -844,8 +869,13 @@ void NodeImpl::seed_rtt(Peer& peer, Clock::duration sample) {
     update_rtt(peer, sample);
 }
 
-Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options) {
-    if (candidates.empty() || options.transport != Transport::Udp) return Error::InvalidArgument;
+Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given, const ConnectOptions& options) {
+    if (given.empty() || options.transport != Transport::Udp) return Error::InvalidArgument;
+    std::vector<Endpoint> candidates;  // IPv6 addresses only count when this node has IPv6
+    for (const Endpoint& endpoint : given) {
+        if (!endpoint.v6 || config_.enable_ipv6) candidates.push_back(endpoint);
+    }
+    if (candidates.empty()) return Error::InvalidArgument;
     Outbox& box = local_outbox();
     Result<PeerHandle> result = Error::NotRunning;
     {
@@ -874,6 +904,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> candid
 }
 
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {
+    if (endpoint.v6 && !config_.enable_ipv6) return Error::InvalidArgument;  // this node cannot reach IPv6
     Outbox& box = local_outbox();
     Result<PeerHandle> result = Error::NotRunning;
     {
@@ -899,7 +930,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                 return PeerHandle{peer.id};
             }
 
-            auto opened = net::open_tcp();
+            auto opened = net::open_tcp(config_.enable_ipv6);
             if (!opened) return opened.error();
             net::Socket socket = std::move(opened.value());
             if (auto r = net::set_nonblocking(socket); !r) return r.error();

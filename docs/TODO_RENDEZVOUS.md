@@ -176,7 +176,17 @@ continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (se
   `nat_keepalive_renews_the_mapping_until_a_session_starts`, `nat_keepalive_off_sends_nothing_after_the_lookup`. Not
   validated against a real NAT: the 15 s period is under the usual 30 s UDP timeout but some boxes use less.
 - TCP hole punching (simultaneous open). Rarely worth it; QUIC-style UDP is the main path.
-- IPv6: no NAT to cross, only the firewall. The library is IPv4 only (`Endpoint` is 4 bytes).
+- [x] IPv6 (roadmap F3). *Done on loopback:* `Endpoint` holds an IPv4 or an IPv6 address (IPv4-mapped addresses are always
+  turned into the IPv4 endpoint), `NodeConfig::enable_ipv6` makes the TCP and UDP sockets dual-stack, `Endpoint::parse`
+  reads `[addr]:port`, `resolve_all`/`parse_all` give every address of a name (IPv6 first) and `Node::connect("name:port")`
+  tries them all (Happy Eyeballs: UDP in parallel through `connect_candidates`, TCP in turn). The rendezvous, relay and
+  STUN wire formats carry a family byte (rendezvous 5, relay 2), the servers rate-limit an IPv6 source by its /64, and
+  the services accept a bind address of `::` (dual-stack) or `::1`. Tests: `tests/test_ipv6.cpp` (endpoint parsing,
+  dual-stack sockets, two IPv6 nodes over TCP and UDP, one node serving IPv4 and IPv6 peers, an IPv4-only node refusing
+  IPv6, a name with both addresses, STUN over IPv6, rendezvous and relay over IPv6). The whole probe battery passes over
+  `[::1]` and over IPv4 on the same dual-stack server (35 of 35). Not done: the TCP half of Happy Eyeballs is not a
+  race (an address that accepts the connection and then fails is not retried on the next one); an IPv6 local address in
+  the rendezvous `Register` (the IPv4 one is sent); no real IPv6 network tried (`docs/TEST_REEL.md`).
 - [x] Own STUN server instead of Google's. *Done:* `zephyr::StunServer` / `StunService` (`include/zephyr/stun_server.hpp`;
   Binding requests only, XOR-MAPPED-ADDRESS, token bucket per source IP) and `zephyr_rendezvous --stun-port 3478`;
   `zephyr_probe --punch --stun HOST:3478` uses it. The rendezvous server already reports the observed address in

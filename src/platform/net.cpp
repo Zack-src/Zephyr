@@ -52,18 +52,59 @@ bool is_connection_reset(int e) { return e == ECONNREFUSED || e == ECONNRESET; }
 using IoLength = std::size_t;
 #endif
 
-sockaddr_in to_native(const Endpoint& endpoint) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(endpoint.port);
-    std::memcpy(&address.sin_addr, endpoint.address.data(), 4);
-    return address;
+#ifdef _WIN32
+using NativeLength = int;
+#else
+using NativeLength = socklen_t;
+#endif
+
+// A socket address of either family, with its length.
+struct Native {
+    sockaddr_storage storage{};
+    NativeLength length = 0;
+    sockaddr* get() { return reinterpret_cast<sockaddr*>(&storage); }
+    const sockaddr* get() const { return reinterpret_cast<const sockaddr*>(&storage); }
+};
+
+// The address to hand to the system for `endpoint` on a socket of the given family. An IPv4 endpoint on an IPv6 socket is
+// sent as an IPv4-mapped address. An IPv6 endpoint on an IPv4 socket cannot be reached: false.
+bool to_native(const Endpoint& endpoint, bool socket_ipv6, Native& out) {
+    out = Native{};
+    if (!socket_ipv6) {
+        if (endpoint.v6) return false;
+        auto* address = reinterpret_cast<sockaddr_in*>(&out.storage);
+        address->sin_family = AF_INET;
+        address->sin_port = htons(endpoint.port);
+        std::memcpy(&address->sin_addr, endpoint.address.data(), 4);
+        out.length = sizeof(sockaddr_in);
+        return true;
+    }
+    auto* address = reinterpret_cast<sockaddr_in6*>(&out.storage);
+    address->sin6_family = AF_INET6;
+    address->sin6_port = htons(endpoint.port);
+    if (endpoint.v6) {
+        std::memcpy(&address->sin6_addr, endpoint.address6.data(), 16);
+    } else {
+        Byte* bytes = reinterpret_cast<Byte*>(&address->sin6_addr);
+        bytes[10] = 0xFF;
+        bytes[11] = 0xFF;
+        std::memcpy(bytes + 12, endpoint.address.data(), 4);
+    }
+    out.length = sizeof(sockaddr_in6);
+    return true;
 }
 
-Endpoint from_native(const sockaddr_in& address) {
+Endpoint from_native(const sockaddr_storage& storage) {
+    if (storage.ss_family == AF_INET6) {
+        const auto* address = reinterpret_cast<const sockaddr_in6*>(&storage);
+        std::array<Byte, 16> bytes{};
+        std::memcpy(bytes.data(), &address->sin6_addr, 16);
+        return Endpoint::from_ipv6(bytes, ntohs(address->sin6_port));  // an IPv4-mapped address becomes IPv4
+    }
+    const auto* address = reinterpret_cast<const sockaddr_in*>(&storage);
     Endpoint endpoint;
-    std::memcpy(endpoint.address.data(), &address.sin_addr, 4);
-    endpoint.port = ntohs(address.sin_port);
+    std::memcpy(endpoint.address.data(), &address->sin_addr, 4);
+    endpoint.port = ntohs(address->sin_port);
     return endpoint;
 }
 
@@ -82,9 +123,10 @@ bool set_option(Socket& socket, int level, int name, T value) {
 #endif
 }
 
-Result<Socket> open_socket(int type, int protocol) {
-    Socket socket(::socket(AF_INET, type, protocol));
+Result<Socket> open_socket(int type, int protocol, bool ipv6 = false) {
+    Socket socket(::socket(ipv6 ? AF_INET6 : AF_INET, type, protocol), ipv6);
     if (!socket.valid()) return Error::SocketFailure;
+    if (ipv6 && !set_option(socket, IPPROTO_IPV6, IPV6_V6ONLY, 0)) return Error::SocketFailure;  // dual-stack
 #ifdef SO_NOSIGPIPE
     if (type == SOCK_STREAM) set_option(socket, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
@@ -114,14 +156,20 @@ Result<void> initialize() {
     return {};
 }
 
-Result<Socket> open_tcp() {
-    if (auto r = initialize(); !r) return r.error();
-    return open_socket(SOCK_STREAM, IPPROTO_TCP);
+bool ipv6_available() {
+    if (!initialize()) return false;
+    Socket socket(::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP), true);
+    return socket.valid();
 }
 
-Result<Socket> open_udp() {
+Result<Socket> open_tcp(bool ipv6) {
     if (auto r = initialize(); !r) return r.error();
-    auto socket = open_socket(SOCK_DGRAM, IPPROTO_UDP);
+    return open_socket(SOCK_STREAM, IPPROTO_TCP, ipv6);
+}
+
+Result<Socket> open_udp(bool ipv6) {
+    if (auto r = initialize(); !r) return r.error();
+    auto socket = open_socket(SOCK_DGRAM, IPPROTO_UDP, ipv6);
     if (!socket) return socket;
 #ifdef _WIN32
     DWORD returned = 0;
@@ -142,20 +190,29 @@ Result<std::array<Byte, 4>> primary_local_address() {
     Endpoint target;
     target.address = {192, 0, 2, 1};
     target.port = 9;
-    const sockaddr_in remote = to_native(target);
-    if (::connect(socket.value().get(), reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) != 0) {
-        return Error::SocketFailure;
-    }
-    sockaddr_in local{};
-#ifdef _WIN32
-    int length = sizeof(local);
-#else
-    socklen_t length = sizeof(local);
-#endif
-    if (::getsockname(socket.value().get(), reinterpret_cast<sockaddr*>(&local), &length) != 0) {
-        return Error::SocketFailure;
-    }
-    return from_native(local).address;
+    Native remote;
+    if (!to_native(target, false, remote)) return Error::SocketFailure;
+    if (::connect(socket.value().get(), remote.get(), remote.length) != 0) return Error::SocketFailure;
+    Native local;
+    local.length = sizeof(local.storage);
+    if (::getsockname(socket.value().get(), local.get(), &local.length) != 0) return Error::SocketFailure;
+    return from_native(local.storage).address;
+}
+
+Result<std::array<Byte, 16>> primary_local_address6() {
+    if (auto r = initialize(); !r) return r.error();
+    auto socket = open_socket(SOCK_DGRAM, IPPROTO_UDP, true);
+    if (!socket) return socket.error();
+    Endpoint target = Endpoint::from_ipv6({0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 9);
+    Native remote;
+    if (!to_native(target, true, remote)) return Error::SocketFailure;
+    if (::connect(socket.value().get(), remote.get(), remote.length) != 0) return Error::SocketFailure;
+    Native local;
+    local.length = sizeof(local.storage);
+    if (::getsockname(socket.value().get(), local.get(), &local.length) != 0) return Error::SocketFailure;
+    const Endpoint found = from_native(local.storage);
+    if (!found.v6) return Error::SocketFailure;
+    return found.address6;
 }
 
 Result<void> set_nonblocking(Socket& socket) {
@@ -193,10 +250,9 @@ Result<void> set_exclusive_address(Socket& socket) {
 }
 
 Result<void> bind(Socket& socket, const Endpoint& endpoint) {
-    const sockaddr_in address = to_native(endpoint);
-    if (::bind(socket.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
-        return Error::SocketFailure;
-    }
+    Native address;
+    if (!to_native(endpoint, socket.ipv6(), address)) return Error::InvalidArgument;
+    if (::bind(socket.get(), address.get(), address.length) != 0) return Error::SocketFailure;
     return {};
 }
 
@@ -206,34 +262,27 @@ Result<void> listen(Socket& socket, int backlog) {
 }
 
 Result<std::uint16_t> local_port(Socket& socket) {
-    sockaddr_in address{};
-#ifdef _WIN32
-    int length = sizeof(address);
-#else
-    socklen_t length = sizeof(address);
-#endif
-    if (::getsockname(socket.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) return Error::SocketFailure;
-    return static_cast<std::uint16_t>(ntohs(address.sin_port));
+    Native address;
+    address.length = sizeof(address.storage);
+    if (::getsockname(socket.get(), address.get(), &address.length) != 0) return Error::SocketFailure;
+    return from_native(address.storage).port;
 }
 
 Result<Accepted> accept(Socket& listener) {
-    sockaddr_in address{};
-#ifdef _WIN32
-    int length = sizeof(address);
-#else
-    socklen_t length = sizeof(address);
-#endif
-    Socket socket(::accept(listener.get(), reinterpret_cast<sockaddr*>(&address), &length));
+    Native address;
+    address.length = sizeof(address.storage);
+    Socket socket(::accept(listener.get(), address.get(), &address.length), listener.ipv6());
     if (!socket.valid()) return is_would_block(last_error()) ? Error::WouldBlock : Error::SocketFailure;
 #ifdef SO_NOSIGPIPE
     set_option(socket, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
-    return Accepted{std::move(socket), from_native(address)};
+    return Accepted{std::move(socket), from_native(address.storage)};
 }
 
 Result<ConnectState> connect(Socket& socket, const Endpoint& endpoint) {
-    const sockaddr_in address = to_native(endpoint);
-    if (::connect(socket.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+    Native address;
+    if (!to_native(endpoint, socket.ipv6(), address)) return Error::ConnectFailed;
+    if (::connect(socket.get(), address.get(), address.length) == 0) {
         return ConnectState::Connected;
     }
     if (is_connect_pending(last_error())) return ConnectState::InProgress;
@@ -293,23 +342,20 @@ IoResult sendv(Socket& socket, std::span<const BufferView> parts) {
 }
 
 IoResult recv_from(Socket& socket, Byte* data, std::size_t size, Endpoint& from) {
-    sockaddr_in address{};
-#ifdef _WIN32
-    int length = sizeof(address);
-#else
-    socklen_t length = sizeof(address);
-#endif
-    const auto n = ::recvfrom(socket.get(), reinterpret_cast<char*>(data), static_cast<IoLength>(size), 0,
-                              reinterpret_cast<sockaddr*>(&address), &length);
+    Native address;
+    address.length = sizeof(address.storage);
+    const auto n = ::recvfrom(socket.get(), reinterpret_cast<char*>(data), static_cast<IoLength>(size), 0, address.get(),
+                              &address.length);
     if (n < 0 && is_connection_reset(last_error())) return {IoStatus::Ok, 0};
-    if (n >= 0) from = from_native(address);
+    if (n >= 0) from = from_native(address.storage);
     return classify(static_cast<std::ptrdiff_t>(n), false);
 }
 
 IoResult send_to(Socket& socket, const Byte* data, std::size_t size, const Endpoint& to) {
-    const sockaddr_in address = to_native(to);
+    Native address;
+    if (!to_native(to, socket.ipv6(), address)) return {IoStatus::Failed, 0};
     const auto n = ::sendto(socket.get(), reinterpret_cast<const char*>(data), static_cast<IoLength>(size), 0,
-                            reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+                            address.get(), address.length);
     if (n < 0 && is_connection_reset(last_error())) return {IoStatus::Ok, 0};
     return classify(static_cast<std::ptrdiff_t>(n), false);
 }
@@ -320,13 +366,14 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
 
 #if defined(_WIN32) || defined(ZEPHYR_HAS_UDP_SEGMENT)
     if (offload_available()) {
-        sockaddr_in address = to_native(to);
+        Native address;
+        if (!to_native(to, socket.ipv6(), address)) return {IoStatus::Failed, 0};
 #if defined(_WIN32)
         WSABUF buffer{static_cast<ULONG>(size), reinterpret_cast<CHAR*>(const_cast<Byte*>(data))};
         std::array<char, WSA_CMSG_SPACE(sizeof(DWORD))> control{};
         WSAMSG message{};
-        message.name = reinterpret_cast<sockaddr*>(&address);
-        message.namelen = sizeof(address);
+        message.name = address.get();
+        message.namelen = address.length;
         message.lpBuffers = &buffer;
         message.dwBufferCount = 1;
         message.Control.buf = control.data();
@@ -346,8 +393,8 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
         iovec vector{const_cast<Byte*>(data), size};
         std::array<char, CMSG_SPACE(sizeof(std::uint16_t))> control{};
         msghdr message{};
-        message.msg_name = &address;
-        message.msg_namelen = sizeof(address);
+        message.msg_name = address.get();
+        message.msg_namelen = address.length;
         message.msg_iov = &vector;
         message.msg_iovlen = 1;
         message.msg_control = control.data();

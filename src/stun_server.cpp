@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "platform/net.hpp"
+#include "source_key.hpp"
 
 namespace zephyr {
 
@@ -21,11 +22,7 @@ constexpr std::uint16_t kBindingSuccess = 0x0101;
 constexpr std::uint16_t kXorMappedAddress = 0x0020;
 constexpr std::size_t kHeader = 20;
 
-std::uint32_t ip_of(const Endpoint& endpoint) {
-    return (static_cast<std::uint32_t>(endpoint.address[0]) << 24) |
-           (static_cast<std::uint32_t>(endpoint.address[1]) << 16) |
-           (static_cast<std::uint32_t>(endpoint.address[2]) << 8) | endpoint.address[3];
-}
+std::uint32_t ip_of(const Endpoint& endpoint) { return source_key(endpoint); }
 
 void put16(std::vector<Byte>& out, std::uint16_t value) {
     out.push_back(static_cast<Byte>(value >> 8));
@@ -102,17 +99,25 @@ std::vector<Byte> StunServer::handle(BufferView datagram, const Endpoint& from, 
     }
 
     std::vector<Byte> out;
-    out.reserve(32);
+    out.reserve(44);
     put16(out, kBindingSuccess);
-    put16(out, 12);  // one attribute: 4 header bytes + 8
+    put16(out, from.v6 ? 24 : 12);  // one attribute: 4 header bytes + 8 (IPv4) or 20 (IPv6)
     put32(out, kCookie);
     out.insert(out.end(), in + 8, in + 20);  // the transaction id, echoed
     put16(out, kXorMappedAddress);
-    put16(out, 8);
+    put16(out, from.v6 ? 20 : 8);
     out.push_back(0);
-    out.push_back(0x01);  // IPv4
+    out.push_back(from.v6 ? 0x02 : 0x01);
     put16(out, static_cast<std::uint16_t>(from.port ^ (kCookie >> 16)));
-    put32(out, ip_of(from) ^ kCookie);
+    if (from.v6) {
+        // XOR-ed with the magic cookie followed by the transaction id (RFC 5389, 15.2).
+        std::array<Byte, 16> mask{};
+        for (int i = 0; i < 4; ++i) mask[static_cast<std::size_t>(i)] = static_cast<Byte>(kCookie >> (24 - 8 * i));
+        std::memcpy(mask.data() + 4, in + 8, 12);
+        for (std::size_t i = 0; i < 16; ++i) out.push_back(static_cast<Byte>(from.address6[i] ^ mask[i]));
+    } else {
+        put32(out, ip_of(from) ^ kCookie);
+    }
     ++self.stats.answered;
     return out;
 }
@@ -159,9 +164,9 @@ StunService::~StunService() { stop(); }
 
 Result<void> StunService::start(std::uint16_t port, const std::string& bind_address) {
     if (impl_->running.load()) return Error::AlreadyRunning;
-    auto base = Endpoint::parse(bind_address + ":" + std::to_string(port));
+    auto base = Endpoint::parse(Endpoint::join(bind_address, port));
     if (!base) return Error::InvalidArgument;
-    auto opened = net::open_udp();
+    auto opened = net::open_udp(base->v6);  // a bind address of "::" makes a dual-stack socket
     if (!opened) return opened.error();
     net::Socket socket = std::move(opened.value());
     if (auto r = net::set_exclusive_address(socket); !r) return r;

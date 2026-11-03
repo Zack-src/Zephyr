@@ -257,6 +257,11 @@ std::vector<Endpoint> NodeImpl::local_endpoints() const {
         endpoint.port = port_;
         out.push_back(endpoint);
     }
+    if (config_.enable_ipv6) {
+        if (const auto address = net::primary_local_address6(); address) {
+            out.push_back(Endpoint::from_ipv6(address.value(), port_));
+        }
+    }
     return out;
 }
 
@@ -273,7 +278,21 @@ void NodeImpl::handle_stun(const Byte* data, std::size_t size) {
         const Byte* value = data + offset + 4;
         if (offset + 4 + value_size > 20 + length) break;
 
-        if ((type == kStunXorMappedAddress || type == kStunMappedAddress) && value_size >= 8 && value[1] == 0x01) {
+        if ((type == kStunXorMappedAddress || type == kStunMappedAddress) && value_size >= 20 && value[1] == 0x02) {
+            std::uint16_t port = load_be16(value + 2);
+            std::array<Byte, 16> bytes{};
+            std::memcpy(bytes.data(), value + 4, 16);
+            if (type == kStunXorMappedAddress) {
+                // XOR-ed with the magic cookie then the transaction id (RFC 5389, 15.2)
+                port ^= static_cast<std::uint16_t>(kStunCookie >> 16);
+                std::array<Byte, 16> mask{};
+                store_be32(mask.data(), kStunCookie);
+                std::memcpy(mask.data() + 4, data + 8, 12);
+                for (std::size_t i = 0; i < 16; ++i) bytes[i] ^= mask[i];
+            }
+            mapped = Endpoint::from_ipv6(bytes, port);
+            if (type == kStunXorMappedAddress) break;
+        } else if ((type == kStunXorMappedAddress || type == kStunMappedAddress) && value_size >= 8 && value[1] == 0x01) {
             Endpoint endpoint;
             std::uint16_t port = load_be16(value + 2);
             std::uint32_t address = load_be32(value + 4);
@@ -505,7 +524,7 @@ static Result<RelayClient*> ensure_relay(NodeImpl& self, std::unique_ptr<RelayCl
         if (accept_incoming) slot->accept_incoming(true);
         return slot.get();
     }
-    auto client = std::make_unique<RelayClient>(self.identity(), relay, node_port, accept_incoming);
+    auto client = std::make_unique<RelayClient>(self.identity(), relay, node_port, accept_incoming, self.node_loopback_v6());
     if (auto started = client->start(timeout); !started) return started.error();
     slot = std::move(client);
     return slot.get();

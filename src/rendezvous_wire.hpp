@@ -3,18 +3,18 @@
 // Wire format of the rendezvous protocol (roadmap F1), shared by Node::rendezvous (the client, in udp.cpp) and
 // RendezvousServer (rendezvous.cpp). Every message starts with "ZRV" and a version byte, which can be neither a Zephyr
 // packet (magic 0x5A50 little endian, first byte 0x50) nor a STUN message (first two bits zero), so the node's UDP
-// socket can carry the three kinds. Integers are big endian.
+// socket can carry the three kinds. Integers are big endian. An endpoint is a family byte (4 or 6), the address (4 or 16 bytes) and the port (2).
 //
 //   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) expect(1) [expect_key(32)]
-//                                local(6) signature(64)  expect is 1 when the client names the key it expects to meet;
+//                                local signature(64)  expect is 1 when the client names the key it expects to meet;
 //                                local is the sender's own address on its network (port 0 = unknown), for a peer behind
 //                                the same router, which may not reach it through the public address (hairpin NAT)
-//   Challenge  server -> client  nonce(16) cookie(16) observed(6)
-//   Registered server -> client  nonce(16) observed(6) room_ttl_s(2) probe_port(2)
-//   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4) probe_port(2) peer_local(6)
+//   Challenge  server -> client  nonce(16) cookie(16) observed
+//   Registered server -> client  nonce(16) observed room_ttl_s(2) probe_port(2)
+//   Introduce  server -> client  nonce(16) peer peer_key(32) start_in_ms(4) probe_port(2) peer_local
 //   Reject     server -> client  nonce(16) reason(1)
 //   Probe      client -> server  nonce(16) padding, at least 32 bytes in all   (sent to the probe port)
-//   Observed   server -> client  nonce(16) observed(6)                         (sent from the probe port)
+//   Observed   server -> client  nonce(16) observed                         (sent from the probe port)
 //
 // Probe and Observed detect a symmetric NAT: the server answers from a second port, and a client whose public port
 // differs between the two destinations has a NAT that cannot be punched. probe_port is 0 when the server has none.
@@ -39,7 +39,7 @@
 
 namespace zephyr::rendezvous_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 4};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 5};
 inline constexpr std::size_t kNonceSize = 16;
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kMaxRoom = 64;
@@ -99,7 +99,13 @@ public:
         for (int shift = 24; shift >= 0; shift -= 8) out_.push_back(static_cast<Byte>(value >> shift));
     }
     void endpoint(const Endpoint& value) {
-        bytes(value.address);
+        if (value.v6) {
+            u8(6);
+            bytes(value.address6);
+        } else {
+            u8(4);
+            bytes(value.address);
+        }
         u16(value.port);
     }
     std::vector<Byte>& data() { return out_; }
@@ -142,7 +148,20 @@ public:
               (static_cast<std::uint32_t>(raw[2]) << 8) | raw[3];
         return true;
     }
-    bool endpoint(Endpoint& out) { return bytes(out.address) && u16(out.port); }
+    bool endpoint(Endpoint& out) {
+        Byte family = 0;
+        out = Endpoint{};
+        if (!u8(family)) return false;
+        if (family == 4) {
+            out.v6 = false;
+            return bytes(out.address) && u16(out.port);
+        }
+        if (family == 6) {
+            out.v6 = true;
+            return bytes(out.address6) && u16(out.port);
+        }
+        return false;
+    }
     std::size_t offset() const { return offset_; }
     bool done() const { return offset_ == size_; }
 

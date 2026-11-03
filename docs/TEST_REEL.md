@@ -522,7 +522,7 @@ démarrage et rappelée par `zephyr_probe` dans la ligne `hello`.
 
 ## Limites
 
-- IPv4 uniquement, comme la bibliothèque.
+- IPv4 par défaut ; `--ipv6` active la double pile (voir le tableau « Tests qui demandent une personne »).
 - Hole punching en UDP seulement (manuel ou via `zephyr_rendezvous`), sans relais : derrière un NAT symétrique ou un
   CGNAT, une des deux machines doit être joignable. Le serveur de rendez-vous n'a été essayé qu'en local (loopback),
   pas encore sur un VPS entre deux box.
@@ -560,4 +560,5 @@ résultat attendu est donné ; noter la date, les deux réseaux et le verdict.
 | Relais (NAT symétrique) | `zephyr_rendezvous --relay-port 9400` sur le VPS (ports UDP 9300, sonde, 9400 ouverts) ; une machine derrière un partage 4G/5G (CGNAT), l'autre sur une box normale : `zephyr_probe_server --rendezvous VPS:9300 --room X --relay VPS:9400 --relay-rate ...` puis `zephyr_probe --rendezvous VPS:9300 --room X --relay VPS:9400` | après 15 s : `falling back to the relay`, puis `udp/path  relayed`, batterie `PASS` (relancer le relais avec `--relay-rate 200000` pour que le test de débit ne soit pas limité) |
 | Deux PC derrière la même box | les deux PC sur le même réseau local (même box, pas de hairpin NAT idéalement), `zephyr_probe_server` et `zephyr_probe` avec `--rendezvous` (ou `--punch` : la ligne contient maintenant l'adresse locale en 3e champ) | `udp/path  direct`, la session s'établit via l'adresse locale si la box ne fait pas de hairpin NAT (`remote` = adresse 192.168.x.y) |
 | STUN propre | `zephyr_rendezvous --stun-port 3478` sur le VPS (port UDP 3478 ouvert), puis `zephyr_probe_server --punch --stun VPS:3478` depuis une box | `public address seen by STUN:` affiche l'adresse publique réelle de la box (la même que celle donnée par un site « quelle est mon IP ») |
+| IPv6 | deux machines avec une adresse IPv6 globale (ou un tunnel) : `zephyr_probe_server --ipv6 --port 9000` d'un côté, `zephyr_probe --ipv6 "[ADRESSE_IPV6]:9000"` de l'autre, puis la même chose avec `--rendezvous` (serveur lancé avec `--bind ::`) | `RESULT: PASS`, `remote` affiche une adresse `[...]` ; vérifier aussi qu'un pair IPv4 se connecte au même serveur |
 | Introduction perdue | pendant le rendez-vous, couper une des deux connexions une seconde juste après l'arrivée du second pair (ou perdre les paquets avec un pare-feu) | la machine qui a raté l'introduction la reçoit à l'inscription suivante (pas d'attente jusqu'au délai) |
