@@ -144,6 +144,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.key_updates = get(key_updates);
     out.nat_keepalives = get(nat_keepalives);
     out.migrations = get(migrations);
+    out.mtu_probes = get(mtu_probes);
     out.path_challenges = get(path_challenges);
     out.congestion_events = get(congestion_events);
     return out;
@@ -255,6 +256,7 @@ Result<void> NodeImpl::bind_sockets(const Endpoint& requested) {
         net::Socket datagram = std::move(udp.value());
         if (auto r = net::set_exclusive_address(datagram); !r) return r;
         if (auto r = net::set_nonblocking(datagram); !r) return r;
+        net::set_dont_fragment(datagram);
         endpoint.port = bound.value();
         if (auto r = net::bind(datagram, endpoint); !r) return r;
         if (auto r = net::listen(listener, 128); !r) return r;
@@ -425,6 +427,7 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
         consider(peer->last_tx + config_.keepalive_interval);
         if (peer->transport != Transport::Udp) continue;
         consider(reliability_deadline(*peer));
+        consider(mtu_deadline(*peer));
         if (!peer->unreliable.assemblies.empty()) consider(now + 250ms);
     }
 
@@ -807,6 +810,7 @@ void NodeImpl::establish(Peer& peer) {
     peer.handshake_packet.clear();
     peer.last_rx = now_;
     if (peer.handshake_rtt) seed_rtt(peer, *peer.handshake_rtt);
+    init_mtu(peer);
     announce(peer);
     if (peer.group != 0) {
         // The first address of a group that completes wins; the other attempts end quietly.
@@ -876,6 +880,7 @@ void NodeImpl::housekeeping(Clock::time_point now) {
 
         reliability_timers(*peer, now);
         if (peer->phase == Peer::Phase::Closing) continue;
+        mtu_tick(*peer, now);
         expire_assemblies(*peer, now);
     }
 }
@@ -1269,6 +1274,7 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     out.packets_in_flight = static_cast<std::uint32_t>(rel.sent.size());
     out.delivery_rate = static_cast<std::uint64_t>(rel.delivery_rate);
     out.congestion_events = rel.cc.events();
+    out.path_mtu = peer->mtu.load(std::memory_order_relaxed);
     return out;
 }
 

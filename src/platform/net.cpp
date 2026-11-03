@@ -254,6 +254,23 @@ Result<void> set_shared_address(Socket& socket) {
     return {};
 }
 
+void set_dont_fragment(Socket& socket) {
+#ifdef _WIN32
+    (void)set_option(socket, IPPROTO_IP, IP_DONTFRAGMENT, 1);
+    if (socket.ipv6()) (void)set_option(socket, IPPROTO_IPV6, IPV6_DONTFRAG, 1);
+#elif defined(IP_MTU_DISCOVER)
+    (void)set_option(socket, IPPROTO_IP, IP_MTU_DISCOVER, static_cast<int>(IP_PMTUDISC_DO));
+#if defined(IPV6_MTU_DISCOVER)
+    if (socket.ipv6()) (void)set_option(socket, IPPROTO_IPV6, IPV6_MTU_DISCOVER, static_cast<int>(IPV6_PMTUDISC_DO));
+#endif
+#elif defined(IP_DONTFRAG)
+    (void)set_option(socket, IPPROTO_IP, IP_DONTFRAG, 1);
+    if (socket.ipv6()) (void)set_option(socket, IPPROTO_IPV6, IPV6_DONTFRAG, 1);
+#else
+    (void)socket;
+#endif
+}
+
 Result<void> set_broadcast(Socket& socket) {
     if (!set_option(socket, SOL_SOCKET, SO_BROADCAST, 1)) return Error::SocketFailure;
     return {};

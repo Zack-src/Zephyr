@@ -194,8 +194,11 @@ addresses). Relayed sessions: the node reaches the relay through its relay clien
 interface is current, so the session itself needs no migration; the relay now answers Data from an address it does not
 know with a 5-byte `Unregistered` notice and the client registers again at once (the 10 s refresh used to be the only
 way back): test `relayed_session_follows_a_node_that_changed_network_within_a_round_trip`. Not done: a peer of an older
-build closes the session on the challenge; no path MTU check on the new path (needs B5, the path MTU discovery, which
-does not exist yet); a relay older than this change does not send the notice (the client falls back on its 10 s
+build closes the session on the challenge (and since protocol 6 it refuses the handshake); the new path is checked for
+the MTU: the challenge is padded to the datagram size of the session, so a path that cannot carry it is not moved to
+(tests `a_session_does_not_move_to_a_path_that_cannot_carry_its_datagrams`). A session never shrinks its datagrams (the
+pieces already cut keep their size), so a path with a smaller MTU than the old one means the session stays where it was
+and ends by its idle timeout; a relay older than this change does not send the notice (the client falls back on its 10 s
 refresh). Real Wi-Fi to 4G and antenna changes: manual tests in `docs/TEST_REEL.md`.
 
 ## 3c. LAN discovery (roadmap F10): done

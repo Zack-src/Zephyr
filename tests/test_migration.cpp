@@ -62,8 +62,10 @@ public:
     }
     // The client's traffic now leaves from a new outside socket. `answers`: whether the server's replies to it reach
     // the client (false: the new path is one-way, as with a spoofed or forwarded source).
-    Endpoint rebind(bool answers = true) {
+    // `mtu`: the largest datagram the new path carries in both directions (0 = any).
+    Endpoint rebind(bool answers = true, std::size_t mtu = 0) {
         std::lock_guard lock(mutex_);
+        mtu_ = mtu;
         outside_.push_back(std::make_unique<net::Socket>(bound_socket()));
         active_ = outside_.size() - 1;
         answer_new_ = answers;
@@ -93,7 +95,9 @@ private:
                 client_ = from;
                 has_client_ = true;
                 last_.assign(buffer.begin(), buffer.begin() + static_cast<long>(got.bytes));
-                if (!paused_) (void)net::send_to(*outside_[active_], buffer.data(), got.bytes, server_);
+                if (!paused_ && (mtu_ == 0 || got.bytes <= mtu_)) {
+                    (void)net::send_to(*outside_[active_], buffer.data(), got.bytes, server_);
+                }
             }
             std::lock_guard lock(mutex_);
             for (std::size_t i = 0; i < outside_.size(); ++i) {
@@ -101,7 +105,8 @@ private:
                 if (got.status != net::IoStatus::Ok || got.bytes == 0) continue;
                 idle = false;
                 const bool newest = i + 1 == outside_.size();
-                if (has_client_ && (answer_new_ || !newest)) {
+                const bool fits = !newest || mtu_ == 0 || got.bytes <= mtu_;  // the new path, both ways
+                if (has_client_ && (answer_new_ || !newest) && fits) {
                     (void)net::send_to(inside_, buffer.data(), got.bytes, client_);
                 }
             }
@@ -115,6 +120,7 @@ private:
     std::vector<std::unique_ptr<net::Socket>> outside_;
     std::size_t active_ = 0;
     bool answer_new_ = true;
+    std::size_t mtu_ = 0;
     Endpoint client_;
     bool has_client_ = false;
     std::vector<Byte> last_;
@@ -367,4 +373,35 @@ ZTEST(trial_decryptions_for_unknown_addresses_are_rate_limited) {
     ZCHECK_EQ(s.server.stats().migrations, 0u);
     ZCHECK(s.client.send_to(s.to_server, payload(77), SendFlags::Reliable));
     ZCHECK(ztest::wait_until([&] { return s.server_count() == 11u; }));
+}
+
+ZTEST(a_session_does_not_move_to_a_path_that_cannot_carry_its_datagrams) {
+    Session s(local_config(), local_config());
+    s.connect();
+    // The session grows to the largest datagram first.
+    ZCHECK(ztest::wait_until([&] { return s.client.peer_stats(s.to_server)->path_mtu == 1472; }));
+    ZCHECK(ztest::wait_until([&] { return s.server.peer_stats(s.server.peers().front())->path_mtu == 1472; }));
+    const Endpoint before = s.nat.outside();
+    ZCHECK(s.client.send_to(s.to_server, payload(1), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return s.server_count() == 1u; }));
+
+    // The client changes network: the new path answers, but it only carries 1300 bytes towards the server. The
+    // challenge is as large as the session datagrams, so it never arrives and the session stays where it was.
+    s.nat.rebind(true, 1300);
+    ZCHECK(s.client.send_to(s.to_server, payload(2), SendFlags::Reliable));
+    std::this_thread::sleep_for(800ms);
+    ZCHECK_EQ(s.server.stats().migrations, 0u);
+    ZCHECK(s.server.stats().path_challenges >= 1u);
+    ZCHECK(s.server.remote_endpoint(s.server.peers().front()).value() == before);
+}
+
+ZTEST(a_session_moves_to_a_path_that_carries_its_datagrams) {
+    Session s(local_config(), local_config());
+    s.connect();
+    ZCHECK(ztest::wait_until([&] { return s.client.peer_stats(s.to_server)->path_mtu == 1472; }));
+    ZCHECK(ztest::wait_until([&] { return s.server.peer_stats(s.server.peers().front())->path_mtu == 1472; }));
+    const Endpoint after = s.nat.rebind(true, 1472);  // large enough: the challenge arrives
+    ZCHECK(s.client.send_to(s.to_server, payload(3), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return s.server.stats().migrations == 1u; }));
+    ZCHECK(s.server.remote_endpoint(s.server.peers().front()).value() == after);
 }

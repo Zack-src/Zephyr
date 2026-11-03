@@ -97,7 +97,7 @@ Expected gain: the 1,200 B round trip goes from 34 to about 22 µs, and sealing 
   - It closes when it reaches the MTU, on `flush()` or on a new `end_frame()`, or at the end of `send()`.
   - Closing at the end of `send()` keeps today's latency as the default. `Deferred` keeps the packet open.
 - [x] **B4. Fragments fill the MTU.** Fragments of a large message share packets with small messages. (done)
-- [ ] **B5. PMTU discovery.** Start at 1,200 B and probe up to the path MTU, with 1,472 B the maximum on IPv4 Ethernet. (not done)
+- [x] **B5. PMTU discovery.** Start at 1,200 B and probe up to the path MTU, with 1,472 B the maximum on IPv4 Ethernet. *Done (protocol 6, `src/mtu.cpp`, `NodeConfig::mtu_discovery`, `min_datagram`, `max_datagram`, `PeerStats::path_mtu`): probe packets padded to the size being tried (`PacketKind::MtuProbe`/`MtuReply`, not ack-eliciting, outside the loss machinery), sockets with the don't-fragment bit, the largest size first then a binary search down to 8 bytes, two tries per size; the size only grows. Relayed sessions keep 1,400. Migration challenges are padded to the session size, so a session does not move to a path that cannot carry its datagrams. Tests: `tests/test_mtu.cpp`, `tests/test_migration.cpp`. Tried on a real LAN: 1,472 after one probe.*
 
 Expected gain: 40 B reliable throughput from 208 K to over 2 M msg/s, and the receiver decrypts once for about 25 messages.
 

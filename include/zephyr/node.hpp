@@ -47,13 +47,15 @@ struct NetworkConditions {
     // Probability (0 to 1) that a datagram is held back by reorder_delay, so that the ones behind it overtake it.
     double reorder = 0.0;
     std::chrono::microseconds reorder_delay{10'000};
+    // Datagrams larger than this many bytes are dropped (a path with a smaller MTU); 0 = no limit.
+    std::size_t mtu = 0;
     // Bottleneck rate in bytes per second; 0 = unlimited. The queue before the bottleneck holds queue_bytes (0 picks
     // 100 ms worth of the rate, at least 16 KiB); a datagram that does not fit is dropped.
     std::uint64_t bandwidth = 0;
     std::size_t queue_bytes = 0;
 
     bool active() const noexcept {
-        return latency.count() > 0 || jitter.count() > 0 || duplicate > 0.0 || reorder > 0.0 || bandwidth > 0;
+        return latency.count() > 0 || jitter.count() > 0 || duplicate > 0.0 || reorder > 0.0 || bandwidth > 0 || mtu > 0;
     }
 };
 
@@ -88,6 +90,14 @@ struct NodeConfig {
     // challenge (unknown packet kind).
     bool allow_migration = true;
     double migration_attempts_per_second = 50.0;
+    // Path MTU discovery (UDP, roadmap B5). A session starts with datagrams of min_datagram bytes (1200: every path
+    // carries them, IPv6 included), then tries bigger ones with probe packets that the peer answers, and keeps the
+    // largest size that went through, up to max_datagram (1472 fills an Ethernet frame over IPv4, 1452 over IPv6). A
+    // size is tried twice before it is given up on. The size only grows, so the pieces already cut never have to be
+    // cut again. Off: datagrams of min(1400, max_datagram) bytes, as before. Relayed sessions always use that.
+    bool mtu_discovery = true;
+    std::size_t min_datagram = 1200;
+    std::size_t max_datagram = 1472;
     std::optional<Identity> identity;
     std::vector<PublicKey> trusted_peers;
 
@@ -186,6 +196,7 @@ struct NodeStats {
     std::uint64_t decryption_failures = 0;
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
     std::uint64_t migrations = 0;        // sessions that moved to a new address (connection migration), once validated
+    std::uint64_t mtu_probes = 0;        // path MTU probes sent
     std::uint64_t path_challenges = 0;   // challenges sent to a new address
     std::uint64_t nat_keepalives = 0;  // STUN requests sent to keep the NAT mapping alive before a session
     // Times the UDP congestion window was cut after losses (at most one per round trip and peer).
@@ -204,6 +215,7 @@ struct PeerStats {
     std::uint32_t packets_in_flight = 0;
     std::uint64_t delivery_rate = 0;            // bytes per second acknowledged recently (0 while idle or unmeasured)
     std::uint64_t congestion_events = 0;
+    std::uint32_t path_mtu = 0;                 // datagram size in use (bytes), see NodeConfig::mtu_discovery
 };
 
 struct ConnectOptions {

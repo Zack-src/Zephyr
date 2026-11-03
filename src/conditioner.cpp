@@ -34,6 +34,10 @@ void Conditioner::submit(net::Socket& socket, const Byte* data, std::size_t size
         std::lock_guard lock(mutex_);
         if (stopping_) return;
         if (conditions_.active()) {
+            if (conditions_.mtu > 0 && size > conditions_.mtu) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);  // a path that does not carry it
+                return;
+            }
             const Clock::time_point now = Clock::now();
             Clock::time_point depart = now;
             if (conditions_.bandwidth > 0) {

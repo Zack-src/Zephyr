@@ -491,14 +491,15 @@ ZTEST(integrity_limit_follows_the_suite_and_old_protocol_versions_are_refused) {
         ZCHECK_EQ(rekey_shift(), kMinRekeyShift);
     }
 
-    // A peer of protocol 3 (no key update) is refused instead of failing at the first epoch boundary, and one of
-    // protocol 4 (one message per datagram, no frames) instead of misreading the packets.
+    // A peer of protocol 3 (no key update) is refused instead of failing at the first epoch boundary, one of
+    // protocol 4 (one message per datagram, no frames) instead of misreading the packets, and one of protocol 5
+    // (no path MTU probes: it would close the session on the first one).
     std::array<Byte, kHeaderSize> header{};
     PacketHeader fields;
     encode_header(fields, header.data());
     ZCHECK(decode_header(header).has_value());
-    ZCHECK_EQ(header[2], 5);
-    for (const Byte old : {Byte{3}, Byte{4}}) {
+    ZCHECK_EQ(header[2], 6);
+    for (const Byte old : {Byte{3}, Byte{4}, Byte{5}}) {
         header[2] = old;
         ZCHECK(!decode_header(header).has_value());
     }
@@ -647,7 +648,9 @@ ZTEST(concurrent_senders_keep_their_order_across_rekeys_on_both_transports) {
 ZTEST(replayed_and_forged_packets_after_rekey_are_rejected) {
     Hooks hooks(kTestShift);
     Received received;
-    Session session({}, {});
+    NodeConfig fixed;  // the number of epochs depends on the number of packets: a fixed datagram size
+    fixed.mtu_discovery = false;
+    Session session(fixed, fixed);
     received.attach(session.server);
     ZCHECK(session.start());
     UdpRelay relay(session.server.port(), {0.0, 0, 0, true});

@@ -1027,9 +1027,16 @@ private:
 };
 
 // A client connected to a server through a relay.
+// These tests count datagrams and acks for a given packing, which depends on the datagram size: they run with the
+// fixed size of 1400 bytes (path MTU discovery has its own tests in test_mtu.cpp).
+NodeConfig fixed_datagram(NodeConfig config) {
+    config.mtu_discovery = false;
+    return config;
+}
+
 struct RelayLink {
     explicit RelayLink(Relay::Rule relay_rule, NodeConfig client_config = {}, NodeConfig server_config = {})
-        : rule(std::move(relay_rule)), client(client_config), server(server_config) {}
+        : rule(std::move(relay_rule)), client(fixed_datagram(client_config)), server(fixed_datagram(server_config)) {}
     ~RelayLink() {
         client.stop();
         server.stop();

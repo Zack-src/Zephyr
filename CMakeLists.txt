@@ -56,6 +56,7 @@ set(ZEPHYR_SOURCES
     src/stun_server.cpp
     src/lan_discovery.cpp
     src/invitation.cpp
+    src/mtu.cpp
     src/relay_client.cpp
     src/session.cpp
     src/tcp.cpp

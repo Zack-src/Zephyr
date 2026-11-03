@@ -1816,6 +1816,13 @@ private:
 
     void run_clean_check() {
         const NodeStats stats = node_->stats();
+        if (transport_ == Transport::Udp) {
+            if (const auto path = node_->peer_stats(peer_)) {
+                std::cout << "  path MTU found: " << path->path_mtu << " bytes per datagram (" << stats.mtu_probes
+                          << " probes)\n";
+                results_.metric("path", label_, "mtu", static_cast<double>(path->path_mtu), "bytes");
+            }
+        }
         std::uint64_t malformed = 0;
         std::uint64_t errors = 0;
         std::uint64_t backpressure = 0;

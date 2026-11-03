@@ -36,8 +36,12 @@ namespace zephyr::detail {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-inline constexpr std::size_t kMaxDatagram = 1400;
-// Plaintext of a sealed packet: its frames.
+// The largest datagram a receiver accepts (NodeConfig::max_datagram is capped here). What a sender uses is the
+// size of its path (Peer::mtu), 1200 to this.
+inline constexpr std::size_t kMaxDatagram = 1472;
+inline constexpr std::size_t kBaseDatagram = 1200;    // every path carries it: where discovery starts
+inline constexpr std::size_t kLegacyDatagram = 1400;  // without discovery, and through a relay
+// Plaintext of a sealed packet: its frames, at the largest datagram.
 inline constexpr std::size_t kMaxDatagramPayload = kMaxDatagram - kHeaderSize - kTagSize;
 // The largest piece of a fragmented message: one MESSAGE frame that fills an empty packet.
 inline constexpr std::size_t kFullPiece =
@@ -349,6 +353,19 @@ struct Peer : std::enable_shared_from_this<Peer> {
         Clock::time_point sent{};
     };
     std::optional<PathProbe> path_probe;
+    // Path MTU discovery (B5): the datagram size this session sends, and the search for a larger one.
+    std::atomic<std::uint32_t> mtu{static_cast<std::uint32_t>(kBaseDatagram)};
+    struct MtuSearch {
+        bool active = false;
+        std::uint32_t low = 0;      // the largest size that went through
+        std::uint32_t high = 0;     // below this size, still to try (exclusive): sizes from it up failed
+        std::uint32_t probing = 0;  // the size in flight, 0 = none
+        std::uint32_t id = 0;
+        unsigned attempts = 0;      // of the current size
+        bool tried_top = false;     // the largest size allowed has been tried (and failed)
+        Clock::time_point sent{};
+        Clock::time_point next{};   // when the next probe may leave
+    } mtu_search;
     std::optional<Endpoint> send_override;
     bool punch = false;
     std::uint32_t group = 0;  // connect_candidates: attempts of one group end when one of them completes
@@ -451,6 +468,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> key_updates{0};
     std::atomic<std::uint64_t> nat_keepalives{0};
     std::atomic<std::uint64_t> migrations{0};
+    std::atomic<std::uint64_t> mtu_probes{0};
     std::atomic<std::uint64_t> path_challenges{0};
     std::atomic<std::uint64_t> congestion_events{0};
 
@@ -612,6 +630,17 @@ private:
     void drain_wake();
     // Microseconds until the next timer.
     int poll_timeout(Clock::time_point now) const;
+    // Path MTU discovery (B5), UDP.
+    std::size_t datagram_size(const Peer& peer) const noexcept { return peer.mtu.load(std::memory_order_relaxed); }
+    std::size_t payload_limit(const Peer& peer) const noexcept { return datagram_size(peer) - kHeaderSize - kTagSize; }
+    std::size_t full_piece(const Peer& peer) const noexcept;
+    void init_mtu(Peer& peer);
+    std::uint32_t next_mtu_id_ = 1;
+    void mtu_tick(Peer& peer, Clock::time_point now);
+    Clock::time_point mtu_deadline(const Peer& peer) const;
+    void send_mtu_probe(Peer& peer, Clock::time_point now);
+    void on_mtu_probe(Peer& peer, const Byte* body, std::size_t size);
+    void on_mtu_reply(Peer& peer, const Byte* body, std::size_t size);
     // Under mutex_, from a thread other than the loop: makes the loop wake up by deadline if it sleeps longer.
     void advance_wakeup(Clock::time_point deadline);
     bool on_loop_thread() const noexcept { return std::this_thread::get_id() == loop_thread_id_.load(); }

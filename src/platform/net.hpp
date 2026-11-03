@@ -92,6 +92,9 @@ Result<void> set_exclusive_address(Socket& socket);
 // Several sockets may bind the same address and port (discovery by broadcast); every one receives the broadcasts.
 Result<void> set_shared_address(Socket& socket);
 Result<void> set_broadcast(Socket& socket);
+// Datagrams larger than the path are dropped (or refused by the system) instead of being split into IP fragments:
+// path MTU discovery needs a datagram that is too big to fail, not to arrive in pieces. Best effort.
+void set_dont_fragment(Socket& socket);
 Result<void> bind(Socket& socket, const Endpoint& endpoint);
 Result<void> listen(Socket& socket, int backlog);
 Result<std::uint16_t> local_port(Socket& socket);

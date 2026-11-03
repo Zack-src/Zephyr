@@ -165,6 +165,14 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
             if (stream) return violation(peer);
             record_received(peer, header.sequence);
             return on_path_response(peer, body, size);
+        case PacketKind::MtuProbe:
+            if (stream) return violation(peer);
+            record_received(peer, header.sequence);
+            return on_mtu_probe(peer, body, size);
+        case PacketKind::MtuReply:
+            if (stream) return violation(peer);
+            record_received(peer, header.sequence);
+            return on_mtu_reply(peer, body, size);
         case PacketKind::Ping:
         case PacketKind::HandshakeDone:
             // Every packet number goes into the acks, so the ranges stay whole between ack-eliciting packets.

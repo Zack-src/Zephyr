@@ -616,7 +616,15 @@ void NodeImpl::send_path_packet(Peer& peer, PacketKind kind, const std::array<By
     close_packet(peer);
     push_batch(peer);
     peer.send_override = to;
-    send_sealed(peer, kind, 0, token.data(), token.size());
+    if (kind == PacketKind::PathChallenge) {
+        // Padded to the datagram size the session uses: an answer proves that the new path carries our datagrams, not
+        // only that it receives (a session cannot shrink its packets once they are cut: see mtu.cpp).
+        std::vector<Byte> body(std::max<std::size_t>(token.size(), payload_limit(peer)), 0);
+        std::memcpy(body.data(), token.data(), token.size());
+        send_sealed(peer, kind, 0, body.data(), body.size());
+    } else {
+        send_sealed(peer, kind, 0, token.data(), token.size());
+    }
     close_packet(peer);
     push_batch(peer);
     peer.send_override.reset();
@@ -624,7 +632,7 @@ void NodeImpl::send_path_packet(Peer& peer, PacketKind kind, const std::array<By
 }
 
 void NodeImpl::on_path_challenge(Peer& peer, const Byte* body, std::size_t size) {
-    if (size != 8) return violation(peer);
+    if (size < 8 || size > kMaxDatagramPayload) return violation(peer);  // the token, then padding
     std::array<Byte, 8> token{};
     std::memcpy(token.data(), body, 8);
     // Answered from here, to the address the challenge came from (this is the proof the challenger is waiting for).
@@ -740,7 +748,8 @@ void NodeImpl::open_packet(Peer& peer) {
 }
 
 std::size_t NodeImpl::packet_room(const Peer& peer) const noexcept {
-    return peer.stage.open ? kMaxDatagramPayload - peer.stage.open_size : kMaxDatagramPayload;
+    const std::size_t limit = payload_limit(peer);
+    return peer.stage.open ? limit - peer.stage.open_size : limit;
 }
 
 Byte* NodeImpl::packet_cursor(Peer& peer) noexcept {
@@ -890,7 +899,7 @@ void NodeImpl::drain_deferred(bool coalesce) {
         Peer* peer = find_peer(id);
         if (peer == nullptr || !peer->stage.deferred) continue;
         Staging& stage = peer->stage;
-        if (coalesce && stage.open && stage.open_size < kMaxDatagramPayload / 2 &&
+        if (coalesce && stage.open && stage.open_size < payload_limit(*peer) / 2 &&
             now_ - stage.drained_at < kDeferredCoalesce) {
             if (stage.out.count != 0) {
                 // The open packet moves to a fresh buffer, so the closed ones can leave.
@@ -1005,8 +1014,8 @@ std::size_t head_piece(std::size_t room) {
     return room >= overhead + kMinHeadPiece ? room - overhead : 0;
 }
 
-std::size_t piece_count(std::size_t size, std::size_t head) {
-    return (head != 0 ? 1 : 0) + (size - head + kFullPiece - 1) / kFullPiece;
+std::size_t piece_count(std::size_t size, std::size_t head, std::size_t full) {
+    return (head != 0 ? 1 : 0) + (size - head + full - 1) / full;
 }
 
 }  // namespace
@@ -1017,7 +1026,9 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         return Error::MessageTooLarge;
     }
     const std::size_t size = source.size();
-    if ((size + kFullPiece - 1) / kFullPiece > kMaxFragments) return Error::MessageTooLarge;
+    const std::size_t piece = full_piece(peer);
+    const std::size_t limit = payload_limit(peer);
+    if ((size + piece - 1) / piece > kMaxFragments) return Error::MessageTooLarge;
 
     const bool reliable = has_flag(flags, SendFlags::Reliable);
     std::uint8_t frame_flags = compressed ? frames::flags::kCompressed : 0;
@@ -1038,17 +1049,17 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
     Reliability& rel = peer.reliability;
     std::size_t head = 0;
     std::size_t count = 1;
-    if (frames::message_overhead(frame_flags, size) + size > kMaxDatagramPayload &&
-        frames::message_overhead(frame_flags | frames::flags::kToEnd, size) + size <= kMaxDatagramPayload) {
+    if (frames::message_overhead(frame_flags, size) + size > limit &&
+        frames::message_overhead(frame_flags | frames::flags::kToEnd, size) + size <= limit) {
         frame_flags |= frames::flags::kToEnd;  // fits a packet of its own without its length field
-    } else if (frames::message_overhead(frame_flags, size) + size > kMaxDatagramPayload) {
+    } else if (frames::message_overhead(frame_flags, size) + size > limit) {
         frame_flags |= frames::flags::kFragment;
         // The head piece is cut to the open packet only when it goes into it now: nothing waits to be sent first.
         const bool idle = rel.resend.empty() && !rel.unsent();
         if (idle && peer.stage.open && (peer.stage.eliciting || window_open(rel))) {
             head = head_piece(packet_room(peer));
         }
-        count = piece_count(size, head);
+        count = piece_count(size, head, piece);
     }
     if (rel.chunks.size() + count > kMaxChunks || rel.stored_bytes + size > kMaxStoredBytes) {
         deferring_ = false;
@@ -1062,7 +1073,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
     std::size_t offset = 0;
     const std::uint64_t first_chunk = rel.chunk_end();
     for (std::size_t i = 0; i < count; ++i) {
-        const std::size_t length = count == 1 ? size : i == 0 && head != 0 ? head : std::min(kFullPiece, size - offset);
+        const std::size_t length = count == 1 ? size : i == 0 && head != 0 ? head : std::min(piece, size - offset);
         OutChunk& chunk = rel.chunks.push_back();
         chunk.data = data != nullptr ? data + offset : nullptr;
         chunk.id = id;
@@ -1087,9 +1098,10 @@ void NodeImpl::send_unreliable(Peer& peer, const MessageSource& source, std::uin
     message.channel = channel;
     message.id = peer.unreliable.next_message++;
 
+    const std::size_t limit = payload_limit(peer);
     const std::size_t whole = frames::message_overhead(flags, size) + size;
-    if (whole > kMaxDatagramPayload &&
-        frames::message_overhead(flags | frames::flags::kToEnd, size) + size <= kMaxDatagramPayload) {
+    if (whole > limit &&
+        frames::message_overhead(flags | frames::flags::kToEnd, size) + size <= limit) {
         // A packet of its own, without the length field.
         close_packet(peer);
         open_packet(peer);
@@ -1099,7 +1111,7 @@ void NodeImpl::send_unreliable(Peer& peer, const MessageSource& source, std::uin
         close_packet(peer);
         return;
     }
-    if (whole <= kMaxDatagramPayload) {
+    if (whole <= limit) {
         if (packet_room(peer) < whole) close_packet(peer);
         open_packet(peer);
         message.length = static_cast<std::uint32_t>(size);
@@ -1109,11 +1121,12 @@ void NodeImpl::send_unreliable(Peer& peer, const MessageSource& source, std::uin
 
     message.flags |= frames::flags::kFragment;
     const std::size_t head = peer.stage.open ? head_piece(packet_room(peer)) : 0;
-    const std::size_t count = piece_count(size, head);
+    const std::size_t full = full_piece(peer);
+    const std::size_t count = piece_count(size, head, full);
     message.count = static_cast<std::uint16_t>(count);
     std::size_t offset = 0;
     for (std::size_t i = 0; i < count; ++i) {
-        const std::size_t length = i == 0 && head != 0 ? head : std::min(kFullPiece, size - offset);
+        const std::size_t length = i == 0 && head != 0 ? head : std::min(full, size - offset);
         message.index = static_cast<std::uint16_t>(i);
         message.offset = static_cast<std::uint32_t>(offset);
         message.length = static_cast<std::uint32_t>(length);
