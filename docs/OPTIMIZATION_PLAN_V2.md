@@ -808,7 +808,7 @@ Priorities come from the friend's use case (central server, then direct exchange
 | F7 | Message packing and PMTU discovery (workstream B). | Performance. |
 | F8 | Stable C ABI, plus C#/Unity, Python and Rust bindings. | Use outside C++. |
 | F9 | Signed, expiring access tokens issued by the central server; rekeying; TOFU and revocation. | Lets the auth server control who can connect to whom. |
-| F10 | LAN discovery and connection migration (address change, Wi-Fi to 4G). | Usability on LAN and on mobile. |
+| F10 | LAN discovery and connection migration (address change, Wi-Fi to 4G). *Migration done on loopback (`NodeConfig::allow_migration`, see `docs/TODO_RENDEZVOUS.md`); LAN discovery not done.* | Usability on LAN and on mobile. |
 
 Just outside the top 10:
 

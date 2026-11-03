@@ -325,6 +325,10 @@ public:
         node_->on_error([this](const Endpoint& endpoint, Error error) {
             log_line("error from " + endpoint.to_string() + ": " + std::string(zephyr::to_string(error)), !options_.quiet);
         });
+        node_->on_peer_migrated([this](PeerHandle peer, const Endpoint& previous, const Endpoint& current) {
+            // The tester changed network (Wi-Fi to 4G, a NAT that changed the port) and the session followed.
+            log_line(label(peer) + " moved from " + previous.to_string() + " to " + current.to_string(), true);
+        });
         node_->on_message([this](PeerHandle peer, std::span<const Byte> data, MessageInfo info) {
             on_message(peer, data, info);
         });

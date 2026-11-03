@@ -165,6 +165,30 @@ continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (se
   bursts that make HyStart fire early and cost throughput on shallow queues); restart from a small window after a long
   idle period; a shared window across the peers of one node; exposing the window and the RTT in a `PeerStats` (F3).
 
+## 3b. Connection migration (roadmap F10): done on loopback, to be tried on a real network change
+
+*Done:* a UDP session follows its peer to a new address. An authenticated packet of an established session that arrives
+from an address no session is known at (`find_migrating_peer`: a trial decryption against each established UDP session,
+without committing anything, limited by a token bucket, `NodeConfig::migration_attempts_per_second`) makes the node send
+a `PathChallenge` (8 random bytes, sealed, a packet kind of its own) to that address, and only the `PathResponse` that
+comes back from it moves the session (`migrate`: the peer directory is updated, `on_peer_migrated(peer, previous,
+current)` fires, `NodeStats::migrations` counts). Until then nothing but the challenge goes to the new address and the
+session keeps using the old one. Replayed packets are refused by the replay window before any key is tried, forged ones
+fail authentication, a forwarded or spoofed source cannot answer the challenge, so none of them redirects a session.
+The challenge is asked again (not more than every 100 ms) with each new packet from the address, so a lost challenge or
+response only delays the move. The side that changes network does nothing special: its socket is bound to every
+address, so its packets simply leave from the new interface. The congestion state and the round trip estimate are not
+reset (they adapt). Tests (`tests/test_migration.cpp`, with a NAT box that changes the outside port): a session keeps
+300 reliable messages in order in both directions across a move; only the session that moved migrates; a new address
+that cannot answer does not take the session, and does once it can; migration off sends no challenge; replayed, forged and
+noise packets from another address move nothing; the trial decryptions are rate limited.
+
+Not done: both peers moving at the same time (each side only sees the other's address change, so two simultaneous moves
+leave both unable to reach the other until one is reachable again: the keepalive and a new `connect` cover it); a peer of
+an older build closes the session on the challenge; no path MTU check on the new path (B5); relayed sessions go through
+the relay's loopback routes and do not migrate (the relay registration is refreshed by address instead). Real Wi-Fi to
+4G and antenna changes: manual tests in `docs/TEST_REEL.md`.
+
 ## 4. Smaller items
 
 - [x] Run the simulated-loss phase in punch mode. *Done:* `Node::set_udp_loss_simulation(double)` changes the loss of a
