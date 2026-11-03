@@ -47,14 +47,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Nanos = std::chrono::nanoseconds;
 
-void close_socket(Socket socket) {
-#ifdef _WIN32
-    closesocket(socket);
-#else
-    ::close(socket);
-#endif
-}
-
 int poll_two(Socket a, Socket b, int timeout_ms) {
 #ifdef _WIN32
     WSAPOLLFD fds[2] = {{a, POLLRDNORM, 0}, {b, POLLRDNORM, 0}};
