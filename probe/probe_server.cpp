@@ -395,16 +395,19 @@ private:
             g_stop = 1;
             return;
         }
-        const auto handle = probe::punch::connect_punched(*node_, *peer);
-        if (!handle) {
-            std::cerr << "cannot connect to " << peer->endpoint.to_string() << ": "
-                      << zephyr::to_string(handle.error()) << "\n";
-            g_stop = 1;
-            return;
+        // --force-relay: no direct attempt at all, so that nothing races with the relayed one.
+        if (!(options_.force_relay && !options_.relay.empty())) {
+            const auto handle = probe::punch::connect_punched(*node_, *peer);
+            if (!handle) {
+                std::cerr << "cannot connect to " << peer->endpoint.to_string() << ": "
+                          << zephyr::to_string(handle.error()) << "\n";
+                g_stop = 1;
+                return;
+            }
+            punch_handle_ = *handle;
+            log_line("punching towards " + peer->endpoint.to_string() + ", waiting for the peer");
         }
-        log_line("punching towards " + peer->endpoint.to_string() + ", waiting for the peer");
         punch_key_ = peer->key;
-        punch_handle_ = *handle;
         punch_started_ = Clock::now();
         punching_ = true;
     }

@@ -462,6 +462,7 @@ struct ClientState {
     bool disconnected = false;
     Error error = Error::None;
     PeerHandle peer{};
+    std::optional<PeerHandle> abandoned;  // an attempt given up for another route: its events mean nothing
     std::uint64_t errors = 0;
     std::uint64_t backpressure = 0;
     std::string last_error_text;
@@ -655,12 +656,14 @@ public:
         node_ = std::make_unique<Node>(config);
         node_->on_peer_connected([this](PeerHandle peer) {
             std::lock_guard lock(state_.mutex);
+            if (state_.abandoned && *state_.abandoned == peer) return;
             state_.connected = true;
             state_.peer = peer;
             state_.cv.notify_all();
         });
-        node_->on_peer_disconnected([this](PeerHandle, Error error) {
+        node_->on_peer_disconnected([this](PeerHandle peer, Error error) {
             std::lock_guard lock(state_.mutex);
+            if (state_.abandoned && *state_.abandoned == peer) return;
             state_.disconnected = true;
             state_.error = error;
             state_.cv.notify_all();
@@ -724,15 +727,19 @@ public:
         }
 
         const auto started = Clock::now();
-        const auto handle =
-            punched ? probe::punch::connect_punched(*node_, *punched) : node_->connect(target, connect_options);
-        if (!handle) {
-            results_.check(label_, "connect", false,
-                           "cannot connect to " + target.to_string() + ": " +
-                               std::string(zephyr::to_string(handle.error())));
-            return false;
+        // --force-relay: no direct attempt at all, so that nothing races with the relayed one.
+        const bool direct = !(punched && options_.force_relay && !options_.relay.empty());
+        if (direct) {
+            const auto handle =
+                punched ? probe::punch::connect_punched(*node_, *punched) : node_->connect(target, connect_options);
+            if (!handle) {
+                results_.check(label_, "connect", false,
+                               "cannot connect to " + target.to_string() + ": " +
+                                   std::string(zephyr::to_string(handle.error())));
+                return false;
+            }
+            peer_ = *handle;
         }
-        peer_ = *handle;
 
         bool ready = false;
         {
@@ -765,11 +772,14 @@ public:
                           << (options_.force_relay ? 0 : probe::punch::kRelayAfter.count())
                           << " s: falling back to the relay " << relay->to_string() << "\n"
                           << std::flush;
-                node_->disconnect(peer_);
-                {
-                    // The abandoned attempt reports its end; wait for it so that it is not taken for the relayed one.
-                    std::unique_lock lock(state_.mutex);
-                    state_.cv.wait_for(lock, std::chrono::seconds(2), [&] { return state_.disconnected; });
+                if (direct) {
+                    // The abandoned attempt reports its end (or its success, late): its events are ignored by handle,
+                    // so that they are not taken for the relayed one, and there is nothing to wait for.
+                    {
+                        std::lock_guard lock(state_.mutex);
+                        state_.abandoned = peer_;
+                    }
+                    node_->disconnect(peer_);
                 }
                 {
                     std::lock_guard lock(state_.mutex);
@@ -824,6 +834,7 @@ public:
         const double elapsed = millis(Clock::now() - started);
         results_.check(label_, "handshake", true, fixed(elapsed, 2) + " ms");
         results_.metric("connect", label_, "handshake_ms", elapsed, "ms");
+        relayed_path_ = through_relay;
         if (punched) {
             results_.check(label_, "path", true, through_relay ? "relayed (hole punching did not work)" : "direct");
         }
@@ -1407,7 +1418,8 @@ private:
             // A burst of a few hundred datagrams sent back to back overflows a receive buffer the host kept small
             // (Linux caps SO_RCVBUF at net.core.rmem_max, 208 KiB by default): the loss test measures the simulated
             // loss, not the host's queue, so it leaves the receiver a moment every 16 messages.
-            if (paced && sent % 16 == 0) std::this_thread::sleep_for(1ms);
+            // (through a relay, which limits the packets per second, 10 ms: 1600 messages per second, the relay counts both directions of a host)
+            if (paced && sent % 16 == 0) std::this_thread::sleep_for(relayed_path_ ? 10ms : 1ms);
         }
         node_->flush();
         const auto sent_at = Clock::now();
@@ -1724,6 +1736,8 @@ private:
             return;
         }
 
+        // The relay limits the packets per second of a host: let its allowance fill again after the throughput cases.
+        if (relayed_path_) std::this_thread::sleep_for(2s);
         StreamCase unreliable{"unreliable/512B", 512, 0, SendFlags::None, false};
         const StreamOutcome unrel = run_stream(unreliable, messages / 2, false, 0, true);
         const double measured =
@@ -1801,6 +1815,7 @@ private:
     ClientState state_;
     std::unique_ptr<Node> node_;
     PeerHandle peer_{};
+    bool relayed_path_ = false;  // the session goes through the relay
     std::uint32_t next_test_ = 1;
     std::uint64_t nonce_ = 0;
     bool reverse_supported_ = true;
