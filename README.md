@@ -67,6 +67,7 @@ node.send_to(peer.value(), payload, zephyr::SendFlags::Compress | zephyr::SendFl
   - `on_authenticate` reste synchrone, appelé pendant le handshake.
 - `stats()` donne les compteurs internes : datagrammes, appels système, envois groupés, acks, réémissions. Les compteurs sont atomiques et lus sans verrou : chacun est exact, mais l'ensemble n'est pas un instantané cohérent. `messages_queued` ne compte que les envois acceptés dans la file. `stats()`, `peers()`, `remote_endpoint()` et `peer_identity()` n'attendent pas le thread réseau.
 - Relais (`include/zephyr/relay.hpp`) : quand la perforation échoue (NAT symétrique, CGNAT), `connect_via_relay(relay, clé_du_pair)` fait passer la session par un `RelayService` (`zephyr_rendezvous --relay-port`). Le handshake et tout le trafic restent de bout en bout : le relais ne transmet que du chiffré et ne garde aucun état de session. Les deux côtés appellent `connect_via_relay` en même temps ; `relay_listen(relay)` suffit à un nœud qui veut seulement être joignable ; `is_relayed(peer)` dit quelles sessions passent par le relais. Voir `docs/TODO_RENDEZVOUS.md`.
+- `zephyr::StunService` (`include/zephyr/stun_server.hpp`, `zephyr_rendezvous --stun-port`) : un serveur STUN minimal (requêtes Binding), pour ne pas dépendre d'un serveur tiers.
 - `discover_public_endpoint(stun_server)` donne l'adresse publique vue par un serveur STUN (sur le même socket UDP que les sessions).
 
 ### Sécurité

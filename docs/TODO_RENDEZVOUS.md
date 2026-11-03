@@ -177,7 +177,12 @@ continuously, unreliable, well under 20 ms. `zephyr_probe --scene` models it (se
   validated against a real NAT: the 15 s period is under the usual 30 s UDP timeout but some boxes use less.
 - TCP hole punching (simultaneous open). Rarely worth it; QUIC-style UDP is the main path.
 - IPv6: no NAT to cross, only the firewall. The library is IPv4 only (`Endpoint` is 4 bytes).
-- Own STUN servers instead of Google's, so a test does not depend on a third party.
+- [x] Own STUN server instead of Google's. *Done:* `zephyr::StunServer` / `StunService` (`include/zephyr/stun_server.hpp`;
+  Binding requests only, XOR-MAPPED-ADDRESS, token bucket per source IP) and `zephyr_rendezvous --stun-port 3478`;
+  `zephyr_probe --punch --stun HOST:3478` uses it. The rendezvous server already reports the observed address in
+  `Registered`, so rendezvous mode needs no STUN at all. Tests: `tests/test_stun_server.cpp` (response format, malformed
+  requests, rate limit, and a node discovering its endpoint from the service). The manual `--punch` mode still asks a
+  second Google server for its symmetric-NAT check: use the rendezvous mode to avoid third parties completely.
 - [~] Hairpin NAT: two peers behind the same router cannot reach each other through the public address. *Done as far as
   one machine can test:* `Node::test_hairpin(own_public)` sends a tagged datagram from the node's socket to its own
   public address and reports whether it comes back (`--punch` runs it after the STUN lookup); `Node::local_endpoints()`
