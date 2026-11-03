@@ -4,4 +4,4 @@ vs/
 *.user
 *.suo
 CMakeUserPresets.json
-bench/*/
+bench/*/.claude/

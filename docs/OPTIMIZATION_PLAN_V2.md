@@ -165,6 +165,7 @@ Risk: spurious retransmissions when packets are reordered.
 
 ### G. Receive in batches
 
+- [ ] **G0. Redo the lost receive-batching work** (an uncommitted prototype was lost in a worktree cleanup): batched UDP receive (G1/G2) and fewer copies (H1/H3), with the `bench` cases and the `tests/test_features.cpp` test that went with it.
 - [ ] **G1. Windows:** URO with `WSARecvMsg` and `UDP_COALESCED_INFO`, or RIO.
 - [ ] **G2. Linux:** `recvmmsg` with `UDP_GRO`. Keep a fallback to one datagram per call.
 - [~] **G3. Process a whole batch, then acknowledge once, then dispatch.** This works together with E3. *Partly done with E3:* acks owed during a batch are sent once, before the next dispatch or at the end of the batch; dispatch is not deferred to the end of the batch (it cost about 0.5 µs of round trip, see "workstream E, completed"). No `recvmmsg` yet (G2).
