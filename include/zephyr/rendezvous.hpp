@@ -16,7 +16,8 @@
 //     replayed later or from elsewhere, nor forged for someone else's key;
 //   - token-bucket rate limit per source IP address (checked first, before any parsing or cryptography);
 //   - waiting rooms expire, are capped in total and per source IP;
-//   - nothing about the pair is kept after the introduction (only the random nonces, until their cookie expires).
+//   - the pair is kept for `introduction_memory` (10 s) after the introduction, only to repeat it to a side that missed
+//     it; then nothing is kept (only the random nonces, until their cookie expires).
 
 #include <chrono>
 #include <cstddef>
@@ -46,6 +47,9 @@ struct RendezvousConfig {
     std::chrono::milliseconds cookie_period{std::chrono::seconds(30)};
     // Introduced peers are told to connect this long after they receive the introduction.
     std::chrono::milliseconds start_delay{500};
+    // After an introduction the server remembers the pair this long, and answers a side that registers again (it
+    // missed both copies of its introduction) with the same introduction. 0 forgets the pair at once.
+    std::chrono::milliseconds introduction_memory{std::chrono::seconds(10)};
 };
 
 struct RendezvousStats {
@@ -58,6 +62,7 @@ struct RendezvousStats {
     std::uint64_t registered = 0;     // rooms created
     std::uint64_t refreshed = 0;
     std::uint64_t introductions = 0;  // pairs introduced
+    std::uint64_t reintroductions = 0;  // introductions sent again to a side that registered after the pair was formed
     std::uint64_t rejected = 0;       // room caps
     std::uint64_t rooms_expired = 0;
 };

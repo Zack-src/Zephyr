@@ -142,6 +142,68 @@ ZTEST(rendezvous_server_introduces_a_pair_then_forgets_it) {
     ZCHECK_EQ(server.state_entries(), 0u);
 }
 
+ZTEST(rendezvous_server_repeats_the_introduction_to_a_side_that_missed_it) {
+    RendezvousServer server;
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    const Identity mallory;
+    const Endpoint at_alice = address(1, 40001);
+    const Endpoint at_bob = address(2, 50002);
+
+    std::vector<RendezvousDatagram> answer;
+    (void)register_in(server, alice, "game-42", at_alice, t0, answer);
+    (void)register_in(server, bob, "game-42", at_bob, t0 + 200ms, answer);
+    ZCHECK_EQ(answer.size(), 4u);  // both copies to alice are lost: she keeps registering
+
+    // Her next registration (fresh nonce) gets the introduction again, not a new waiting room.
+    (void)register_in(server, alice, "game-42", at_alice, t0 + 1200ms, answer);
+    ZCHECK_EQ(answer.size(), 2u);
+    for (const auto& datagram : answer) {
+        ZCHECK(datagram.to == at_alice);
+        const Introduction intro = introduction_of(datagram);
+        ZCHECK(intro.peer == at_bob);
+        ZCHECK(intro.key == bob.public_key());
+        ZCHECK_EQ(intro.delay_ms, 500u);
+    }
+    ZCHECK_EQ(server.rooms(), 0u);
+    ZCHECK_EQ(server.stats().reintroductions, 1u);
+
+    // Someone else in the room is not introduced to alice's peer.
+    (void)register_in(server, mallory, "game-42", address(3, 60003), t0 + 1300ms, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    ZCHECK_EQ(server.rooms(), 1u);
+
+    // After the memory runs out, the same key starts a new room.
+    server.expire(t0 + 40s);
+    ZCHECK_EQ(server.rooms(), 0u);
+    (void)register_in(server, alice, "game-42", at_alice, t0 + 41s, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    ZCHECK_EQ(server.stats().reintroductions, 1u);
+
+    server.expire(t0 + 5min);
+    ZCHECK_EQ(server.state_entries(), 0u);
+}
+
+ZTEST(rendezvous_server_can_forget_a_pair_at_once) {
+    RendezvousConfig config;
+    config.introduction_memory = 0ms;
+    RendezvousServer server(config);
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Identity bob;
+    std::vector<RendezvousDatagram> answer;
+    (void)register_in(server, alice, "r", address(1, 1111), t0, answer);
+    (void)register_in(server, bob, "r", address(2, 2222), t0 + 100ms, answer);
+    ZCHECK_EQ(answer.size(), 4u);
+    (void)register_in(server, alice, "r", address(1, 1111), t0 + 1s, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    ZCHECK(type_of(answer[0]) == wire::Type::Registered);
+    ZCHECK_EQ(server.stats().reintroductions, 0u);
+}
+
 ZTEST(rendezvous_server_answers_unverified_sources_with_a_smaller_challenge_only) {
     RendezvousServer server;
     const Identity alice;

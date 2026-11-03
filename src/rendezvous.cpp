@@ -51,6 +51,21 @@ struct Room {
     Clock::time_point refreshed{};
 };
 
+// What is remembered of a pair for a few seconds after its introduction, so that a side that missed both copies of its
+// introduction (it keeps registering) is told again.
+struct Introduced {
+    Endpoint peer;
+    PublicKey peer_key{};
+    Clock::time_point until{};
+};
+
+std::string introduced_id(const std::string& room, const PublicKey& key) {
+    std::string id = room;
+    id.push_back(char(0));  // a room name has no control characters, so no longer room name can forge this id
+    id.append(reinterpret_cast<const char*>(key.data()), key.size());
+    return id;
+}
+
 }  // namespace
 
 struct RendezvousServer::Impl {
@@ -69,6 +84,7 @@ struct RendezvousServer::Impl {
     std::unordered_map<std::uint32_t, Source> sources;
     std::unordered_map<std::string, Room> rooms;
     std::unordered_map<std::uint32_t, std::size_t> rooms_per_source;
+    std::unordered_map<std::string, Introduced> introduced;  // (room, key) -> the peer it was introduced to
     std::unordered_map<wire::Nonce, Clock::time_point, NonceHash> nonces;  // used nonce -> forgotten at
 
     std::uint64_t bucket(Clock::time_point now) const {
@@ -193,11 +209,23 @@ struct RendezvousServer::Impl {
             introduce(out, room->second.endpoint, room->second.nonce, from, message->key);
             introduce(out, from, message->nonce, room->second.endpoint, room->second.key);
             ++stats.introductions;
+            if (config.introduction_memory.count() > 0 && introduced.size() + 2 <= config.max_rooms) {
+                const auto until = now + config.introduction_memory;
+                introduced[introduced_id(message->room, room->second.key)] = {from, message->key, until};
+                introduced[introduced_id(message->room, message->key)] = {room->second.endpoint, room->second.key, until};
+            }
             drop_room(room);
             return;
         }
 
         if (room == rooms.end()) {
+            // Already introduced a moment ago: this side missed its introduction. Tell it again.
+            const auto again = introduced.find(introduced_id(message->room, message->key));
+            if (again != introduced.end() && again->second.until > now) {
+                introduce(out, from, message->nonce, again->second.peer, again->second.peer_key);
+                ++stats.reintroductions;
+                return;
+            }
             std::optional<wire::Reason> refusal;
             const auto count = rooms_per_source.find(ip);
             if (rooms.size() >= config.max_rooms) {
@@ -251,6 +279,7 @@ struct RendezvousServer::Impl {
             }
             room = next;
         }
+        std::erase_if(introduced, [&](const auto& entry) { return entry.second.until <= now; });
         std::erase_if(nonces, [&](const auto& entry) { return entry.second <= now; });
         // A bucket that has refilled is the same as no entry.
         const double refill = config.burst / config.rate_per_second;
@@ -276,7 +305,7 @@ void RendezvousServer::expire(Clock::time_point now) {
 std::size_t RendezvousServer::rooms() const noexcept { return impl_->rooms.size(); }
 
 std::size_t RendezvousServer::state_entries() const noexcept {
-    return impl_->rooms.size() + impl_->nonces.size() + impl_->sources.size();
+    return impl_->rooms.size() + impl_->introduced.size() + impl_->nonces.size() + impl_->sources.size();
 }
 
 const RendezvousStats& RendezvousServer::stats() const noexcept { return impl_->stats; }

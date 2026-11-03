@@ -61,7 +61,7 @@ What is done:
   - rooms expire 30 s after their last refresh (the waiting client refreshes every second) and 10 minutes after
     creation in any case; at most 10 000 waiting rooms, 4 per source IP. A refusal is answered with a `Reject`, which
     the client reports as `Error::RendezvousRejected`;
-  - nothing about the pair is kept after the introduction. Only the used nonces (random bytes) are remembered until
+  - the pair is kept 10 s after the introduction (to repeat it); then nothing. Only the used nonces (random bytes) are remembered until
     their cookie expires, to refuse replays.
 - Tests (`tests/test_rendezvous.cpp`): introduction of a pair and empty state afterwards, no amplification, replayed
   registration (same address, after the introduction, from another address, after the cookie expired), forged
@@ -74,9 +74,11 @@ Still to do:
 
 - Deploy on a VPS (public IP, one open UDP port) and run the probes between two home connections. Nothing in the tests
   crosses a real NAT: a simulated NAT (netns, or a test NAT in the harness) is not written.
-- The introduction is sent twice and not again: if both copies are lost, the side that missed it keeps waiting while
-  the other punches towards it. Its node still accepts the peer's handshake (the probe server does), but a probe client
-  times out. A short-lived "already introduced" answer would fix it, at the cost of keeping the pair a few seconds.
+- [x] A lost introduction. *Done:* the server keeps the pair for `RendezvousConfig::introduction_memory` (10 s, 0 = forget
+  at once) after the introduction and answers a side that registers again with the same introduction
+  (`RendezvousStats::reintroductions`). Tests: `rendezvous_server_repeats_the_introduction_to_a_side_that_missed_it`,
+  `rendezvous_server_can_forget_a_pair_at_once`. The pair is no longer forgotten at once, so a side that restarts in
+  the same room within 10 s with the same key is told about the old peer.
 - The room name is the only shared secret: whoever guesses it first can take the peer's place (the pinned key then only
   proves that the session reaches whoever registered). `--expect-key` closes it; signed invitations (F9) would too.
 - No symmetric-NAT warning in rendezvous mode (the manual mode compares two STUN servers). The server could answer from
