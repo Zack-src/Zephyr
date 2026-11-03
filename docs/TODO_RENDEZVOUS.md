@@ -1,7 +1,9 @@
 # TODO: connecting two peers behind home routers
 
-Status: **manual hole punching and the rendezvous server (F1) are done and tested on loopback; not yet tried on a VPS
-between two home routers. The relay (F2) is not started.**
+Status: **manual hole punching, the rendezvous server (F1), the relay (F2), the symmetric-NAT check, hairpin handling, an own
+STUN server, IPv6 (F3) and connection migration (F10) are done and tested automatically on loopback (and with fake NATs
+in the tests). None has been tried on a real network yet: the cases that need a person, a VPS, a real NAT or a move are
+listed in `docs/TEST_REEL.md`, "Tests qui demandent une personne".**
 
 Goal: two PCs on different networks, with no router configuration, run the real-world test (`zephyr_probe` against
 `zephyr_probe_server`), and later any application built on Zephyr.
