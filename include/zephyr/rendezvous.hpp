@@ -22,12 +22,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "zephyr/core/result.hpp"
 #include "zephyr/core/types.hpp"
+#include "zephyr/crypto/identity.hpp"
 #include "zephyr/transport/endpoint.hpp"
 
 namespace zephyr {
@@ -53,6 +55,13 @@ struct RendezvousConfig {
     // Second UDP port of the server, announced to clients, from which it answers Probe messages so a client can tell
     // whether its NAT keeps the same public port for another destination. Set by RendezvousService; 0 = none.
     std::uint16_t probe_port = 0;
+    // Access control (roadmap F9, zephyr/invitation.hpp). Empty: anyone may register. Otherwise every registration must
+    // carry an invitation signed by one of these issuers, issued to the registering key (and for this room, when the
+    // invitation names one), unexpired and not revoked; and an invitation that names an audience only lets its holder
+    // meet that key. A registration without a valid invitation is answered with a Reject.
+    std::vector<PublicKey> trusted_issuers;
+    // Unix seconds, for the invitations' validity. Empty: the system clock. Tests give their own.
+    std::function<std::uint64_t()> unix_time;
 };
 
 struct RendezvousStats {
@@ -70,6 +79,8 @@ struct RendezvousStats {
     std::uint64_t probes = 0;         // probes answered
     std::uint64_t key_mismatches = 0;  // arrivals turned away because of an expected key
     std::uint64_t rooms_expired = 0;
+    std::uint64_t invitations_refused = 0;  // registrations without a valid invitation (when one is required)
+    std::uint64_t peers_not_allowed = 0;    // arrivals an invitation does not allow to meet the room's key
 };
 
 struct RendezvousDatagram {
@@ -103,6 +114,9 @@ public:
     // The probe port announced to clients (RendezvousConfig::probe_port); 0 = none.
     void set_probe_port(std::uint16_t port) noexcept;
     std::uint16_t probe_port() const noexcept;
+    // Refuses an invitation from now on, by its id (Invitation::id) or every invitation of a key.
+    void revoke_invitation(std::uint64_t id);
+    void revoke_holder(const PublicKey& key);
 
 private:
     struct Impl;
@@ -124,6 +138,8 @@ public:
     std::uint16_t probe_port() const;
     RendezvousStats stats() const;
     std::size_t rooms() const;
+    void revoke_invitation(std::uint64_t id);
+    void revoke_holder(const PublicKey& key);
 
 private:
     struct Impl;

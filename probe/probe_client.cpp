@@ -98,6 +98,7 @@ struct Options {
     std::string stun = probe::punch::kDefaultStun;
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
+    std::string invitation;  // hex of an Invitation (zephyr_invite issue), for a rendezvous server that requires one
     std::string relay;  // HOST:PORT of a zephyr relay server: fallback when punching fails
     bool lan = false;  // find the server on the local network (broadcast) instead of giving HOST:PORT
     int lan_port = 41999;
@@ -151,6 +152,7 @@ void usage() {
                  "                      --relay-port); the peer must pass the same option\n"
                  "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
                  "  --ipv6              dual-stack IPv6: reach IPv6 hosts too (give them as [ADDRESS]:PORT)\n"
+                 "  --invitation HEX    invitation for a rendezvous server that requires one (zephyr_invite issue)\n"
                  "  --lan               find the server on the local network (zephyr_probe_server --lan) instead of HOST:PORT\n"
                  "  --lan-port N        UDP port of the local discovery (default 41999)\n"
                  "  --port N            local UDP port (default: any)\n"
@@ -279,6 +281,10 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.room = *value;
+        } else if (arg == "--invitation") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.invitation = *value;
         } else if (arg == "--ipv6") {
             options.ipv6 = true;
         } else if (arg == "--lan") {
@@ -708,7 +714,7 @@ public:
         if (options_.punch) {
             if (!options_.rendezvous.empty()) {
                 punched = probe::punch::rendezvous(*node_, options_.rendezvous, options_.room, options_.expect_key,
-                                                   [] { return false; });
+                                                   [] { return false; }, options_.invitation);
             } else {
                 probe::punch::announce(*node_, options_.stun);
                 punched = probe::punch::obtain_peer(options_.target, options_.expect_key, [] { return false; });

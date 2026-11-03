@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include <zephyr/invitation.hpp>
 #include <zephyr/zephyr.hpp>
 
 namespace probe::punch {
@@ -196,7 +197,8 @@ inline std::optional<Peer> obtain_peer(const std::string& given, const std::stri
 inline constexpr std::chrono::seconds kRelayAfter{15};
 
 inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& server, const std::string& room,
-                                      const std::string& expect_key, const std::function<bool()>& cancelled) {
+                                      const std::string& expect_key, const std::function<bool()>& cancelled,
+                                      const std::string& invitation_hex = {}) {
     const auto endpoint = zephyr::Endpoint::parse(server);
     if (!endpoint) {
         std::cerr << "invalid --rendezvous '" << server << "': " << zephyr::to_string(endpoint.error())
@@ -220,12 +222,22 @@ inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& ser
     zephyr::RendezvousOptions options;
     options.timeout = kTimeout;
     options.cancelled = cancelled;
+    if (!invitation_hex.empty()) {
+        const auto invitation = zephyr::Invitation::from_hex(invitation_hex);
+        if (!invitation) {
+            std::cerr << "invalid --invitation: not an invitation (zephyr_invite issue ...)\n";
+            return std::nullopt;
+        }
+        options.invitation = invitation->encode();
+    }
     options.expected_peer = pinned;
     const auto met = node.rendezvous(*endpoint, room, options);
     if (!met) {
         std::cerr << "rendezvous failed: " << zephyr::to_string(met.error());
         if (met.error() == zephyr::Error::Timeout) {
             std::cerr << " (no peer joined the room, or the server cannot be reached: UDP port filtered?)";
+        } else if (met.error() == zephyr::Error::InvitationRejected) {
+            std::cerr << " (this server requires an invitation issued to this key: --invitation HEX)";
         } else if (met.error() == zephyr::Error::RendezvousPeerMismatch) {
             std::cerr << " (someone else is in room '" << room << "': use another room name)";
         } else if (met.error() == zephyr::Error::InvalidArgument) {

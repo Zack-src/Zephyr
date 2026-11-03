@@ -49,7 +49,7 @@ LanDiscoveryConfig config_for(std::uint16_t port, std::string name) {
 
 std::vector<Byte> announcement(Byte type, const PublicKey& key, std::uint16_t port, const std::string& name) {
     std::vector<Byte> out = {'Z', 'L', 'D', 1, type};
-    out.insert(out.end(), key.begin(), key.end());
+    for (const Byte b : key) out.push_back(b);  // (not insert: GCC 11 reports a false overread there)
     out.push_back(static_cast<Byte>(port >> 8));
     out.push_back(static_cast<Byte>(port));
     out.push_back(static_cast<Byte>(name.size()));

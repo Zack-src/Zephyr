@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <set>
 #include <unordered_map>
 
 #include "monocypher.h"
@@ -15,6 +16,7 @@
 #include "rendezvous_wire.hpp"
 #include "source_key.hpp"
 #include "zephyr/crypto/identity.hpp"
+#include "zephyr/invitation.hpp"
 
 namespace zephyr {
 
@@ -44,6 +46,7 @@ struct Room {
     std::optional<PublicKey> expect;  // the key it wants to meet
     Endpoint local;                   // its address on its own network
     Endpoint local6;                  // its IPv6 address
+    std::optional<PublicKey> audience;  // the only key its invitation lets it meet
     Endpoint endpoint;
     wire::Nonce nonce{};
     std::uint32_t source = 0;
@@ -88,6 +91,10 @@ struct RendezvousServer::Impl {
     std::unordered_map<std::uint32_t, std::size_t> rooms_per_source;
     std::unordered_map<std::string, Introduced> introduced;  // (room, key) -> the peer it was introduced to
     std::unordered_map<wire::Nonce, Clock::time_point, NonceHash> nonces;  // used nonce -> forgotten at
+    std::set<std::uint64_t> revoked_ids;
+    std::set<PublicKey> revoked_holders;
+
+    std::uint64_t now_unix() const { return config.unix_time ? config.unix_time() : zephyr::unix_now(); }
 
     std::uint64_t bucket(Clock::time_point now) const {
         const auto since = now - *epoch;
@@ -225,6 +232,27 @@ struct RendezvousServer::Impl {
         // A cookie is valid for at most two periods: past that, the replay is refused by the cookie.
         nonces.emplace(message->nonce, now + 2 * config.cookie_period + std::chrono::seconds(1));
 
+        // Access control: with trusted issuers, no invitation (or a bad one) means no room.
+        std::optional<PublicKey> audience;
+        if (!config.trusted_issuers.empty()) {
+            const auto invitation = Invitation::decode(BufferView(message->invite.data(), message->invite.size()));
+            const bool valid = invitation &&
+                               invitation->check(config.trusted_issuers, message->key, now_unix(), message->room) ==
+                                   InvitationStatus::Valid &&
+                               !revoked_ids.contains(invitation->id) && !revoked_holders.contains(message->key);
+            if (!valid) {
+                ++stats.invitations_refused;
+                wire::Writer reject(wire::Type::Reject);
+                reject.bytes(message->nonce);
+                reject.u8(static_cast<Byte>(wire::Reason::InvitationRejected));
+                push(out, from, std::move(reject.data()));
+                return;
+            }
+            if (!std::all_of(invitation->audience.begin(), invitation->audience.end(), [](Byte b) { return b == 0; })) {
+                audience = invitation->audience;
+            }
+        }
+
         auto room = rooms.find(message->room);
         if (room != rooms.end() && room->second.key != message->key) {
             // Each side that named the key it expects must meet exactly that key. Otherwise the newcomer is turned
@@ -235,6 +263,16 @@ struct RendezvousServer::Impl {
                 wire::Writer reject(wire::Type::Reject);
                 reject.bytes(message->nonce);
                 reject.u8(static_cast<Byte>(wire::Reason::KeyMismatch));
+                push(out, from, std::move(reject.data()));
+                return;
+            }
+            // An invitation that names an audience lets its holder meet that key only.
+            if ((room->second.audience && *room->second.audience != message->key) ||
+                (audience && *audience != room->second.key)) {
+                ++stats.peers_not_allowed;
+                wire::Writer reject(wire::Type::Reject);
+                reject.bytes(message->nonce);
+                reject.u8(static_cast<Byte>(wire::Reason::PeerNotAllowed));
                 push(out, from, std::move(reject.data()));
                 return;
             }
@@ -281,6 +319,7 @@ struct RendezvousServer::Impl {
             created.expect = message->expect;
             created.local = message->local;
             created.local6 = message->local6;
+            created.audience = audience;
             created.source = ip;
             created.created = now;
             room = rooms.emplace(message->room, created).first;
@@ -299,6 +338,7 @@ struct RendezvousServer::Impl {
         room->second.expect = message->expect;
         room->second.local = message->local;
         room->second.local6 = message->local6;
+        room->second.audience = audience;
         room->second.endpoint = from;
         room->second.nonce = message->nonce;
         room->second.refreshed = now;
@@ -353,6 +393,8 @@ std::size_t RendezvousServer::state_entries() const noexcept {
 const RendezvousStats& RendezvousServer::stats() const noexcept { return impl_->stats; }
 
 void RendezvousServer::set_probe_port(std::uint16_t port) noexcept { impl_->config.probe_port = port; }
+void RendezvousServer::revoke_invitation(std::uint64_t id) { impl_->revoked_ids.insert(id); }
+void RendezvousServer::revoke_holder(const PublicKey& key) { impl_->revoked_holders.insert(key); }
 std::uint16_t RendezvousServer::probe_port() const noexcept { return impl_->config.probe_port; }
 
 // --- RendezvousService ----------------------------------------------------------------------------------------------
@@ -461,6 +503,16 @@ std::uint16_t RendezvousService::probe_port() const {
 RendezvousStats RendezvousService::stats() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->server.stats();
+}
+
+void RendezvousService::revoke_invitation(std::uint64_t id) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->server.revoke_invitation(id);
+}
+
+void RendezvousService::revoke_holder(const PublicKey& key) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->server.revoke_holder(key);
 }
 
 std::size_t RendezvousService::rooms() const {

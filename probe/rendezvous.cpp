@@ -58,6 +58,8 @@ void usage() {
                  "  --relay-port N        also run the relay (UDP port N) for peers that cannot punch through\n"
                  "  --relay-rate N        datagrams per second per source IP address on the relay (default 5000)\n"
                  "  --relay-clients N     registered nodes on the relay (default 100000)\n"
+                 "  --trust-issuer HEX    require an invitation signed by this issuer key (repeat for several issuers; see\n"
+                 "                        zephyr_invite); without it anyone may register\n"
                  "  --quiet               no periodic statistics\n"
                  "  --help                show this text\n";
 }
@@ -87,6 +89,15 @@ bool parse(Options& options, int argc, char** argv) {
         }
         const std::string_view value = argv[++i];
         double number = 0.0;
+        if (arg == "--trust-issuer") {
+            const auto key = zephyr::public_key_from_hex(value);
+            if (!key) {
+                std::cerr << "--trust-issuer expects the 64 hexadecimal characters of an issuer public key\n";
+                return false;
+            }
+            options.config.trusted_issuers.push_back(*key);
+            continue;
+        }
         const auto need = [&](double min, double max) {
             if (parse_number(value, number, min, max)) return true;
             std::cerr << "invalid " << arg << "\n";

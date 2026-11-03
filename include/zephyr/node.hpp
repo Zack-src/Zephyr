@@ -224,6 +224,11 @@ struct RendezvousOptions {
     // two keys only if each one's expectation, when it has one, matches the other, so someone who guesses the room name
     // is refused (Error::RendezvousPeerMismatch) instead of taking the friend's place.
     std::optional<PublicKey> expected_peer;
+    // An encoded Invitation (zephyr/invitation.hpp, Invitation::encode) issued to this node's key. Sent (signed) with
+    // the registration; a server that requires invitations refuses the registration without a valid one
+    // (Error::InvitationRejected), and one that does not require them ignores it. If the invitation names an audience,
+    // meeting any other key is refused (Error::PeerNotAllowed).
+    std::vector<Byte> invitation;
 };
 
 struct RendezvousResult {

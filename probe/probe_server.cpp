@@ -99,6 +99,7 @@ struct Options {
     std::string expect_key;
     std::string rendezvous;  // HOST:PORT of a zephyr_rendezvous server
     std::string room;
+    std::string invitation;  // hex of an Invitation (zephyr_invite issue), for a rendezvous server that requires one
     std::string relay;  // HOST:PORT of a zephyr relay server (zephyr_rendezvous --relay-port): fallback when punching fails
     bool lan = false;  // announce this server on the local network (broadcast), zephyr_probe --lan finds it
     std::uint16_t lan_port = 41999;
@@ -133,6 +134,7 @@ void usage() {
                  "                      --relay-port); the peer must pass the same option\n"
                  "  --force-relay       with --relay: skip the wait and go through the relay at once, to test that path\n"
                  "  --ipv6              dual-stack IPv6: listen on IPv6 and IPv4 (the default --bind then means '::')\n"
+                 "  --invitation HEX    invitation for a rendezvous server that requires one (zephyr_invite issue)\n"
                  "  --lan               announce this server on the local network, for zephyr_probe --lan\n"
                  "  --lan-port N        UDP port of the local discovery (default 41999)\n"
                  "  --help              show this text\n"
@@ -217,6 +219,10 @@ bool parse(Options& options, int argc, char** argv) {
             const auto value = next(arg);
             if (!value) return false;
             options.room = *value;
+        } else if (arg == "--invitation") {
+            const auto value = next(arg);
+            if (!value) return false;
+            options.invitation = *value;
         } else if (arg == "--ipv6") {
             options.ipv6 = true;
         } else if (arg == "--lan") {
@@ -412,7 +418,8 @@ private:
         const auto cancelled = [] { return g_stop != 0; };
         std::optional<probe::punch::Peer> peer;
         if (!options_.rendezvous.empty()) {
-            peer = probe::punch::rendezvous(*node_, options_.rendezvous, options_.room, options_.expect_key, cancelled);
+            peer = probe::punch::rendezvous(*node_, options_.rendezvous, options_.room, options_.expect_key, cancelled,
+                                         options_.invitation);
         } else {
             probe::punch::announce(*node_, options_.stun);
             peer = probe::punch::obtain_peer(options_.peer, options_.expect_key, cancelled);

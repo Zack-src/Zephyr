@@ -87,8 +87,8 @@ Still to do:
   and the room keeps waiting (`RendezvousStats::key_mismatches`). Someone who guesses the room name can no longer take
   the friend's place, nor make the friend connect to them. Without `expected_peer` the old behaviour stays (first come).
   Wire version 3. Tests: `rendezvous_server_only_introduces_keys_that_match_what_each_side_expects`,
-  `rendezvous_node_refuses_a_room_held_by_another_key`. Signed, expiring invitations from a central server (F9) are
-  still to do.
+  `rendezvous_node_refuses_a_room_held_by_another_key`. Signed, expiring invitations from a central server (F9): see
+  section 3d.
 - [x] Symmetric-NAT warning in rendezvous mode. *Done:* the server opens a second UDP port (the next one, or any free
   one) and announces it in `Registered` and `Introduce` (wire version 2). The client sends a padded `Probe` to it from
   the session socket and the server answers `Observed` with the address it saw. A public port that differs from the one
@@ -205,6 +205,27 @@ one LAN): `zephyr_probe_server --lan` on the VM, `zephyr_probe --lan` on the PC 
 Not done: IPv6 (multicast `ff02::` needs interface scopes), mDNS/DNS-SD compatibility, announcements on every interface
 of a multi-homed machine (the system picks the route for 255.255.255.255; `destinations` can name the subnet
 broadcast addresses). Wi-Fi access points with client isolation drop the broadcast: `docs/TEST_REEL.md`.
+
+## 3d. Signed, expiring invitations (roadmap F9): done for the rendezvous server
+
+`zephyr::Invitation` (`include/zephyr/invitation.hpp`): the issuer's Ed25519 signature over holder key, optional
+audience key, optional room, validity (Unix seconds), a random id and the issuer key; at most 253 bytes. The rendezvous
+server turns the check on with `RendezvousConfig::trusted_issuers` (`zephyr_rendezvous --trust-issuer HEX`); a
+`Register` (wire version 7) carries the invitation, which must be signed by a trusted issuer, issued to the registering
+key, valid now, for the room when it names one, and not revoked (`RendezvousServer::revoke_invitation(id)`,
+`revoke_holder(key)`; the same on `RendezvousService`). Otherwise the server answers `Reject` and the node gets
+`Error::InvitationRejected`. An invitation with an `audience` only lets its holder meet that key: the other arrival is
+refused (`Error::PeerNotAllowed`) and the room keeps waiting. The registration is signed by the holder, so a stolen
+invitation is useless to anyone else; short lives (minutes) replace long-lived revocation lists. Tests
+(`tests/test_invitation.cpp`): encoding, every way an invitation can be wrong (untrusted issuer, wrong holder, not yet
+valid, expired, wrong room, wrong peer, any byte flipped, truncated), a service that refuses registrations without a
+good invitation, one that only lets the audience in, revocation and expiry with a test clock, and a service without
+issuers that ignores the field. By hand: `zephyr_invite keygen / issue / pubkey / inspect`, `zephyr_probe --invitation`.
+
+Not done: the invitation is not carried by the direct handshake (a node that is reached without the rendezvous server
+decides with `NodeConfig::trusted_peers` / `on_authenticate`, in which `Invitation::check` can be called); an
+invitation presented to the relay; revocation lists shared between several servers. Rekeying (`rekey_*`) and key pinning
+(`trusted_peers`, `expected_key`) already existed.
 
 ## 4. Smaller items
 

@@ -16,3 +16,7 @@ zephyr_apply_warnings(zephyr_probe_server)
 add_executable(zephyr_rendezvous rendezvous.cpp)
 target_link_libraries(zephyr_rendezvous PRIVATE Zephyr::Zephyr)
 zephyr_apply_warnings(zephyr_rendezvous)
+
+add_executable(zephyr_invite invite.cpp)
+target_link_libraries(zephyr_invite PRIVATE Zephyr::Zephyr)
+zephyr_apply_warnings(zephyr_invite)
