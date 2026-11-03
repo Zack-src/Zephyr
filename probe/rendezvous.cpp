@@ -133,7 +133,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::cout << "zephyr_rendezvous " << ZEPHYR_VERSION_MAJOR << '.' << ZEPHYR_VERSION_MINOR << '.'
-              << ZEPHYR_VERSION_PATCH << " on " << options.bind << ':' << service.port() << " (UDP), Ctrl-C to stop\n"
+              << ZEPHYR_VERSION_PATCH << " on " << options.bind << ':' << service.port() << " (UDP), probe port " << service.probe_port()
+              << ", Ctrl-C to stop\n"
               << std::flush;
 
     zephyr::RendezvousStats last;

@@ -215,8 +215,16 @@ inline std::optional<Peer> rendezvous(zephyr::Node& node, const std::string& ser
         return std::nullopt;
     }
     std::cout << "public address seen by the rendezvous server: " << met->public_endpoint.to_string() << "\n"
-              << "peer: " << met->peer.to_string() << ' ' << zephyr::to_hex(met->peer_key) << "\n"
-              << std::flush;
+              << "peer: " << met->peer.to_string() << ' ' << zephyr::to_hex(met->peer_key) << "\n";
+    if (met->symmetric_nat) {
+        if (*met->symmetric_nat) {
+            std::cout << "WARNING: the public port changes with the destination (symmetric NAT or CGNAT): hole punching "
+                         "will most likely fail. Use a relay or a mesh VPN (Tailscale, ZeroTier).\n";
+        } else {
+            std::cout << "NAT mapping is stable across destinations: hole punching should work.\n";
+        }
+    }
+    std::cout << std::flush;
     if (pinned && *pinned != met->peer_key) {
         std::cerr << "the peer in the room does not have the --expect-key key: someone else joined room '" << room
                   << "'. Use another room name.\n";

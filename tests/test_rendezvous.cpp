@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "platform/net.hpp"
 #include "rendezvous_wire.hpp"
 #include "test.hpp"
 #include "zephyr/rendezvous.hpp"
@@ -47,6 +48,7 @@ struct Introduction {
     Endpoint peer;
     PublicKey key{};
     std::uint32_t delay_ms = 0;
+    std::uint16_t probe_port = 0;
 };
 
 Introduction introduction_of(const RendezvousDatagram& datagram) {
@@ -54,7 +56,10 @@ Introduction introduction_of(const RendezvousDatagram& datagram) {
     ZCHECK(in.header() == wire::Type::Introduce);
     wire::Nonce nonce{};
     Introduction out;
-    ZCHECK(in.bytes(nonce) && in.endpoint(out.peer) && in.bytes(out.key) && in.u32(out.delay_ms) && in.done());
+    std::uint16_t probe_port = 0;
+    ZCHECK(in.bytes(nonce) && in.endpoint(out.peer) && in.bytes(out.key) && in.u32(out.delay_ms) &&
+           in.u16(probe_port) && in.done());
+    out.probe_port = probe_port;
     return out;
 }
 
@@ -202,6 +207,63 @@ ZTEST(rendezvous_server_can_forget_a_pair_at_once) {
     ZCHECK_EQ(answer.size(), 1u);
     ZCHECK(type_of(answer[0]) == wire::Type::Registered);
     ZCHECK_EQ(server.stats().reintroductions, 0u);
+}
+
+ZTEST(rendezvous_server_answers_probes_from_its_probe_port_without_amplifying) {
+    RendezvousConfig config;
+    config.probe_port = 9301;
+    RendezvousServer server(config);
+    const auto t0 = ServerClock::now();
+    const Endpoint client = address(7, 41000);
+
+    // The probe port is announced in Registered.
+    std::vector<RendezvousDatagram> answer;
+    (void)register_in(server, Identity{}, "probe-room", client, t0, answer);
+    ZCHECK_EQ(answer.size(), 1u);
+    {
+        wire::Reader in(answer[0].data.data(), answer[0].data.size());
+        ZCHECK(in.header() == wire::Type::Registered);
+        wire::Nonce nonce{};
+        Endpoint seen;
+        std::uint16_t ttl = 0;
+        std::uint16_t probe_port = 0;
+        ZCHECK(in.bytes(nonce) && in.endpoint(seen) && in.u16(ttl) && in.u16(probe_port) && in.done());
+        ZCHECK_EQ(probe_port, 9301u);
+        ZCHECK(!answer[0].from_probe_port);
+    }
+
+    // A padded probe is answered from the probe port with the address it came from, and the answer is smaller.
+    wire::Nonce nonce = fresh_nonce();
+    wire::Writer probe(wire::Type::Probe);
+    probe.bytes(nonce);
+    probe.data().resize(wire::kMinProbe);
+    std::vector<RendezvousDatagram> out;
+    server.handle(BufferView(probe.data().data(), probe.data().size()), client, t0 + 1s, out, true);
+    ZCHECK_EQ(out.size(), 1u);
+    ZCHECK(out[0].from_probe_port);
+    ZCHECK(out[0].to == client);
+    ZCHECK(out[0].data.size() < probe.data().size());
+    {
+        wire::Reader in(out[0].data.data(), out[0].data.size());
+        ZCHECK(in.header() == wire::Type::Observed);
+        wire::Nonce echoed{};
+        Endpoint seen;
+        ZCHECK(in.bytes(echoed) && in.endpoint(seen) && in.done());
+        ZCHECK(echoed == nonce);
+        ZCHECK(seen == client);
+    }
+    ZCHECK_EQ(server.stats().probes, 1u);
+
+    // A probe that is too short, a registration on the probe port and a probe on the main port get nothing.
+    out.clear();
+    auto shortened = probe.data();
+    shortened.resize(wire::kMinProbe - 1);
+    server.handle(BufferView(shortened.data(), shortened.size()), client, t0 + 2s, out, true);
+    const auto registration = wire::encode_register(Identity{}, fresh_nonce(), wire::Cookie{}, "probe-room");
+    server.handle(BufferView(registration.data(), registration.size()), client, t0 + 2s, out, true);
+    server.handle(BufferView(probe.data().data(), probe.data().size()), client, t0 + 2s, out, false);
+    ZCHECK(out.empty());
+    ZCHECK_EQ(server.stats().probes, 1u);
 }
 
 ZTEST(rendezvous_server_answers_unverified_sources_with_a_smaller_challenge_only) {
@@ -388,6 +450,12 @@ ZTEST(rendezvous_loopback_nodes_meet_and_connect) {
     ZCHECK(theirs->peer == loopback(left.port()));
     ZCHECK(mine->peer_key == right.public_key());
     ZCHECK(theirs->peer_key == left.public_key());
+    // No NAT on loopback: the server's second port sees the same port as its first. The side that arrived second
+    // never got a Registered and probes after the introduction.
+    ZCHECK(mine->symmetric_nat.has_value() && !*mine->symmetric_nat);
+    ZCHECK(theirs->symmetric_nat.has_value() && !*theirs->symmetric_nat);
+    ZCHECK_EQ(service.stats().probes >= 2u, true);
+    ZCHECK(service.probe_port() != 0 && service.probe_port() != service.port());
     const auto apart = mine->start_at > theirs->start_at ? mine->start_at - theirs->start_at
                                                          : theirs->start_at - mine->start_at;
     ZCHECK(apart < 200ms);
@@ -427,6 +495,117 @@ ZTEST(rendezvous_loopback_nodes_meet_and_connect) {
     }
     left.stop();
     right.stop();
+}
+
+// A rendezvous server whose second port reports another public port, as a symmetric NAT would show it.
+ZTEST(rendezvous_client_reports_a_symmetric_nat) {
+    const auto open = [](net::Socket& socket) {
+        auto opened = net::open_udp();
+        ZCHECK(opened);
+        socket = std::move(opened.value());
+        ZCHECK(net::bind(socket, loopback(0)));
+        ZCHECK(net::set_nonblocking(socket));
+        return net::local_port(socket).value();
+    };
+    net::Socket main_socket;
+    net::Socket probe_socket;
+    RendezvousConfig config;
+    const std::uint16_t main_port = open(main_socket);
+    config.probe_port = open(probe_socket);
+    RendezvousServer server(config);
+    std::atomic<bool> stop{false};
+    std::thread thread([&] {
+        std::vector<Byte> buffer(2048);
+        std::vector<RendezvousDatagram> out;
+        while (!stop.load()) {
+            bool idle = true;
+            Endpoint from;
+            auto got = net::recv_from(main_socket, buffer.data(), buffer.size(), from);
+            if (got.status == net::IoStatus::Ok) {
+                idle = false;
+                server.handle(BufferView(buffer.data(), got.bytes), from, ServerClock::now(), out);
+            }
+            got = net::recv_from(probe_socket, buffer.data(), buffer.size(), from);
+            if (got.status == net::IoStatus::Ok) {
+                idle = false;
+                // What a symmetric NAT does: another public port for another destination.
+                from.port = static_cast<std::uint16_t>(from.port + 1);
+                server.handle(BufferView(buffer.data(), got.bytes), from, ServerClock::now(), out, true);
+                for (auto& datagram : out) {
+                    if (datagram.from_probe_port) datagram.to.port = static_cast<std::uint16_t>(datagram.to.port - 1);
+                }
+            }
+            for (const auto& datagram : out) {
+                net::Socket& via = datagram.from_probe_port ? probe_socket : main_socket;
+                (void)net::send_to(via, datagram.data.data(), datagram.data.size(), datagram.to);
+            }
+            out.clear();
+            if (idle) std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    Node left(local_config());
+    Node right(local_config());
+    ZCHECK(left.start());
+    ZCHECK(right.start());
+    RendezvousOptions options;
+    options.timeout = 10s;
+    auto other = std::async(std::launch::async, [&] { return right.rendezvous(loopback(main_port), "nat-room", options); });
+    std::this_thread::sleep_for(100ms);
+    const auto mine = left.rendezvous(loopback(main_port), "nat-room", options);
+    const auto theirs = other.get();
+    stop = true;
+    thread.join();
+    ZCHECK(mine);
+    ZCHECK(theirs);
+    ZCHECK(mine->symmetric_nat.has_value() && *mine->symmetric_nat);
+    ZCHECK(theirs->symmetric_nat.has_value() && *theirs->symmetric_nat);
+}
+
+// A server without a probe port (an older deployment, or the port was taken): no verdict, but the rendezvous works.
+ZTEST(rendezvous_client_gives_no_nat_verdict_without_a_probe_port) {
+    RendezvousServer server;  // probe_port 0
+    net::Socket socket;
+    auto opened = net::open_udp();
+    ZCHECK(opened);
+    socket = std::move(opened.value());
+    ZCHECK(net::bind(socket, loopback(0)));
+    ZCHECK(net::set_nonblocking(socket));
+    const std::uint16_t port = net::local_port(socket).value();
+    std::atomic<bool> stop{false};
+    std::thread thread([&] {
+        std::vector<Byte> buffer(2048);
+        std::vector<RendezvousDatagram> out;
+        while (!stop.load()) {
+            Endpoint from;
+            const auto got = net::recv_from(socket, buffer.data(), buffer.size(), from);
+            if (got.status != net::IoStatus::Ok) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            server.handle(BufferView(buffer.data(), got.bytes), from, ServerClock::now(), out);
+            for (const auto& datagram : out) {
+                (void)net::send_to(socket, datagram.data.data(), datagram.data.size(), datagram.to);
+            }
+            out.clear();
+        }
+    });
+    Node left(local_config());
+    Node right(local_config());
+    ZCHECK(left.start());
+    ZCHECK(right.start());
+    RendezvousOptions options;
+    options.timeout = 10s;
+    auto other = std::async(std::launch::async, [&] { return right.rendezvous(loopback(port), "plain", options); });
+    std::this_thread::sleep_for(100ms);
+    const auto mine = left.rendezvous(loopback(port), "plain", options);
+    const auto theirs = other.get();
+    stop = true;
+    thread.join();
+    ZCHECK(mine);
+    ZCHECK(theirs);
+    ZCHECK(!mine->symmetric_nat.has_value());
+    ZCHECK(!theirs->symmetric_nat.has_value());
 }
 
 ZTEST(rendezvous_peer_never_shows_up) {

@@ -303,7 +303,10 @@ void NodeImpl::handle_stun(const Byte* data, std::size_t size) {
 // Loop thread: hands the server's datagrams to the thread blocked in rendezvous(). Anything else is dropped.
 void NodeImpl::handle_rendezvous(const Byte* data, std::size_t size, const Endpoint& from) {
     std::lock_guard lock(rendezvous_mutex_);
-    if (!rendezvous_server_ || *rendezvous_server_ != from || rendezvous_inbox_.size() >= 64) return;
+    if (!rendezvous_server_ || rendezvous_inbox_.size() >= 64) return;
+    const bool from_probe_port = rendezvous_probe_port_ != 0 && from.address == rendezvous_server_->address &&
+                                 from.port == rendezvous_probe_port_;
+    if (*rendezvous_server_ != from && !from_probe_port) return;
     rendezvous_inbox_.emplace_back(data, data + size);
     rendezvous_cv_.notify_all();
 }
@@ -321,6 +324,7 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
         std::lock_guard lock(rendezvous_mutex_);
         if (rendezvous_server_) return Error::WouldBlock;
         rendezvous_server_ = server;
+        rendezvous_probe_port_ = 0;
         rendezvous_inbox_.clear();
     }
     struct Release {
@@ -328,6 +332,7 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
         ~Release() {
             std::lock_guard lock(self.rendezvous_mutex_);
             self.rendezvous_server_.reset();
+            self.rendezvous_probe_port_ = 0;
             self.rendezvous_inbox_.clear();
         }
     } release{*this};
@@ -337,14 +342,50 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
     wire::Cookie cookie{};
     std::deque<wire::Nonce> sent;  // the latest ones: the server answers the room's latest registration
     std::optional<Endpoint> observed;
+    std::optional<Endpoint> probe_server;  // the server's second port
+    std::optional<Endpoint> observed_by_probe;
+    std::deque<wire::Nonce> probe_nonces;
+    int probes_sent = 0;
     auto next_send = SteadyClock::now();
+    auto next_probe = SteadyClock::now();
+    // The introduction, once received. The reply is held back for a moment while a probe is still unanswered (the
+    // second to arrive in a room never got a Registered, so it probes only now); the start delay covers the wait.
+    std::optional<RendezvousResult> introduced;
+    SteadyClock::time_point introduced_wait_until{};
+
+    const auto probe_now = [&]() -> bool {
+        if (!probe_server || observed_by_probe || probes_sent >= 10) return true;
+        wire::Nonce probe{};
+        random_bytes(probe);
+        sent.push_back(probe);
+        probe_nonces.push_back(probe);
+        wire::Writer message(wire::Type::Probe);
+        message.bytes(probe);
+        message.data().resize(std::max(message.data().size(), wire::kMinProbe));
+        std::shared_lock io(io_mutex_);
+        if (!running_) return false;
+        (void)net::send_to(udp_, message.data().data(), message.data().size(), *probe_server);
+        ++probes_sent;
+        return true;
+    };
 
     for (;;) {
         const auto now = SteadyClock::now();
         if (options.cancelled && options.cancelled()) return Error::Closed;
         if (!running_) return Error::NotRunning;
+        if (introduced && (observed_by_probe || !probe_server || now >= introduced_wait_until)) {
+            if (observed && observed_by_probe) {
+                introduced->symmetric_nat = observed->address != observed_by_probe->address ||
+                                            observed->port != observed_by_probe->port;
+            }
+            return *introduced;
+        }
         if (now >= deadline) return Error::Timeout;
-        if (now >= next_send) {
+        if (probe_server && !observed_by_probe && now >= next_probe) {
+            if (!probe_now()) return Error::NotRunning;
+            next_probe = now + std::chrono::milliseconds(50);
+        }
+        if (!introduced && now >= next_send) {
             wire::Nonce nonce{};
             random_bytes(nonce);
             sent.push_back(nonce);
@@ -361,7 +402,7 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
         std::vector<Byte> packet;
         {
             std::unique_lock lock(rendezvous_mutex_);
-            const auto wake = std::min({next_send, deadline, now + std::chrono::milliseconds(50)});
+            const auto wake = std::min({introduced ? deadline : next_send, deadline, now + std::chrono::milliseconds(50)});
             rendezvous_cv_.wait_until(lock, wake, [&] { return !rendezvous_inbox_.empty(); });
             if (rendezvous_inbox_.empty()) continue;
             packet = std::move(rendezvous_inbox_.front());
@@ -387,18 +428,57 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
             case wire::Type::Registered: {
                 Endpoint seen;
                 std::uint16_t ttl = 0;
-                if (!in.endpoint(seen) || !in.u16(ttl) || !in.done()) break;
+                std::uint16_t probe_port = 0;
+                if (!in.endpoint(seen) || !in.u16(ttl) || !in.u16(probe_port) || !in.done()) break;
                 observed = seen;
+                if (probe_port != 0 && !probe_server) {
+                    Endpoint second = server;
+                    second.port = probe_port;
+                    probe_server = second;
+                    {
+                        std::lock_guard lock(rendezvous_mutex_);
+                        rendezvous_probe_port_ = probe_port;
+                    }
+                    next_probe = received;
+                }
+                break;
+            }
+            case wire::Type::Observed: {
+                Endpoint seen;
+                if (!in.endpoint(seen) || !in.done() ||
+                    std::find(probe_nonces.begin(), probe_nonces.end(), nonce) == probe_nonces.end()) {
+                    break;
+                }
+                observed_by_probe = seen;
                 break;
             }
             case wire::Type::Introduce: {
                 RendezvousResult result;
                 std::uint32_t delay_ms = 0;
-                if (!in.endpoint(result.peer) || !in.bytes(result.peer_key) || !in.u32(delay_ms) || !in.done()) break;
+                std::uint16_t probe_port = 0;
+                if (introduced) break;  // the second copy
+                if (!in.endpoint(result.peer) || !in.bytes(result.peer_key) || !in.u32(delay_ms) ||
+                    !in.u16(probe_port) || !in.done()) {
+                    break;
+                }
                 if (result.peer_key == identity_.public_key()) break;
                 result.public_endpoint = observed.value_or(Endpoint{});
                 result.start_at = received + std::chrono::milliseconds(std::min<std::uint32_t>(delay_ms, 60'000));
-                return result;
+                if (probe_port != 0 && !probe_server) {
+                    Endpoint second = server;
+                    second.port = probe_port;
+                    probe_server = second;
+                    {
+                        std::lock_guard lock(rendezvous_mutex_);
+                        rendezvous_probe_port_ = probe_port;
+                    }
+                    next_probe = received;
+                }
+                introduced = result;
+                // The peers start connecting at start_at: a probe that is not back well before it is not worth waiting for.
+                introduced_wait_until = received + std::min(std::chrono::milliseconds(delay_ms) / 2,
+                                                            std::chrono::milliseconds(300));
+                break;
             }
             case wire::Type::Reject: {
                 Byte reason = 0;

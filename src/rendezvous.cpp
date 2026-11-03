@@ -150,13 +150,15 @@ struct RendezvousServer::Impl {
         message.bytes(key);
         const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(config.start_delay).count();
         message.u32(static_cast<std::uint32_t>(std::clamp<long long>(delay, 0, 60'000)));
+        message.u16(config.probe_port);
         // No state is kept once the pair is introduced, so a lost introduction cannot be sent again later: send it
         // twice now. The copy is ignored by a client that already has the first.
         push(out, to, message.data());
         push(out, to, std::move(message.data()));
     }
 
-    void handle(BufferView datagram, const Endpoint& from, Clock::time_point now, std::vector<RendezvousDatagram>& out) {
+    void handle(BufferView datagram, const Endpoint& from, Clock::time_point now, std::vector<RendezvousDatagram>& out,
+                bool on_probe_port) {
         if (!epoch) {
             epoch = now;
             last_sweep = now;
@@ -173,6 +175,20 @@ struct RendezvousServer::Impl {
 
         wire::Reader in(datagram.data(), datagram.size());
         const auto type = in.header();
+        if (on_probe_port) {
+            // Only a Probe, padded so that its answer is smaller than it: no amplification.
+            wire::Nonce nonce{};
+            if (!type || *type != wire::Type::Probe || datagram.size() < wire::kMinProbe || !in.bytes(nonce)) {
+                ++stats.malformed;
+                return;
+            }
+            wire::Writer observed(wire::Type::Observed);
+            observed.bytes(nonce);
+            observed.endpoint(from);
+            out.push_back({from, std::move(observed.data()), true});
+            ++stats.probes;
+            return;
+        }
         if (!type || *type != wire::Type::Register) {
             ++stats.malformed;
             return;
@@ -266,6 +282,7 @@ struct RendezvousServer::Impl {
         registered.bytes(message->nonce);
         registered.endpoint(from);
         registered.u16(ttl_seconds());
+        registered.u16(config.probe_port);
         push(out, from, std::move(registered.data()));
     }
 
@@ -293,8 +310,8 @@ RendezvousServer::RendezvousServer(RendezvousConfig config) : impl_(std::make_un
 RendezvousServer::~RendezvousServer() = default;
 
 void RendezvousServer::handle(BufferView datagram, const Endpoint& from, Clock::time_point now,
-                              std::vector<RendezvousDatagram>& out) {
-    impl_->handle(datagram, from, now, out);
+                              std::vector<RendezvousDatagram>& out, bool on_probe_port) {
+    impl_->handle(datagram, from, now, out, on_probe_port);
 }
 
 void RendezvousServer::expire(Clock::time_point now) {
@@ -310,6 +327,9 @@ std::size_t RendezvousServer::state_entries() const noexcept {
 
 const RendezvousStats& RendezvousServer::stats() const noexcept { return impl_->stats; }
 
+void RendezvousServer::set_probe_port(std::uint16_t port) noexcept { impl_->config.probe_port = port; }
+std::uint16_t RendezvousServer::probe_port() const noexcept { return impl_->config.probe_port; }
+
 // --- RendezvousService ----------------------------------------------------------------------------------------------
 
 struct RendezvousService::Impl {
@@ -318,6 +338,7 @@ struct RendezvousService::Impl {
     mutable std::mutex mutex;  // guards server
     RendezvousServer server;
     net::Socket socket;
+    net::Socket probe_socket;  // second port: answers Probe messages (symmetric NAT detection)
     std::thread thread;
     std::atomic<bool> running{false};
     std::uint16_t port = 0;
@@ -326,8 +347,11 @@ struct RendezvousService::Impl {
         std::vector<Byte> buffer(2048);
         std::vector<RendezvousDatagram> out;
         while (running.load()) {
-            net::PollFd fd = net::make_poll(socket, POLLIN);
-            const int ready = net::poll(&fd, 1, 100'000);
+            net::PollFd fds[2];
+            fds[0] = net::make_poll(socket, POLLIN);
+            const bool probing = probe_socket.valid();
+            if (probing) fds[1] = net::make_poll(probe_socket, POLLIN);
+            const int ready = net::poll(fds, probing ? 2 : 1, 100'000);
             std::lock_guard lock(mutex);
             if (ready > 0) {
                 for (int i = 0; i < 256; ++i) {
@@ -336,11 +360,18 @@ struct RendezvousService::Impl {
                     if (got.status != net::IoStatus::Ok) break;
                     server.handle(BufferView(buffer.data(), got.bytes), from, Clock::now(), out);
                 }
+                for (int i = 0; probing && i < 256; ++i) {
+                    Endpoint from;
+                    const auto got = net::recv_from(probe_socket, buffer.data(), buffer.size(), from);
+                    if (got.status != net::IoStatus::Ok) break;
+                    server.handle(BufferView(buffer.data(), got.bytes), from, Clock::now(), out, true);
+                }
             } else {
                 server.expire(Clock::now());
             }
             for (const auto& datagram : out) {
-                (void)net::send_to(socket, datagram.data.data(), datagram.data.size(), datagram.to);
+                net::Socket& from = datagram.from_probe_port ? probe_socket : socket;
+                (void)net::send_to(from, datagram.data.data(), datagram.data.size(), datagram.to);
             }
             out.clear();
         }
@@ -363,6 +394,24 @@ Result<void> RendezvousService::start(std::uint16_t port, const std::string& bin
     if (auto r = net::bind(socket, *base); !r) return r;
     const auto bound = net::local_port(socket);
     if (!bound) return bound.error();
+    // The probe port: the next port when it is free, any port otherwise. Without it, clients cannot test their NAT.
+    impl_->probe_socket.reset();
+    std::uint16_t probe_port = 0;
+    for (const std::uint16_t wanted : {static_cast<std::uint16_t>(bound.value() + 1), static_cast<std::uint16_t>(0)}) {
+        if (wanted == 0 && bound.value() == 65535) continue;
+        auto second = net::open_udp();
+        if (!second) continue;
+        net::Socket probe = std::move(second.value());
+        auto where = *base;
+        where.port = wanted;
+        if (!net::set_exclusive_address(probe) || !net::set_nonblocking(probe) || !net::bind(probe, where)) continue;
+        const auto probe_bound = net::local_port(probe);
+        if (!probe_bound) continue;
+        probe_port = probe_bound.value();
+        impl_->probe_socket = std::move(probe);
+        break;
+    }
+    impl_->server.set_probe_port(probe_port);
     impl_->socket = std::move(socket);
     impl_->port = bound.value();
     impl_->running = true;
@@ -374,9 +423,15 @@ void RendezvousService::stop() {
     if (!impl_->running.exchange(false)) return;
     if (impl_->thread.joinable()) impl_->thread.join();
     impl_->socket.reset();
+    impl_->probe_socket.reset();
 }
 
 std::uint16_t RendezvousService::port() const noexcept { return impl_->port; }
+
+std::uint16_t RendezvousService::probe_port() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->server.probe_port();
+}
 
 RendezvousStats RendezvousService::stats() const {
     std::lock_guard lock(impl_->mutex);

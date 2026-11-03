@@ -81,8 +81,17 @@ Still to do:
   the same room within 10 s with the same key is told about the old peer.
 - The room name is the only shared secret: whoever guesses it first can take the peer's place (the pinned key then only
   proves that the session reaches whoever registered). `--expect-key` closes it; signed invitations (F9) would too.
-- No symmetric-NAT warning in rendezvous mode (the manual mode compares two STUN servers). The server could answer from
-  a second port to detect it.
+- [x] Symmetric-NAT warning in rendezvous mode. *Done:* the server opens a second UDP port (the next one, or any free
+  one) and announces it in `Registered` and `Introduce` (wire version 2). The client sends a padded `Probe` to it from
+  the session socket and the server answers `Observed` with the address it saw. A public port that differs from the one
+  seen on the main port means the NAT is symmetric: `RendezvousResult::symmetric_nat` (empty when the server has no
+  probe port or did not answer in time) and a warning in `zephyr_probe` / `zephyr_probe_server`. The probe is padded so
+  its answer is smaller (no amplification). Tests:
+  `rendezvous_server_answers_probes_from_its_probe_port_without_amplifying`,
+  `rendezvous_client_reports_a_symmetric_nat` (a server whose probe port reports another port),
+  `rendezvous_client_gives_no_nat_verdict_without_a_probe_port`, and the loopback test (stable mapping). The second UDP
+  port must be open on the VPS too (`docs/TEST_REEL.md`). Only a real symmetric NAT or CGNAT checks it for real: that
+  is a manual test (`docs/TEST_REEL.md`, "Tests qui demandent une personne").
 - Same server can later introduce peers for the path-optimization work (`docs/TODO_PATH_OPTIMIZATION.md`, step 2).
 
 ## 2. Relay fallback (roadmap F2)

@@ -7,9 +7,15 @@
 //
 //   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) signature(64)
 //   Challenge  server -> client  nonce(16) cookie(16) observed(6)
-//   Registered server -> client  nonce(16) observed(6) room_ttl_s(2)
-//   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4)
+//   Registered server -> client  nonce(16) observed(6) room_ttl_s(2) probe_port(2)
+//   Introduce  server -> client  nonce(16) peer(6) peer_key(32) start_in_ms(4) probe_port(2)
 //   Reject     server -> client  nonce(16) reason(1)
+//   Probe      client -> server  nonce(16) padding, at least 32 bytes in all   (sent to the probe port)
+//   Observed   server -> client  nonce(16) observed(6)                         (sent from the probe port)
+//
+// Probe and Observed detect a symmetric NAT: the server answers from a second port, and a client whose public port
+// differs between the two destinations has a NAT that cannot be punched. probe_port is 0 when the server has none.
+// A Probe is padded to be larger than its answer, so it cannot be used to amplify traffic.
 //
 // The signature is the Ed25519 signature, by `key`, of every byte before it. An endpoint is the IPv4 address (4) then
 // the port (2). A Register is always larger than the answers it can cause from an unverified source (a Challenge), so
@@ -30,11 +36,12 @@
 
 namespace zephyr::rendezvous_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 1};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 2};
 inline constexpr std::size_t kNonceSize = 16;
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kMaxRoom = 64;
 inline constexpr std::size_t kSignatureSize = 64;
+inline constexpr std::size_t kMinProbe = 32;
 
 using Nonce = std::array<Byte, kNonceSize>;
 using Cookie = std::array<Byte, kCookieSize>;
@@ -45,6 +52,8 @@ enum class Type : Byte {
     Registered = 3,
     Introduce = 4,
     Reject = 5,
+    Probe = 6,
+    Observed = 7,
 };
 
 enum class Reason : Byte {

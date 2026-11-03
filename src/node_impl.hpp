@@ -757,6 +757,7 @@ private:
     std::mutex rendezvous_mutex_;
     std::condition_variable rendezvous_cv_;
     std::optional<Endpoint> rendezvous_server_;
+    std::uint16_t rendezvous_probe_port_ = 0;  // the server's second port (Probe/Observed), once Registered said it
     std::deque<std::vector<Byte>> rendezvous_inbox_;
     // NAT keep-alive: after a STUN lookup, binding requests go to the same server until a UDP session starts (mutex_).
     std::optional<Endpoint> stun_keepalive_server_;

@@ -50,6 +50,9 @@ struct RendezvousConfig {
     // After an introduction the server remembers the pair this long, and answers a side that registers again (it
     // missed both copies of its introduction) with the same introduction. 0 forgets the pair at once.
     std::chrono::milliseconds introduction_memory{std::chrono::seconds(10)};
+    // Second UDP port of the server, announced to clients, from which it answers Probe messages so a client can tell
+    // whether its NAT keeps the same public port for another destination. Set by RendezvousService; 0 = none.
+    std::uint16_t probe_port = 0;
 };
 
 struct RendezvousStats {
@@ -64,12 +67,14 @@ struct RendezvousStats {
     std::uint64_t introductions = 0;  // pairs introduced
     std::uint64_t reintroductions = 0;  // introductions sent again to a side that registered after the pair was formed
     std::uint64_t rejected = 0;       // room caps
+    std::uint64_t probes = 0;         // probes answered
     std::uint64_t rooms_expired = 0;
 };
 
 struct RendezvousDatagram {
     Endpoint to;
     std::vector<Byte> data;
+    bool from_probe_port = false;  // send it from the probe port's socket
 };
 
 // The protocol logic, without sockets or clocks of its own: feed it datagrams and the time, send what it returns.
@@ -83,8 +88,10 @@ public:
     RendezvousServer(const RendezvousServer&) = delete;
     RendezvousServer& operator=(const RendezvousServer&) = delete;
 
-    // Handles one datagram received from `from`; the replies are appended to `out`.
-    void handle(BufferView datagram, const Endpoint& from, Clock::time_point now, std::vector<RendezvousDatagram>& out);
+    // Handles one datagram received from `from`; the replies are appended to `out`. `on_probe_port` says it arrived on
+    // the probe port, where only Probe messages are accepted.
+    void handle(BufferView datagram, const Endpoint& from, Clock::time_point now, std::vector<RendezvousDatagram>& out,
+                bool on_probe_port = false);
     // Drops expired rooms, nonces and rate-limit entries. handle() calls it at most once a second on its own.
     void expire(Clock::time_point now);
 
@@ -92,6 +99,9 @@ public:
     // Every piece of state held: rooms, remembered nonces, rate-limit entries.
     std::size_t state_entries() const noexcept;
     const RendezvousStats& stats() const noexcept;
+    // The probe port announced to clients (RendezvousConfig::probe_port); 0 = none.
+    void set_probe_port(std::uint16_t port) noexcept;
+    std::uint16_t probe_port() const noexcept;
 
 private:
     struct Impl;
@@ -109,6 +119,8 @@ public:
     Result<void> start(std::uint16_t port, const std::string& bind_address = "0.0.0.0");
     void stop();
     std::uint16_t port() const noexcept;
+    // The second port, from which Probe messages are answered (0 when it could not be opened).
+    std::uint16_t probe_port() const;
     RendezvousStats stats() const;
     std::size_t rooms() const;
 

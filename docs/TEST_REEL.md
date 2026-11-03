@@ -225,6 +225,11 @@ punching towards 203.0.113.7:51234, waiting for the peer (up to 180 s)
   que des adresses et des clés publiques ; le contenu reste chiffré de bout en bout. Mais quiconque devine le nom du
   salon peut s'y inscrire à la place de l'ami : choisir un nom peu devinable, ou ajouter `--expect-key CLÉ` (la clé
   de l'ami, reçue par un autre canal) pour refuser tout autre arrivant (`someone else joined room`).
+- Le serveur ouvre aussi un **second port UDP** (le port suivant, ou un port libre) et l'annonce aux clients : le
+  testeur lui envoie une sonde depuis le socket de la session et compare l'adresse publique vue des deux ports. Si le
+  port change, il affiche `WARNING: the public port changes with the destination (symmetric NAT or CGNAT)` ; sinon
+  `NAT mapping is stable across destinations`. **Ouvrir aussi ce port UDP dans le pare-feu du VPS** (le port suivant
+  par défaut, affiché au démarrage : `probe port N`) ; sans lui, pas de verdict (le rendez-vous marche quand même).
 - `--rendezvous` remplace `--punch`/`--peer`/`HOST:PORT` ; le reste des options est inchangé (`--scene`, `--port`...).
 
 Limites anti-abus du serveur (réglables, voir `zephyr_rendezvous --help`) : un salon qui n'est plus rafraîchi expire
@@ -539,3 +544,15 @@ démarrage et rappelée par `zephyr_probe` dans la ligne `hello`.
 | `server did not acknowledge the stream` | serveur tué pendant le test, ou `--timeout` trop court sur un lien très lent |
 | `checks 34/35` avec `udp-loss/unreliable` | perte mesurée trop éloignée du taux configuré (lien saturé, ou machine surchargée) |
 | débits très bas sur une seule machine | processus épinglé sur un cœur saturé, ou boucle réseau partagée avec un autre test |
+
+## Tests qui demandent une personne
+
+Les tests automatiques (`zephyr_tests`) couvrent la logique de chaque fonction sur loopback et avec des faux serveurs.
+Ce qui suit ne peut pas être automatisé : il faut un vrai réseau, un vrai NAT ou un déplacement. À chaque ligne, le
+résultat attendu est donné ; noter la date, les deux réseaux et le verdict.
+
+| Fonction | Test à faire | Résultat attendu |
+| --- | --- | --- |
+| Rendezvous sur VPS | `zephyr_rendezvous` sur un VPS (port UDP 9300 **et** le port de sonde ouverts), puis `zephyr_probe_server --rendezvous` et `zephyr_probe --rendezvous` depuis deux connexions domestiques différentes, même salon | les deux affichent `peer:` puis la batterie passe (`RESULT: PASS`) |
+| Détection de NAT symétrique | même test depuis un box classique, puis depuis un partage de connexion 4G/5G (CGNAT) | box : `NAT mapping is stable across destinations` ; 4G/5G : `WARNING: the public port changes ...` (si le verdict manque, le port de sonde est filtré) |
+| Introduction perdue | pendant le rendez-vous, couper une des deux connexions une seconde juste après l'arrivée du second pair (ou perdre les paquets avec un pare-feu) | la machine qui a raté l'introduction la reçoit à l'inscription suivante (pas d'attente jusqu'au délai) |

@@ -209,6 +209,10 @@ struct RendezvousResult {
     PublicKey peer_key;        // pin it: ConnectOptions::expected_key
     // When both sides should call connect (with hole_punch): the server's delay, counted from the introduction.
     std::chrono::steady_clock::time_point start_at;
+    // Does this node's NAT keep the same public port for another destination (the server's probe port)? true = it does
+    // not (symmetric NAT): hole punching will most likely fail. Empty when the server has no probe port or did not
+    // answer in time.
+    std::optional<bool> symmetric_nat;
 };
 
 class Node {
