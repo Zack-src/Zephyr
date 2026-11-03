@@ -86,6 +86,25 @@ jobs:
       - name: Tests
         run: ctest --test-dir build/cmake -C Release --output-on-failure
 
+  bindings:
+    name: Bindings (C, Python, C#, Rust)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the shared library of the C API
+        run: |
+          cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DZEPHYR_BUILD_TESTS=OFF -DZEPHYR_BUILD_PROBES=OFF -DZEPHYR_BUILD_BENCHMARKS=OFF -DZEPHYR_BUILD_EXAMPLES=OFF
+          cmake --build build/cmake -j"$(nproc)" --target zephyr_c
+      - name: Python
+        run: ZEPHYR_LIBRARY="$PWD/build/cmake" python3 -m unittest bindings/python/test_zephyr.py
+      - name: C#
+        run: dotnet run --project bindings/csharp/Tests -p:ZEPHYR_LIBRARY="$PWD/build/cmake"
+      - name: Rust
+        run: |
+          export ZEPHYR_LIBRARY="$PWD/build/cmake"
+          export LD_LIBRARY_PATH="$ZEPHYR_LIBRARY"
+          cargo test --manifest-path bindings/rust/Cargo.toml
+
   macos:
     name: macOS, Makefile (clang)
     runs-on: macos-14

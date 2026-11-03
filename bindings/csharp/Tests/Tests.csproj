@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <RootNamespace>Zephyr.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Zephyr\Zephyr.csproj" />
+  </ItemGroup>
+  <!-- The native library, from ZEPHYR_LIBRARY (a directory) when it is set: copied next to the test program. -->
+  <ItemGroup Condition="'$(ZEPHYR_LIBRARY)' != ''">
+    <None Include="$(ZEPHYR_LIBRARY)\zephyr_c.dll" Condition="Exists('$(ZEPHYR_LIBRARY)\zephyr_c.dll')" CopyToOutputDirectory="PreserveNewest" Link="zephyr_c.dll" />
+    <None Include="$(ZEPHYR_LIBRARY)/libzephyr_c.so" Condition="Exists('$(ZEPHYR_LIBRARY)/libzephyr_c.so')" CopyToOutputDirectory="PreserveNewest" Link="libzephyr_c.so" />
+    <None Include="$(ZEPHYR_LIBRARY)/libzephyr_c.dylib" Condition="Exists('$(ZEPHYR_LIBRARY)/libzephyr_c.dylib')" CopyToOutputDirectory="PreserveNewest" Link="libzephyr_c.dylib" />
+  </ItemGroup>
+</Project>

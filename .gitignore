@@ -5,3 +5,10 @@ vs/
 *.suo
 CMakeUserPresets.json
 bench/*/.claude/
+
+# bindings
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bindings/csharp/**/bin/
+bindings/csharp/**/obj/
+bindings/python/__pycache__/

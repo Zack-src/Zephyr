@@ -806,7 +806,7 @@ Priorities come from the friend's use case (central server, then direct exchange
 | F5 | Congestion control, pacing, bandwidth estimation and `PeerStats` (workstream F). | Behaviour on the internet, and adapting quality. |
 | F6 | Channel priorities and weights ("lanes"). Implemented, opt-in (`NodeConfig::lanes`), see `docs/LANES_AND_CLOCK.md`. | Voice and input ahead of bulk transfers. |
 | F7 | Message packing and PMTU discovery (workstream B). | Performance. |
-| F8 | Stable C ABI, plus C#/Unity, Python and Rust bindings. | Use outside C++. |
+| F8 | Stable C ABI, plus C#/Unity, Python and Rust bindings. *Done: `include/zephyr/zephyr_c.h`, `src/c_api.cpp`, the shared library `zephyr_c`, and the bindings of `bindings/` (C, Python with ctypes, C# P/Invoke, Rust), each tested on loopback; see `bindings/README.md`.* | Use outside C++. |
 | F9 | Signed, expiring access tokens issued by the central server; rekeying; TOFU and revocation. *Invitations done for the rendezvous server (`Invitation`, `zephyr_invite`), see `docs/TODO_RENDEZVOUS.md`.* | Lets the auth server control who can connect to whom. |
 | F10 | LAN discovery and connection migration (address change, Wi-Fi to 4G). *Migration done on loopback (`NodeConfig::allow_migration`) and LAN discovery done (`LanDiscovery`, tried on a real LAN), see `docs/TODO_RENDEZVOUS.md`.* | Usability on LAN and on mobile. |
 

@@ -12,6 +12,7 @@ option(ZEPHYR_BUILD_TESTS "Build the test suite" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_EXAMPLES "Build the examples" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_BENCHMARKS "Build the benchmark" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_PROBES "Build the real-world test probe binaries" ${ZEPHYR_IS_TOP_LEVEL})
+option(ZEPHYR_BUILD_C_SHARED "Build the shared library of the C API (for the bindings)" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_FUZZERS "Build the libFuzzer programs (clang; add -DCMAKE_CXX_FLAGS=-fsanitize=fuzzer-no-link,address,undefined)" OFF)
 option(ZEPHYR_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
 option(ZEPHYR_INSTALL "Generate install rules" ${ZEPHYR_IS_TOP_LEVEL})
@@ -62,7 +63,8 @@ set(ZEPHYR_SOURCES
     src/session.cpp
     src/tcp.cpp
     src/udp.cpp
-    src/conditioner.cpp)
+    src/conditioner.cpp
+    src/c_api.cpp)
 
 add_library(zephyr STATIC ${ZEPHYR_SOURCES} ${ZEPHYR_THIRD_PARTY_SOURCES})
 add_library(Zephyr::Zephyr ALIAS zephyr)
@@ -93,6 +95,38 @@ foreach(source IN LISTS ZEPHYR_THIRD_PARTY_SOURCES)
         set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "-w")
     endif()
 endforeach()
+
+# The C API (include/zephyr/zephyr_c.h) as a shared library: zephyr_c.dll / libzephyr_c.so / libzephyr_c.dylib. Everything
+# is compiled again here with position independent code, and only the functions of the C API are exported.
+if(ZEPHYR_BUILD_C_SHARED)
+    add_library(zephyr_c SHARED ${ZEPHYR_SOURCES} ${ZEPHYR_THIRD_PARTY_SOURCES})
+    set_target_properties(zephyr_c PROPERTIES
+        CXX_EXTENSIONS OFF C_STANDARD 99 CXX_VISIBILITY_PRESET hidden C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(zephyr_c PUBLIC cxx_std_20)
+    target_compile_definitions(zephyr_c PUBLIC ZEPHYR_C_SHARED)
+    target_include_directories(zephyr_c
+        PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
+                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
+    target_link_libraries(zephyr_c PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(zephyr_c PRIVATE ws2_32 bcrypt winmm)
+    endif()
+    if(APPLE)
+        target_link_options(zephyr_c PRIVATE -Wl,-exported_symbol,_zephyr_*)
+    elseif(NOT MSVC)
+        target_link_options(zephyr_c PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/zephyr_c.map)
+    endif()
+    zephyr_apply_warnings(zephyr_c)
+    foreach(source IN LISTS ZEPHYR_THIRD_PARTY_SOURCES)
+        if(MSVC)
+            set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "/W0;/WX-")
+        else()
+            set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "-w")
+        endif()
+    endforeach()
+endif()
 
 if(ZEPHYR_BUILD_TESTS)
     enable_testing()

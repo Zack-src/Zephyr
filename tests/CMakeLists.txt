@@ -4,3 +4,9 @@ target_link_libraries(zephyr_tests PRIVATE Zephyr::Zephyr)
 zephyr_apply_warnings(zephyr_tests)
 add_test(NAME zephyr_tests COMMAND zephyr_tests)
 set_tests_properties(zephyr_tests PROPERTIES TIMEOUT 300)
+
+# The C API, from a program written in C.
+add_executable(zephyr_c_api_test c_api_test.c)
+target_link_libraries(zephyr_c_api_test PRIVATE Zephyr::Zephyr)
+add_test(NAME zephyr_c_api_test COMMAND zephyr_c_api_test)
+set_tests_properties(zephyr_c_api_test PROPERTIES TIMEOUT 120)

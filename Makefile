@@ -18,14 +18,25 @@ endif
 ifeq ($(OS),Windows_NT)
     EXE     := .exe
     SYSLIBS := -lws2_32 -lbcrypt -lwinmm -static
+    SHARED  :=
 else
     EXE     :=
     SYSLIBS := -pthread
+    # Position independent and hidden by default: the objects also make the shared library of the C API, which exports
+    # only the functions of zephyr_c.h.
+    PIC     := -fPIC -fvisibility=hidden
+    ifeq ($(shell uname -s),Darwin)
+        SHARED := libzephyr_c.dylib
+        SHARED_FLAGS := -dynamiclib -Wl,-exported_symbol,_zephyr_*
+    else
+        SHARED := libzephyr_c.so
+        SHARED_FLAGS := -shared -Wl,--version-script=src/zephyr_c.map
+    endif
 endif
 
 WARNINGS := -Wall -Wextra -Werror
-override CXXFLAGS += -std=c++20 $(OPT) $(WARNINGS) -pthread -MMD -MP
-override CFLAGS += -std=c99 $(OPT) -w -MMD -MP
+override CXXFLAGS += -std=c++20 $(OPT) $(WARNINGS) -pthread -MMD -MP $(PIC)
+override CFLAGS += -std=c99 $(OPT) -w -MMD -MP $(PIC)
 
 LIB_INCLUDES := -Iinclude -Isrc -Ithird_party/monocypher -Ithird_party/lz4
 APP_INCLUDES := -Iinclude
@@ -55,7 +66,8 @@ LIB_CXX_SOURCES := \
     src/session.cpp \
     src/tcp.cpp \
     src/udp.cpp \
-    src/conditioner.cpp
+    src/conditioner.cpp \
+    src/c_api.cpp
 
 LIB_C_SOURCES := \
     third_party/monocypher/monocypher.c \
@@ -83,6 +95,9 @@ RENDEZVOUS_OBJECTS := $(RENDEZVOUS:%.cpp=$(OBJ_DIR)/%.o)
 INVITE_OBJECTS := $(INVITE:%.cpp=$(OBJ_DIR)/%.o)
 
 TEST_BIN := $(BIN_DIR)/zephyr_tests$(EXE)
+C_TEST_BIN := $(BIN_DIR)/zephyr_c_api_test$(EXE)
+C_TEST_OBJECT := $(OBJ_DIR)/tests/c_api_test.o
+SHARED_LIB := $(if $(SHARED),$(BIN_DIR)/$(SHARED))
 CHAT_BIN := $(BIN_DIR)/zephyr_chat$(EXE)
 FILE_BIN := $(BIN_DIR)/zephyr_filetransfer$(EXE)
 BENCH_BIN := $(BIN_DIR)/zephyr_bench$(EXE)
@@ -92,19 +107,21 @@ PROBE_NETEM_BIN := $(BIN_DIR)/zephyr_netem$(EXE)
 RENDEZVOUS_BIN := $(BIN_DIR)/zephyr_rendezvous$(EXE)
 INVITE_BIN := $(BIN_DIR)/zephyr_invite$(EXE)
 
-.PHONY: all lib tests examples bench benchmark probe rendezvous test clean install
+.PHONY: all lib shared tests examples bench benchmark probe rendezvous test clean install
 
-all: lib tests examples bench probe
+all: lib shared tests examples bench probe
 
 lib: $(LIB)
-tests: $(TEST_BIN)
+shared: $(SHARED_LIB)
+tests: $(TEST_BIN) $(C_TEST_BIN)
 examples: $(CHAT_BIN) $(FILE_BIN)
 bench: $(BENCH_BIN)
 probe: $(PROBE_CLIENT_BIN) $(PROBE_SERVER_BIN) $(PROBE_NETEM_BIN) $(RENDEZVOUS_BIN) $(INVITE_BIN)
 rendezvous: $(RENDEZVOUS_BIN)
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) $(C_TEST_BIN)
 	$(TEST_BIN)
+	$(C_TEST_BIN)
 
 benchmark: $(BENCH_BIN)
 	$(BENCH_BIN) --csv $(BUILD_DIR)/bench.csv
@@ -112,6 +129,20 @@ benchmark: $(BENCH_BIN)
 $(LIB): $(LIB_OBJECTS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
+
+# The C API as a shared library, for the bindings.
+$(SHARED_LIB): $(LIB_OBJECTS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(SHARED_FLAGS) $(LIB_OBJECTS) -pthread -o $@
+
+# The C API from a program written in C.
+$(C_TEST_OBJECT): tests/c_api_test.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Iinclude -c $< -o $@
+
+$(C_TEST_BIN): $(C_TEST_OBJECT) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(C_TEST_OBJECT) $(LIB) $(SYSLIBS) -o $@
 
 $(TEST_BIN): $(TEST_OBJECTS) $(LIB)
 	@mkdir -p $(dir $@)
