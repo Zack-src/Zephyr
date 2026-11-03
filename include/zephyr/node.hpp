@@ -275,11 +275,13 @@ public:
 
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options = {});
     Result<PeerHandle> connect(std::string_view address, const ConnectOptions& options = {});
-    // Tries several addresses of the same peer at once (UDP only): its public address and its local one, for instance,
+    // Tries several addresses of the same peer at once (UDP or TCP): its public address and its local one, for instance,
     // when it may or may not be behind the same router, or when one address may sit behind a double NAT. The first
     // handshake to complete wins; the other attempts are closed without any event. The handle returned is the first
     // candidate's; the event for the session that worked (on_peer_connected) carries the handle of the winner, so use
-    // that one. If every attempt fails, each one reports its own error.
+    // that one. If every attempt fails, the last one to end reports its error (the others end quietly while one is
+    // still going). Over TCP this is the race of Happy Eyeballs: Node::connect("name:port") starts one connection
+    // per address of the name, IPv6 and IPv4, and keeps the first that completes the handshake.
     Result<PeerHandle> connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options = {});
 
     // Relay (roadmap F2), for peers that cannot reach each other directly (symmetric NAT, CGNAT). The node registers its

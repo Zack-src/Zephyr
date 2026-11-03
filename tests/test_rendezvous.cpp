@@ -859,7 +859,7 @@ ZTEST(connect_candidates_keeps_the_address_that_answers_and_closes_the_others_qu
     }
 }
 
-ZTEST(connect_candidates_reports_every_failure_and_refuses_bad_arguments) {
+ZTEST(connect_candidates_reports_one_failure_for_the_group_and_refuses_bad_arguments) {
     NodeConfig config = local_config();
     config.handshake_timeout = 400ms;
     Node caller(config);
@@ -873,13 +873,73 @@ ZTEST(connect_candidates_reports_every_failure_and_refuses_bad_arguments) {
     ConnectOptions options;
     options.transport = Transport::Udp;
     ZCHECK(caller.connect_candidates(candidates, options));
-    ZCHECK(ztest::wait_until([&] { return errors.load() == 2; }));  // nobody answered: one error per attempt
+    // Nobody answered: the group reports once, when its last attempt ends.
+    ZCHECK(ztest::wait_until([&] { return errors.load() >= 1; }));
+    std::this_thread::sleep_for(300ms);
+    ZCHECK_EQ(errors.load(), 1);
     ZCHECK(caller.peers().empty());
 
     ZCHECK(caller.connect_candidates({}, options).error() == Error::InvalidArgument);
-    ConnectOptions tcp;
-    tcp.transport = Transport::Tcp;
-    ZCHECK(caller.connect_candidates(candidates, tcp).error() == Error::InvalidArgument);
+}
+
+// The TCP half of Happy Eyeballs: one connection per address, the first handshake to complete wins.
+ZTEST(tcp_connect_candidates_keep_the_address_that_answers_and_report_nothing_for_the_others) {
+    for (const bool dead_first : {true, false}) {
+        Node target(local_config());
+        ZCHECK(target.start());
+        Node caller(local_config());
+        std::atomic<int> errors{0};
+        std::atomic<int> disconnects{0};
+        std::mutex mutex;
+        std::vector<PeerHandle> connected;
+        caller.on_error([&](const Endpoint&, Error) { ++errors; });
+        caller.on_peer_disconnected([&](PeerHandle, Error) { ++disconnects; });
+        caller.on_peer_connected([&](PeerHandle peer) {
+            std::lock_guard lock(mutex);
+            connected.push_back(peer);
+        });
+        ZCHECK(caller.start());
+
+        SilentPort silent;  // nothing listens on this port number over TCP: the connection is refused
+        std::vector<Endpoint> candidates = {loopback(silent.port), loopback(target.port())};
+        if (!dead_first) std::swap(candidates[0], candidates[1]);
+        ConnectOptions options;
+        options.transport = Transport::Tcp;
+        options.expected_key = target.public_key();
+        ZCHECK(caller.connect_candidates(candidates, options));
+        ZCHECK(ztest::wait_until([&] {
+            std::lock_guard lock(mutex);
+            return connected.size() == 1;
+        }));
+        std::this_thread::sleep_for(300ms);
+        ZCHECK_EQ(errors.load(), 0);
+        ZCHECK_EQ(disconnects.load(), 0);
+        ZCHECK_EQ(caller.peers().size(), 1u);
+        const PeerHandle winner = caller.peers().front();
+        ZCHECK(caller.remote_endpoint(winner).value() == loopback(target.port()));
+        ZCHECK(caller.send_to(winner, std::vector<Byte>{1, 2, 3}, SendFlags::Reliable));
+        caller.stop();
+        target.stop();
+    }
+}
+
+ZTEST(tcp_connect_candidates_report_one_failure_when_every_address_refuses) {
+    Node caller(local_config());
+    std::atomic<int> errors{0};
+    caller.on_error([&](const Endpoint&, Error) { ++errors; });
+    ZCHECK(caller.start());
+    SilentPort a;
+    SilentPort b;
+    ConnectOptions options;
+    options.transport = Transport::Tcp;
+    const std::vector<Endpoint> candidates = {loopback(a.port), loopback(b.port)};
+    const auto started = caller.connect_candidates(candidates, options);
+    if (started) {
+        ZCHECK(ztest::wait_until([&] { return errors.load() >= 1; }));
+        std::this_thread::sleep_for(300ms);
+        ZCHECK_EQ(errors.load(), 1);
+    }
+    ZCHECK(caller.peers().empty());
 }
 
 ZTEST(rendezvous_peer_never_shows_up) {

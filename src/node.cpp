@@ -50,13 +50,8 @@ Result<PeerHandle> Node::connect(std::string_view address, const ConnectOptions&
     if (usable.size() == 1) return impl_->connect(usable.front(), options);
     // UDP: one handshake per address at the same time, the first to complete wins.
     if (options.transport == Transport::Udp) return impl_->connect_candidates(usable, options);
-    // TCP: the addresses in turn, IPv6 first, until one starts (a connection that fails later is not retried).
-    Result<PeerHandle> last = Error::ConnectFailed;
-    for (const Endpoint& endpoint : usable) {
-        last = impl_->connect(endpoint, options);
-        if (last) return last;
-    }
-    return last;
+    // TCP: one connection per address at once, the first whose handshake completes wins (see connect_candidates).
+    return impl_->connect_candidates(usable, options);
 }
 
 void Node::disconnect(PeerHandle peer) { impl_->disconnect(peer); }
@@ -753,6 +748,17 @@ void NodeImpl::close_peer(Peer& peer, Error reason) {
     peer.close_reason = reason;
     dead_.push_back(peer.id);
 
+    // An attempt of a group that fails while another one is still going has nothing to report: the group reports
+    // once, when its last attempt ends.
+    if (!peer.quiet && peer.group != 0 && !peer.announced) {
+        for (const auto& [id, other] : peers_) {
+            if (id != peer.id && other->group == peer.group && other->phase != Peer::Phase::Closing) {
+                peer.quiet = true;
+                break;
+            }
+        }
+    }
+
     Event event;
     event.peer = PeerHandle{peer.id};
     event.error = reason;
@@ -880,7 +886,7 @@ void NodeImpl::seed_rtt(Peer& peer, Clock::duration sample) {
 }
 
 Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given, const ConnectOptions& options) {
-    if (given.empty() || options.transport != Transport::Udp) return Error::InvalidArgument;
+    if (given.empty()) return Error::InvalidArgument;
     std::vector<Endpoint> candidates;  // IPv6 addresses only count when this node has IPv6
     for (const Endpoint& endpoint : given) {
         if (!endpoint.v6 || config_.enable_ipv6) candidates.push_back(endpoint);
@@ -895,7 +901,18 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
             if (!running_) return Error::NotRunning;
             const std::uint32_t group = next_group_++;
             std::optional<PeerHandle> first;
+            Result<PeerHandle> failure = Error::ConnectFailed;
             for (const Endpoint& endpoint : candidates) {
+                if (options.transport == Transport::Tcp) {
+                    // One connection per address, all started now; the first whose handshake completes wins.
+                    auto started = start_tcp(endpoint, options, group);
+                    if (!started) {
+                        failure = started;
+                        continue;
+                    }
+                    if (!first) first = started.value();
+                    continue;
+                }
                 if (find_udp_peer(endpoint) != nullptr) continue;  // a duplicate, or already talking to it
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
                 peer.punch = options.hole_punch;
@@ -904,13 +921,39 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                 start_handshake(peer);
                 if (!first) first = PeerHandle{peer.id};
             }
-            if (!first) return Error::AlreadyConnected;
+            if (!first) return options.transport == Transport::Tcp ? failure : Result<PeerHandle>(Error::AlreadyConnected);
             wake();
             return *first;
         }();
     }
     execute(box);
     return result;
+}
+
+// Opens a TCP connection to the endpoint (mutex_ held). group: see connect_candidates, 0 when alone.
+Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOptions& options, std::uint32_t group) {
+    if (endpoint.v6 && !config_.enable_ipv6) return Error::InvalidArgument;
+    auto opened = net::open_tcp(config_.enable_ipv6);
+    if (!opened) return opened.error();
+    net::Socket socket = std::move(opened.value());
+    if (auto r = net::set_nonblocking(socket); !r) return r.error();
+    (void)net::set_nodelay(socket);
+
+    auto state = net::connect(socket, endpoint);
+    if (!state) return state.error();
+
+    Peer& peer = create_peer(Transport::Tcp, endpoint, true);
+    peer.expected_key = options.expected_key;
+    peer.group = group;
+    peer.socket = std::move(socket);
+    if (state.value() == net::ConnectState::Connected) {
+        peer.phase = Peer::Phase::Handshaking;
+        start_handshake(peer);
+    } else {
+        peer.phase = Peer::Phase::Connecting;
+    }
+    wake();
+    return PeerHandle{peer.id};
 }
 
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {
@@ -940,26 +983,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                 return PeerHandle{peer.id};
             }
 
-            auto opened = net::open_tcp(config_.enable_ipv6);
-            if (!opened) return opened.error();
-            net::Socket socket = std::move(opened.value());
-            if (auto r = net::set_nonblocking(socket); !r) return r.error();
-            (void)net::set_nodelay(socket);
-
-            auto state = net::connect(socket, endpoint);
-            if (!state) return state.error();
-
-            Peer& peer = create_peer(Transport::Tcp, endpoint, true);
-            peer.expected_key = options.expected_key;
-            peer.socket = std::move(socket);
-            if (state.value() == net::ConnectState::Connected) {
-                peer.phase = Peer::Phase::Handshaking;
-                start_handshake(peer);
-            } else {
-                peer.phase = Peer::Phase::Connecting;
-            }
-            wake();
-            return PeerHandle{peer.id};
+            return start_tcp(endpoint, options, 0);
         }();
     }
     execute(box);

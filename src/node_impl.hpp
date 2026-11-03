@@ -540,6 +540,7 @@ public:
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
     Result<PeerHandle> connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options);
+    Result<PeerHandle> start_tcp(const Endpoint& endpoint, const ConnectOptions& options, std::uint32_t group);
     bool ipv6_enabled() const noexcept { return config_.enable_ipv6; }
     bool node_loopback_v6() const noexcept { return node_loopback_v6_; }
     Result<void> relay_listen(const Endpoint& relay);

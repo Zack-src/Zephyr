@@ -205,13 +205,14 @@ the relay's loopback routes and do not migrate (the relay registration is refres
 - [x] IPv6 (roadmap F3). *Done on loopback:* `Endpoint` holds an IPv4 or an IPv6 address (IPv4-mapped addresses are always
   turned into the IPv4 endpoint), `NodeConfig::enable_ipv6` makes the TCP and UDP sockets dual-stack, `Endpoint::parse`
   reads `[addr]:port`, `resolve_all`/`parse_all` give every address of a name (IPv6 first) and `Node::connect("name:port")`
-  tries them all (Happy Eyeballs: UDP in parallel through `connect_candidates`, TCP in turn). The rendezvous, relay and
+  tries them all at once (Happy Eyeballs through `connect_candidates`, UDP or TCP: the first handshake to complete wins). The rendezvous, relay and
   STUN wire formats carry a family byte (rendezvous 5, relay 2), the servers rate-limit an IPv6 source by its /64, and
   the services accept a bind address of `::` (dual-stack) or `::1`. Tests: `tests/test_ipv6.cpp` (endpoint parsing,
   dual-stack sockets, two IPv6 nodes over TCP and UDP, one node serving IPv4 and IPv6 peers, an IPv4-only node refusing
   IPv6, a name with both addresses, STUN over IPv6, rendezvous and relay over IPv6). The whole probe battery passes over
-  `[::1]` and over IPv4 on the same dual-stack server (35 of 35). Not done: the TCP half of Happy Eyeballs is not a
-  race (an address that accepts the connection and then fails is not retried on the next one); no real IPv6 network tried
+  `[::1]` and over IPv4 on the same dual-stack server (35 of 35). The TCP half is a race too: one connection per address, an address that accepts and then fails no longer
+  blocks the next one, the group reports a single error, when its last attempt ends (tests
+  `tcp_connect_candidates_*`). Not done: no real IPv6 network tried
   (`docs/TEST_REEL.md`). The rendezvous `Register` carries the node's IPv6 address next to the IPv4 one (wire version 6,
   `RendezvousResult::peer_local6`, tried by `zephyr_probe` among the connect candidates): two dual-stack peers reach each
   other over IPv6 even when the rendezvous server was reached over IPv4. Test:
