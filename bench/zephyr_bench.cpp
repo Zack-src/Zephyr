@@ -309,6 +309,43 @@ void bench_micro() {
     });
     record("micro", "handshake/cpu", "both_sides", handshake_ns / 1000.0, "us");
     std::cout << "  handshake (both sides, CPU only)  " << fixed(handshake_ns / 1000.0, 0) << " us\n";
+
+    // I1: the same handshake step by step. Costs per step on the side that runs it; each step is timed alone, with
+    // its inputs prepared outside the timed part.
+    //   new Handshake   : ephemeral key pair (1 X25519 base-point multiplication)
+    //   respond         : 1 X25519, 1 BLAKE2b, 1 Ed25519 signature
+    //   finish_initiator: 1 Ed25519 verification, 1 X25519, 1 BLAKE2b, 1 Ed25519 signature
+    //   finish_responder: 1 Ed25519 verification
+    // On the wire: init (initiator to responder), response, finish, done: 1.5 round trips before the initiator can send
+    // data (it sends after the response) and 2 before the responder is sure the initiator holds the keys.
+    {
+        constexpr int rounds = 400;
+        std::array<double, 5> total{};
+        for (int i = 0; i < rounds; ++i) {
+            const auto t0 = Clock::now();
+            Handshake initiator(Handshake::Role::Initiator, alice);
+            const auto t1 = Clock::now();
+            Handshake responder(Handshake::Role::Responder, bob);
+            const auto init = initiator.init();
+            const auto t2 = Clock::now();
+            const auto response = responder.respond(init);
+            const auto t3 = Clock::now();
+            const auto finish = initiator.finish_initiator(response.value());
+            const auto t4 = Clock::now();
+            (void)responder.finish_responder(finish.value());
+            const auto t5 = Clock::now();
+            total[0] += micros(t1 - t0);
+            total[1] += micros(t3 - t2);
+            total[2] += micros(t4 - t3);
+            total[3] += micros(t5 - t4);
+        }
+        const char* const names[4] = {"new Handshake", "respond", "finish_initiator", "finish_responder"};
+        for (int i = 0; i < 4; ++i) {
+            const double step = total[static_cast<std::size_t>(i)] / rounds;
+            record("micro", std::string("handshake/step/") + names[i], "cpu", step, "us");
+            std::cout << "    " << pad(names[i], 18) << fixed(step, 1) << " us\n";
+        }
+    }
 }
 
 void bench_connect() {
