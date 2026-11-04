@@ -1,6 +1,8 @@
 # Zephyr — Performance analysis and improvement plan
 
-Status: **applied**. Sections 0 to 6 are the original analysis and plan. §7 gives what was done for each item and the measured before/after.
+Status: **applied, and replaced by `docs/OPTIMIZATION_PLAN_V2.md`**, which is the plan to follow and holds the later measurements. This file is kept as the record of the first analysis.
+
+Original status: **applied**. Sections 0 to 6 are the original analysis and plan. §7 gives what was done for each item and the measured before/after.
 
 ## 0. Context and method
 
