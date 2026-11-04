@@ -54,9 +54,12 @@ runs each for a minute.
 
 ## What this does not reach
 
-- The handling of a packet after decryption (`on_packet`, acks, fragment assembly, reliability) only sees what the
-  frame reader lets through, and only from a real peer: a mutated sealed packet fails authentication first. A target
-  that seals random frames with the keys of a session needs a hook inside the node; not written.
+- The handling of a packet after decryption is covered by one test, not by a libFuzzer target:
+  `a_session_peer_that_seals_hostile_frames_cannot_hurt_the_node` (`tests/test_hardening.cpp`) does the handshake with a
+  node through the public crypto API, then seals 6,000 random, mostly well-formed packets (acks naming packets never
+  sent, fragments with inconsistent pieces, random channels and ids) and checks that nothing is counted as forged, some
+  frames were delivered, and an honest client still works. Under ASan and UBSan it reaches `on_ack`, fragment assembly
+  and the ordering code. A coverage-guided target would still need a hook inside the node.
 - The registration of the rendezvous server is signed: a mutation of a valid one fails the signature check unless it
   falls in the part before the signature and the signature is valid by chance. Unsigned parts (the cookie challenge,
   the probe port, the field parsing) are reached; what comes after a valid signature is reached by libFuzzer only if it
