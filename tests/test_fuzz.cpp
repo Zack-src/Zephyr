@@ -333,7 +333,7 @@ ZTEST(fuzz_the_services_keep_answering_while_they_receive_garbage) {
     LanDiscoveryConfig lan_config;
     lan_config.bind_address = "127.0.0.1";
     lan_config.port = 0;
-    lan_config.destinations = {Endpoint::parse("127.0.0.1:9").value()};
+    lan_config.destinations.assign(1, Endpoint::parse("127.0.0.1:9").value());  // (assign: GCC 13 flags the initializer list at -O2)
     LanDiscovery lan(fuzz::fixed_identity(0).public_key(), 7000, lan_config);
     ZCHECK(rendezvous.start(0, "127.0.0.1"));
     ZCHECK(relay.start(0, "127.0.0.1"));
