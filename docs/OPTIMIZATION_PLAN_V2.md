@@ -858,3 +858,12 @@ Every run delivered all 4,000 messages. The differences are within the run-to-ru
 the larger limit is not better at the worst point. The receiver already sends an ack before the oldest range would be
 dropped (`record_received`), which is why the limit does not lose information. **Conclusion: keep 16.** Not measured:
 paths with much longer round trips than 5 ms, where more gaps are outstanding at once.
+
+## Reusing the batch buffer (tried, not kept)
+
+Idea: keep the 90 KB batch buffer with the peer after a send instead of returning it to the pool and taking it back at
+the next send (two lock round trips). Measured with an `Inline` unreliable 40 B send loop to a local server (15 runs of
+20,000 sends, interleaved old/new, release build): median 2.40 µs per send for both, runs within 2.24-2.60 µs. A pool
+round trip is tens of nanoseconds against a `sendmsg` of about 2 µs, so the gain is under the noise (below 2 %). The change
+needed a release of the buffer in `housekeeping()` to keep quiet peers from holding 90 KB each, so it was reverted. It may
+matter on a machine where the pool mutex is contended; measure there first.
