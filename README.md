@@ -118,11 +118,10 @@ Fiabilité UDP :
 
 ### Extras (en-têtes seuls)
 
-`#include <zephyr/extras/...>`, sans dépendance au reste de la bibliothèque sauf `rpc.hpp` et `coro.hpp` qui s'appuient sur `Node` :
+`#include <zephyr/extras/...>`, `rpc.hpp` et `coro.hpp` s'appuient sur `Node` ; la synchronisation d'horloge est dans `Node::sync_clock` :
 
 - `delta.hpp` : compression par delta de snapshots contre une base acquittée (`SnapshotEncoder`, `SnapshotDecoder`).
 - `interpolation.hpp` : `SnapshotBuffer<T>` pour interpoler et extrapoler des états, `nlerp` et `slerp` pour les quaternions.
-- `clock_sync.hpp` : synchronisation d'horloge entre pairs à la NTP (`ClockSync`).
 - `rpc.hpp` : requête/réponse avec identifiants et délais (`Rpc`).
 - `coro.hpp` : `co_await inbox.receive()`, `co_await connector.connect(...)` et `Task<T>` (C++20).
 
@@ -134,6 +133,22 @@ zephyr_chat --port 9001 --name bob --connect 127.0.0.1:9000     # --udp pour UDP
 
 zephyr_filetransfer recv 9100 ./reçus
 zephyr_filetransfer send 127.0.0.1:9100 gros_fichier.bin [--compress]
+```
+
+## Sanitizers et fuzzing
+
+Tout se lance en local, sur la loopback. Les tests ne parlent jamais à une autre machine.
+
+```
+# ASan + UBSan (build séparé dans build/make/asan)
+make tests BUILD=asan CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1" \
+    CFLAGS="-fsanitize=address,undefined -g -O1" SYSLIBS="-pthread -fsanitize=address,undefined"
+build/make/asan/bin/zephyr_tests
+
+# TSan : même commande avec thread, BUILD=tsan, et setarch -R pour désactiver la randomisation des adresses
+# Fuzzing : les tests le font à chaque build ; un tirage plus long :
+ZEPHYR_FUZZ_ITERATIONS=250000 ZEPHYR_FUZZ_SEED=11 build/make/release/bin/zephyr_tests fuzz_every
+# libFuzzer (clang) : cmake -DZEPHYR_BUILD_FUZZERS=ON, voir docs/FUZZING.md
 ```
 
 ## Benchmark
