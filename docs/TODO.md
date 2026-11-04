@@ -28,7 +28,11 @@ fonctionnalités F1 à F10 de la feuille de route.
 | CI Linux (Makefile, CMake g++ et clang, ASan + UBSan, TSan en `continue-on-error`, libFuzzer, bindings) | `.github/workflows/ci.yml` |
 | Fuzzing des parseurs (en-tête, corps de trames, handshake, rendez-vous, relais, STUN, invitation, endpoint) | `fuzz/`, `tests/test_fuzz.cpp`, `docs/FUZZING.md` |
 | Test du compteur de canal 16 bits qui boucle | `reliable_order_survives_the_16_bit_channel_counter_wrap` |
-| Compteurs de messages 32 bits : `unordered_done` ordonné modulo 2^32 | `WrapLess` dans `src/node_impl.hpp` (sans test dédié, voir « À corriger ») |
+| Compteurs de messages 32 bits : `unordered_done` ordonné modulo 2^32 | `WrapLess` dans `src/node_impl.hpp`, test `message_counters_order_around_the_32_bit_wrap` |
+| Fuzzing après déchiffrement (pair brut qui scelle des trames hostiles) | `tests/test_hardening.cpp` ; la cible libFuzzer reste à écrire |
+| I1 : coût du handshake étape par étape | `zephyr_bench --filter micro`, `OPTIMIZATION_PLAN_V2.md` |
+| Limite de 16 plages d'ack : mesurée, on la garde | `OPTIMIZATION_PLAN_V2.md`, « ACK range limit » |
+| Sanitizers et fuzzing dans le README, `PERFORMANCE_PLAN.md` renvoie vers V2 | `README.md` |
 | A8 : rekeying, limite d'intégrité | `tests/test_rekey.cpp` (reste : rattrapage d'époque, plus bas) |
 | E4 Linux (minuterie fine, timerfd), K6 TCP, C1 file de transfert, D2 | `OPTIMIZATION_PLAN_V2.md` |
 | Trame `ToEnd` et correctif des messages de 1351 à 1358 o | `OPTIMIZATION_PLAN_V2.md` |
@@ -50,16 +54,8 @@ fonctionnalités F1 à F10 de la feuille de route.
 
 | Tâche | Difficulté | Modèle |
 |---|---|---|
-| `extras/clock_sync.hpp` fait double emploi avec `Node::sync_clock` : le supprimer, ou le garder comme calcul pur et le dire dans le README | S | Haiku 5.5 |
-| Test dédié du bouclage 32 bits des compteurs de messages (il faut une aide de test pour démarrer les compteurs près de 2^32) | S | Sonnet 5.5 |
-| `TEST_REEL.md` : l'exemple de sortie dit « protocol 2 », le protocole est à 6 | S | Haiku 5.5 |
-| `PERFORMANCE_PLAN.md` : ajouter en tête une note « remplacé par V2 » (il dit « Status: applied ») | S | Haiku 5.5 |
-| README : section sanitizers et fuzzing (commandes de la CI : `make BUILD=asan CXXFLAGS=… SYSLIBS=…`, `-DZEPHYR_BUILD_FUZZERS=ON`) ; le Makefile n'a pas de variable `SANITIZE` | S | Haiku 5.5 |
-| CI : le workflow n'a jamais tourné sur GitHub ; macOS jamais essayé ; le job TSan est tolérant car un test d'acks est sensible au ralentissement | S | Haiku 5.5 |
-| Fuzzing : le traitement d'un paquet après déchiffrement n'est pas couvert (`FUZZING.md`) | M | Sonnet 5.5 |
+| CI : le job ASan compilait `test_fuzz.cpp` en erreur avec g++ 13 (corrigé, 235/235 en local). Le workflow n'a jamais tourné sur GitHub ; macOS jamais essayé ; le job TSan est tolérant car un test d'acks est sensible au ralentissement | S | Haiku 5.5 |
 | `zephyr_compare` n'est pas dans le dépôt (`bench/compare/` est ignoré par `.gitignore`) : le versionner ou abandonner `COMPARISON.md` | S | Haiku 5.5 |
-| I1 : instrumenter le handshake (tours, signatures, vérifications) | S | Haiku 5.5 |
-| Limite de 16 plages d'ack : le test de rafale a été ajusté (commit 4f1efd6), mais rien n'a été mesuré sous forte perte et réordonnancement avec le `conditioner` | S | Sonnet 5.5 |
 | A8 reste : un récepteur UDP qui perd une époque entière ne peut pas rattraper. Dériver quelques époques à l'avance sans ouvrir la porte aux paquets forgés | M | Opus 5.5 (design), puis Sonnet 5.5 (code) |
 | D4 reste : décompression, acks, réassemblage et retransmissions encore sous `mutex_` | L | Opus 5.5 |
 
