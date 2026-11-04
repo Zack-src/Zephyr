@@ -387,6 +387,46 @@ IoResult send_to(Socket& socket, const Byte* data, std::size_t size, const Endpo
     return classify(static_cast<std::ptrdiff_t>(n), false);
 }
 
+IoResult send_many(Socket& socket, const DatagramRef* datagrams, std::size_t count, const Endpoint& to) {
+    std::size_t sent = 0;
+#if defined(__linux__)
+    Native address;
+    if (!to_native(to, socket.ipv6(), address)) return {IoStatus::Failed, 0};
+    constexpr std::size_t kMax = 64;
+    bool reported = false;
+    std::array<iovec, kMax> vectors;
+    std::array<mmsghdr, kMax> messages;
+    while (sent < count) {
+        const std::size_t batch = std::min(count - sent, kMax);
+        for (std::size_t i = 0; i < batch; ++i) {
+            vectors[i] = {const_cast<Byte*>(datagrams[sent + i].data), datagrams[sent + i].size};
+            messages[i] = {};
+            messages[i].msg_hdr.msg_name = address.get();
+            messages[i].msg_hdr.msg_namelen = address.length;
+            messages[i].msg_hdr.msg_iov = &vectors[i];
+            messages[i].msg_hdr.msg_iovlen = 1;
+        }
+        const int n = ::sendmmsg(socket.get(), messages.data(), static_cast<unsigned>(batch), MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<std::size_t>(n);
+            continue;  // fewer than asked: try the rest, the next call reports why it stopped
+        }
+        if (n < 0 && is_connection_reset(last_error()) && !reported) {
+            reported = true;  // an ICMP error about an earlier datagram, consumed by this call: send again
+            continue;
+        }
+        return {is_would_block(last_error()) ? IoStatus::WouldBlock : IoStatus::Failed, sent};
+    }
+    return {IoStatus::Ok, sent};
+#else
+    for (; sent < count; ++sent) {
+        const auto r = send_to(socket, datagrams[sent].data, datagrams[sent].size, to);
+        if (r.status != IoStatus::Ok) return {r.status, sent};
+    }
+    return {IoStatus::Ok, sent};
+#endif
+}
+
 IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t size, std::size_t segment,
                                const Endpoint& to) {
     if (size <= segment) return send_to(socket, data, size, to);

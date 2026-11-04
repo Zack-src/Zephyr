@@ -17,6 +17,7 @@
 #endif
 
 #include "node_impl.hpp"
+#include "platform/net.hpp"
 #include "test.hpp"
 #include "zephyr/core/endian.hpp"
 #include "zephyr/crypto/cipher.hpp"
@@ -302,4 +303,63 @@ ZTEST(reliable_messages_survive_refused_sends) {
     for (int i = 0; i < count; ++i) ZCHECK(link.client.send_to(link.peer, message, SendFlags::Reliable));
     ZCHECK(ztest::wait_until([&] { return link.received.load() == count; }, 30s));
     ZCHECK(link.client.stats().send_refused > 0);
+}
+
+// --- sendmmsg ---------------------------------------------------------------------------------------------------------
+
+ZTEST(send_many_delivers_datagrams_of_different_sizes_in_order) {
+    auto receiver = net::open_udp();
+    auto sender = net::open_udp();
+    ZCHECK(receiver && sender);
+    Endpoint local;
+    local.address = {127, 0, 0, 1};
+    ZCHECK(net::bind(receiver.value(), local));
+    local.port = net::local_port(receiver.value()).value();
+
+    constexpr std::size_t count = 100;  // more than one sendmmsg call holds
+    std::vector<std::vector<Byte>> packets;
+    std::vector<net::DatagramRef> refs;
+    for (std::size_t i = 0; i < count; ++i) {
+        packets.emplace_back(10 + (i * 37) % 900, static_cast<Byte>(i));
+    }
+    for (const auto& p : packets) refs.push_back({p.data(), p.size()});
+    const auto sent = net::send_many(sender.value(), refs.data(), refs.size(), local);
+    ZCHECK(sent.status == net::IoStatus::Ok);
+    ZCHECK_EQ(sent.bytes, count);
+
+    std::vector<Byte> buffer(2048);
+    for (std::size_t i = 0; i < count; ++i) {
+        Endpoint from;
+        net::IoResult got;
+        ZCHECK(ztest::wait_until([&] {
+            got = net::recv_from(receiver.value(), buffer.data(), buffer.size(), from);
+            return got.status == net::IoStatus::Ok;
+        }, 5s));
+        ZCHECK_EQ(got.bytes, packets[i].size());
+        ZCHECK_EQ(buffer[0], packets[i][0]);
+    }
+}
+
+ZTEST(a_batch_of_packets_of_different_sizes_goes_out_in_fewer_system_calls) {
+    if (!net::kHasSendMany) return;
+    BackpressureLink link;
+    ZCHECK(link.open());
+    const auto before = link.client.stats();
+    // Growing sizes, each too large to share a packet with the next: no two neighbours form a segmentation run
+    // (equal sizes, then at most one shorter), so without sendmmsg every packet is a call of its own.
+    constexpr int rounds = 5;
+    constexpr int per_round = 8;
+    for (int r = 0; r < rounds; ++r) {
+        for (int k = 0; k < per_round; ++k) {
+            const std::vector<Byte> message(750 + 50 * static_cast<std::size_t>(k), 1);
+            ZCHECK(link.client.send_to(link.peer, message, SendFlags::None | SendFlags::Deferred));
+        }
+        link.client.flush();
+    }
+    ZCHECK(ztest::wait_until([&] { return link.received.load() == rounds * per_round; }));
+    const auto after = link.client.stats();
+    const auto datagrams = after.datagrams_sent - before.datagrams_sent;
+    const auto calls = after.send_calls - before.send_calls;
+    ZCHECK(datagrams >= rounds * per_round);
+    ZCHECK(calls * 2 <= datagrams);  // 8 packets of one flush leave in about one call
 }

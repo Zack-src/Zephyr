@@ -867,3 +867,16 @@ the next send (two lock round trips). Measured with an `Inline` unreliable 40 B 
 round trip is tens of nanoseconds against a `sendmsg` of about 2 µs, so the gain is under the noise (below 2 %). The change
 needed a release of the buffer in `housekeeping()` to keep quiet peers from holding 90 KB each, so it was reverted. It may
 matter on a machine where the pool mutex is contended; measure there first.
+
+## sendmmsg for packets of different sizes
+
+A batch goes out as runs: equal-size packets (then at most one shorter) in one segmentation-offload call, and every other
+packet in a call of its own. On Linux the packets that are not part of an offload run now leave together in one
+`sendmmsg` (`net::send_many`, up to 64 datagrams per call; elsewhere it sends them one by one). `account()` and
+`transmit()` use the same plan (`plan_calls`), so `NodeStats::send_calls` counts the real calls.
+
+Measured on loopback with a flush of 8 packets of growing sizes (750-1,100 B), 15 runs of 200 flushes, old and new
+interleaved: system calls 24,004 → 3,004 for 24,004 datagrams; time per flush median 106 µs → 103 µs (runs 100-108 µs
+both). Loopback delivers each datagram inside the `sendmsg` call, so the saved entry costs are a small part of it: the
+gain shows on the call count, much less on the clock. It should matter more with a real NIC or with mitigations that
+make a system call expensive. Test: `a_batch_of_packets_of_different_sizes_goes_out_in_fewer_system_calls`.

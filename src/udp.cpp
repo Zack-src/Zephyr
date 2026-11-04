@@ -943,6 +943,39 @@ std::size_t run_end(const OutBatch& batch, std::size_t first, std::size_t last) 
     return end;
 }
 
+// The system calls a chunk of a batch turns into, in order. A run of equal-size packets is one segmentation-offload
+// call when the system has it. Every other packet is a call of its own, except that where sendmmsg exists the
+// neighbouring ones (packets of different sizes) go out together in one call. account() counts the calls and transmit()
+// makes them from the same plan.
+struct SendCall {
+    std::size_t begin;
+    std::size_t end;
+    bool offload;  // one segmented send of [begin, end); otherwise [begin, end) are separate datagrams
+};
+
+template <class Visit>
+void plan_calls(const OutBatch& batch, std::size_t first, std::size_t last, bool offload, Visit&& visit) {
+    std::size_t pending = first;  // start of the datagrams waiting to be sent together
+    const auto flush = [&](std::size_t end) {
+        if (end <= pending) return;
+        if (net::kHasSendMany) {
+            visit(SendCall{pending, end, false});
+        } else {
+            for (std::size_t i = pending; i < end; ++i) visit(SendCall{i, i + 1, false});
+        }
+    };
+    for (std::size_t run = first; run < last;) {
+        const std::size_t end = run_end(batch, run, last);
+        if (end - run > 1 && offload) {
+            flush(run);
+            visit(SendCall{run, end, true});
+            pending = end;
+        }
+        run = end;
+    }
+    flush(last);
+}
+
 }  // namespace
 
 // Statistics and simulated loss are settled under the lock, so transmit() touches nothing shared.
@@ -959,16 +992,10 @@ void NodeImpl::account(OutBatch& batch) {
     const bool offload = segmented_.offload_available();
     for (std::size_t first = 0; first < batch.count; first += kPipelineChunk) {
         const std::size_t last = std::min(batch.count, first + kPipelineChunk);
-        for (std::size_t run = first; run < last;) {
-            const std::size_t end = run_end(batch, run, last);
-            if (end - run > 1 && offload) {
-                bump(stats_.offloaded_batches);
-                bump(stats_.send_calls);
-            } else {
-                bump(stats_.send_calls, end - run);
-            }
-            run = end;
-        }
+        plan_calls(batch, first, last, offload, [&](const SendCall& call) {
+            if (call.offload) bump(stats_.offloaded_batches);
+            bump(stats_.send_calls);
+        });
     }
 }
 
@@ -993,21 +1020,33 @@ void NodeImpl::transmit(OutBatch& batch) {
             }
             continue;
         }
-        for (std::size_t run = first; run < last;) {
-            const std::size_t end = run_end(batch, run, last);
-            const StagedFrame& head = batch.frames[run];
-            const StagedFrame& tail = batch.frames[end - 1];
+        plan_calls(batch, first, last, segmented_.offload_available(), [&](const SendCall& call) {
+            const StagedFrame& head = batch.frames[call.begin];
+            const StagedFrame& tail = batch.frames[call.end - 1];
             net::IoResult sent;
+            std::size_t datagrams = call.end - call.begin;
             if (const double refusal = refusal_.load(std::memory_order_relaxed); refusal > 0.0) {
                 thread_local std::mt19937 dice{std::random_device{}()};
                 if (std::uniform_real_distribution<double>(0.0, 1.0)(dice) < refusal) sent.status = net::IoStatus::WouldBlock;
             }
-            if (sent.status == net::IoStatus::Ok) {
+            if (sent.status == net::IoStatus::WouldBlock) {
+                sent.bytes = 0;
+            } else if (call.offload) {
                 sent = segmented_.send(udp_, base + head.offset, tail.offset + tail.size - head.offset, head.size, batch.to);
+                sent.bytes = sent.status == net::IoStatus::Ok ? datagrams : 0;
+            } else if (datagrams == 1) {
+                sent = net::send_to(udp_, base + head.offset, head.size, batch.to);
+                sent.bytes = sent.status == net::IoStatus::Ok ? 1 : 0;
+            } else {
+                std::array<net::DatagramRef, kPipelineChunk> refs;
+                for (std::size_t i = 0; i < datagrams; ++i) {
+                    const StagedFrame& frame = batch.frames[call.begin + i];
+                    refs[i] = {base + frame.offset, frame.size};
+                }
+                sent = net::send_many(udp_, refs.data(), datagrams, batch.to);
             }
-            if (sent.status == net::IoStatus::WouldBlock) note_refused(batch.peer, batch.to, end - run);
-            run = end;
-        }
+            if (sent.status == net::IoStatus::WouldBlock) note_refused(batch.peer, batch.to, datagrams - sent.bytes);
+        });
     }
 }
 

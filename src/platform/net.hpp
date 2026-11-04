@@ -113,6 +113,24 @@ IoResult sendv(Socket& socket, std::span<const BufferView> parts);
 IoResult recv_from(Socket& socket, Byte* data, std::size_t size, Endpoint& from);
 IoResult send_to(Socket& socket, const Byte* data, std::size_t size, const Endpoint& to);
 
+// One datagram of a send_many() call.
+struct DatagramRef {
+    const Byte* data;
+    std::size_t size;
+};
+
+// Linux has sendmmsg: several datagrams, possibly of different sizes, in one system call. Elsewhere send_many sends
+// them one by one, which is what the caller would have done.
+#if defined(__linux__)
+inline constexpr bool kHasSendMany = true;
+#else
+inline constexpr bool kHasSendMany = false;
+#endif
+
+// Sends the datagrams in order to one destination. The result's `bytes` is the number of datagrams sent (not bytes):
+// all of them with status Ok, or the ones that left before the socket refused (status WouldBlock) or failed.
+IoResult send_many(Socket& socket, const DatagramRef* datagrams, std::size_t count, const Endpoint& to);
+
 // Safe to share between threads sending on the same socket.
 class SegmentedSender {
 public:
