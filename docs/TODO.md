@@ -29,6 +29,10 @@ fonctionnalités F1 à F10 de la feuille de route.
 | Fuzzing des parseurs (en-tête, corps de trames, handshake, rendez-vous, relais, STUN, invitation, endpoint) | `fuzz/`, `tests/test_fuzz.cpp`, `docs/FUZZING.md` |
 | Test du compteur de canal 16 bits qui boucle | `reliable_order_survives_the_16_bit_channel_counter_wrap` |
 | Compteurs de messages 32 bits : `unordered_done` ordonné modulo 2^32 | `WrapLess` dans `src/node_impl.hpp`, test `message_counters_order_around_the_32_bit_wrap` |
+| Contre-pression : `send_refused` (nœud et pair) et `on_error(WouldBlock)` regroupé, `set_send_refusal_simulation` pour tester | `tests/test_hardening.cpp`, `OPTIMIZATION_PLAN_V2.md` F4 |
+| `sendmmsg` pour les paquets hors série segmentée (appels système 8× moins nombreux, gain d'horloge ~3 % sur loopback) | `net::send_many`, `plan_calls` dans `src/udp.cpp` |
+| A5 : chemin AES-GCM des petits messages (32 B : 67 → 51 ns), sans copie du contexte | `src/crypto/aes_gcm.cpp` |
+| Réutiliser le tampon de lot UDP : essayé, gain sous le bruit (< 2 %), abandonné | `OPTIMIZATION_PLAN_V2.md` |
 | Fuzzing après déchiffrement (pair brut qui scelle des trames hostiles) | `tests/test_hardening.cpp` ; la cible libFuzzer reste à écrire |
 | I1 : coût du handshake étape par étape | `zephyr_bench --filter micro`, `OPTIMIZATION_PLAN_V2.md` |
 | Limite de 16 plages d'ack : mesurée, on la garde | `OPTIMIZATION_PLAN_V2.md`, « ACK range limit » |
@@ -67,21 +71,18 @@ fonctionnalités F1 à F10 de la feuille de route.
 | Profiler (`perf`) udp fiable à 60 FPS, TCP bulk, gain de `Deferred` | M | Sonnet 5.5 |
 | Relancer la comparaison `--repeat 3` et mettre à jour `COMPARISON.md` (dépend de la ligne `zephyr_compare` ci-dessus) | M | Sonnet 5.5 |
 
-## Optimisations (Linux), toutes encore à faire
+## Optimisations (Linux), à faire
 
-Vérifié par recherche dans `src/` et `include/` : ni `seal_batch`, ni VAES/AVX-512, ni `acquire_buffer`, ni `recvmmsg`,
-`UDP_GRO` ou `sendmmsg`, ni `end_frame`, ni AEGIS n'existent.
+Vérifié par recherche dans `src/` et `include/` : ni VAES/AVX-512, ni `acquire_buffer`, ni `recvmmsg` ou `UDP_GRO`, ni
+`end_frame`, ni AEGIS n'existent.
 
 | Tâche | Difficulté | Modèle | Gain attendu |
 |---|---|---|---|
-| Réutiliser le tampon de lot UDP (coût fixe d'un aller-retour) | S | Sonnet 5.5 | Petit |
-| A5 : `seal_batch()` / `open_batch()` | S-M | Sonnet 5.5 | 32 B : ~50 → ~20 ns |
 | A7 : chemin VAES / AVX-512, vérifié contre les vecteurs OpenSSL | M | Sonnet 5.5 | Bulk et 1 400 B |
 | K6 pour UDP : chiffrer depuis le tampon utilisateur | M | Sonnet 5.5 | Quelques % |
 | H1 : `Node::acquire_buffer()` | M | Sonnet 5.5 | Coût d'envoi |
 | H3 : vues directes dans le tampon de réception (mode callback) | M-L | Sonnet 5.5 | Copies évitées |
 | G2 : `recvmmsg` + `UDP_GRO`, avec repli (la mesure G0 a jugé le gain faible) | M | Sonnet 5.5 | Faible |
-| `sendmmsg` pour les lots de paquets de tailles différentes | S-M | Sonnet 5.5 | Linux seulement |
 | Packer les floods `Inline` (`end_frame()` ou paquet ouvert fenêtre pleine) | M | Sonnet 5.5 | Floods inline |
 | Coût du réveil `eventfd` sur un envoi `Queued` : réveil plus léger ou `spin_before_sleep` mesuré | M | Sonnet 5.5 | Coût d'envoi |
 | Coût par message du flood `Deferred` fiable 40 B (0,74× de la référence) : `perf` puis correction | M-L | Opus 5.5 | Débit fiable |
@@ -95,7 +96,6 @@ Vérifié par recherche dans `src/` et `include/` : ni `seal_batch`, ni VAES/AVX
 | Tâche | Difficulté | Modèle | Remarque |
 |---|---|---|---|
 | A3 ARM64 : AES matériel | L | Opus 5.5 | Non vérifiable ici |
-| Signaler la contre-pression au lieu de jeter en silence (workstream F4) | S-M | Sonnet 5.5 | Seul `WouldBlock` existe aujourd'hui |
 | I3 : reprise de session (ticket, 0,5 RTT de données) | L | Opus 5.5 | Sécurité |
 
 ## Fonctionnalités (reste)
