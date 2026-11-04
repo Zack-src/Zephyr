@@ -184,7 +184,7 @@ Expected gain: 2–5 µs per 32 KiB frame.
 
 ### I. Faster connection setup
 
-- [ ] **I1. Measure the handshake step by step:** round trips, signatures and verifications.
+- [x] **I1. Measure the handshake step by step:** round trips, signatures and verifications. *Done: `zephyr_bench --filter micro` prints the CPU cost per step (i7-11390H, one core, release): new `Handshake` (ephemeral key pair) 73 µs, `respond` 110 µs (1 X25519, 1 signature), `finish_initiator` 218 µs (1 verification, 1 X25519, 1 signature), `finish_responder` 108 µs (1 verification); 581 µs for both sides. A verification costs about 105 µs, a signature about 35 µs. On the wire: init, response, finish, done, so the initiator can send data after 1 round trip plus its own step and the responder knows the initiator holds the keys after 1.5. Verification is the largest single cost, which is what I2 would attack.*
 - [ ] **I2. Ed25519 verification:** use a faster implementation, or verify on the I/O thread in parallel with the next step.
 - [ ] **I3. Optional: session resumption** from a ticket, with 0.5 RTT of data.
 
@@ -524,7 +524,7 @@ Done: B1, B2, B3, B4 and H2. Not done: B5 (PMTU discovery). The wire changed onc
 
 | Frame | Encoding |
 |---|---|
-| ACK | `0x40`, largest acknowledged (varint), ack delay in µs (varint), extra range count (varint), first range (varint), then per extra range `gap (varint), range (varint)`: QUIC's encoding (RFC 9000, 19.3). At most 16 ranges. |
+| ACK | `0x40`, largest acknowledged (varint), ack delay in µs (varint), extra range count (varint), first range (varint), then per extra range `gap (varint), range (varint)`: QUIC's encoding (RFC 9000, 19.3). At most 16 ranges (measured: raising the limit to 64 changes nothing, see "ACK range limit" below). |
 | MESSAGE | `0x80 \| flags`, channel (u8), `[id u32]`, `[index u16, count u16, offset u32]`, `[length (varint)]`, payload. Flags: `Reliable 0x01`, `Unordered 0x02` (reliable only), `Sequenced 0x04` (unreliable only), `Compressed 0x08`, `Fragment 0x10`, `ToEnd 0x20`: no length field, the payload runs to the end of the packet (like a QUIC STREAM frame without LEN). The sender uses `ToEnd` only for a message that fills a packet of its own and would not fit with its length field (1,359–1,360 B reliable, up to 1,364 B unreliable): without it these were fragmented into two packets, and the 42-object messages of the scene benchmark (1,360 B, which fitted one datagram in protocol 4) took two packets each. The id is present when the message is reliable, sequenced or a fragment: the channel counter of a reliable message (ordered and unordered counters are separate, 32 bits on the wire), the message number of an unreliable one. Index, count (1 to 128) and byte offset are present for a fragment; pieces may have any size, and the piece of index count − 1 ends the message. |
 
 Varints are QUIC's (1, 2, 4 or 8 bytes, the two high bits give the length); fixed integers are little endian. A compressed message is `original size (u32)` then the LZ4 data, as before. On UDP the header flags only summarize the packet: `kReliable` when it carries reliable frames (it is ack-eliciting), `kAckIncluded` when it carries an ACK frame; the header channel is 0. `Ping`, `Close` and `HandshakeDone` packets have an empty body, TCP frames are unchanged (one message per `Data` frame, `kCompressed` only). A packet with a malformed frame is dropped whole, before any frame is used or its number acknowledged. Protocol 4 peers are refused by the header check. Constants: packets of at most 1,400 B (1,366 B of frames), a full fragment piece of 1,350 B.
@@ -840,3 +840,21 @@ For rows where the leader is ENet, which does not encrypt, a tie within measurem
 | Scene, 100 objects, p50 | 41 µs or less |
 | Unreliable, 5% loss, p99 | 90 µs or less |
 | Connection | 912 µs or less |
+
+## ACK range limit
+
+Question: does the limit of 16 ranges per ACK frame hurt a reliable transfer under loss and reordering? Measured on loopback
+with `udp_loss_simulation` and the network conditioner on both nodes (3 ms latency, 1 ms jitter, 4 ms reorder delay),
+4,000 reliable messages of 1,000 B, once with `kMaxAckRanges` 16 (as shipped) and once rebuilt with 64:
+
+| Loss | Reorder | Limit 16: time, retransmissions | Limit 64: time, retransmissions |
+|---|---|---|---|
+| 5 % | 10 % | 7.73 s, 21 | 7.59 s, 27 |
+| 10 % | 30 % | 11.24 s, 31 | 11.19 s, 22 |
+| 20 % | 30 % | 14.91 s, 147 | 14.66 s, 138 |
+| 30 % | 50 % | 25.47 s, 469 | 28.54 s, 530 |
+
+Every run delivered all 4,000 messages. The differences are within the run-to-run noise (single runs, shared machine), and
+the larger limit is not better at the worst point. The receiver already sends an ack before the oldest range would be
+dropped (`record_received`), which is why the limit does not lose information. **Conclusion: keep 16.** Not measured:
+paths with much longer round trips than 5 ms, where more gaps are outstanding at once.
