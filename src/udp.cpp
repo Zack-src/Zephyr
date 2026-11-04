@@ -997,10 +997,37 @@ void NodeImpl::transmit(OutBatch& batch) {
             const std::size_t end = run_end(batch, run, last);
             const StagedFrame& head = batch.frames[run];
             const StagedFrame& tail = batch.frames[end - 1];
-            segmented_.send(udp_, base + head.offset, tail.offset + tail.size - head.offset, head.size, batch.to);
+            net::IoResult sent;
+            if (const double refusal = refusal_.load(std::memory_order_relaxed); refusal > 0.0) {
+                thread_local std::mt19937 dice{std::random_device{}()};
+                if (std::uniform_real_distribution<double>(0.0, 1.0)(dice) < refusal) sent.status = net::IoStatus::WouldBlock;
+            }
+            if (sent.status == net::IoStatus::Ok) {
+                sent = segmented_.send(udp_, base + head.offset, tail.offset + tail.size - head.offset, head.size, batch.to);
+            }
+            if (sent.status == net::IoStatus::WouldBlock) note_refused(batch.peer, batch.to, end - run);
             run = end;
         }
     }
+}
+
+// The socket's send buffer was full: these datagrams were not sent. Counted for the node and the peer, and reported
+// to the application as Error::WouldBlock through on_error, at most once per kRefusalReportInterval, so a flood does
+// not become a flood of events.
+void NodeImpl::note_refused(const std::shared_ptr<Peer>& peer, const Endpoint& to, std::size_t datagrams) {
+    bump(stats_.send_refused, datagrams);
+    if (peer) peer->refused.fetch_add(datagrams, std::memory_order_relaxed);
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    std::int64_t last = last_refusal_report_ns_.load(std::memory_order_relaxed);
+    constexpr std::int64_t interval = std::chrono::duration_cast<std::chrono::nanoseconds>(kRefusalReportInterval).count();
+    if (now - last < interval || !last_refusal_report_ns_.compare_exchange_strong(last, now)) return;
+    Event event;
+    event.kind = Event::Kind::Failed;
+    event.peer = peer ? PeerHandle{peer->id} : PeerHandle{};
+    event.error = Error::WouldBlock;
+    event.endpoint = to;
+    emit(std::move(event));
+    if (!on_loop_thread()) wake();  // the loop delivers events: do not leave this one until the next timer
 }
 
 // --- Sending messages -----------------------------------------------------------------------------------------------

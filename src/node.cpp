@@ -109,6 +109,7 @@ Result<PeerClock> Node::peer_clock(PeerHandle peer) const { return impl_->peer_c
 NodeStats Node::stats() const { return impl_->stats(); }
 
 void Node::set_udp_loss_simulation(double probability) { impl_->set_udp_loss_simulation(probability); }
+void Node::set_send_refusal_simulation(double probability) { impl_->set_send_refusal_simulation(probability); }
 void Node::set_network_conditions(const NetworkConditions& conditions) { impl_->set_network_conditions(conditions); }
 Result<bool> Node::test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout) {
     return impl_->test_hairpin(own_public, timeout);
@@ -147,6 +148,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.mtu_probes = get(mtu_probes);
     out.path_challenges = get(path_challenges);
     out.congestion_events = get(congestion_events);
+    out.send_refused = get(send_refused);
     return out;
 }
 
@@ -1275,6 +1277,7 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     out.delivery_rate = static_cast<std::uint64_t>(rel.delivery_rate);
     out.congestion_events = rel.cc.events();
     out.path_mtu = peer->mtu.load(std::memory_order_relaxed);
+    out.send_refused = peer->refused.load(std::memory_order_relaxed);
     return out;
 }
 

@@ -227,3 +227,79 @@ ZTEST(a_session_peer_that_seals_hostile_frames_cannot_hurt_the_node) {
     ZCHECK(ztest::wait_until([&] { return got.load() == 1; }));
 }
 #endif
+
+// --- Backpressure -----------------------------------------------------------------------------------------------------
+
+namespace {
+
+struct BackpressureLink {
+    BackpressureLink() {
+        server.on_message([this](PeerHandle, std::span<const Byte>, MessageInfo) { ++received; });
+        client.on_error([this](const Endpoint&, Error error) {
+            if (error == Error::WouldBlock) ++reports;
+        });
+    }
+    bool open() {
+        if (!server.start() || !client.start()) return false;
+        Endpoint to;
+        to.address = {127, 0, 0, 1};
+        to.port = server.port();
+        ConnectOptions options;
+        options.transport = Transport::Udp;
+        const auto handle = client.connect(to, options);
+        if (!handle) return false;
+        peer = handle.value();
+        return ztest::wait_until([&] { return client.peer_identity(peer).has_value() && server.peers().size() == 1; });
+    }
+    Node server;
+    Node client;
+    PeerHandle peer;
+    std::atomic<int> received{0};
+    std::atomic<int> reports{0};
+};
+
+}  // namespace
+
+ZTEST(refused_sends_are_counted_and_reported_once_per_burst) {
+    BackpressureLink link;
+    ZCHECK(link.open());
+    link.client.set_send_refusal_simulation(0.5);
+
+    constexpr int count = 400;
+    const std::vector<Byte> message(100, 9);
+    for (int i = 0; i < count; ++i) {
+        ZCHECK(link.client.send_to(link.peer, message, SendFlags::None));  // the caller is not told per message
+        std::this_thread::sleep_for(500us);
+    }
+    link.client.set_send_refusal_simulation(0.0);
+    std::this_thread::sleep_for(200ms);
+
+    const auto node = link.client.stats();
+    const auto peer = link.client.peer_stats(link.peer);
+    ZCHECK(peer);
+    ZCHECK(node.send_refused > 100 && node.send_refused < 300);
+    ZCHECK_EQ(peer->send_refused, node.send_refused);
+    // What did not reach the server is what the socket refused (a few refused datagrams may be acks or keepalives).
+    ZCHECK(link.received.load() < count);
+    ZCHECK(static_cast<std::uint64_t>(link.received.load()) + node.send_refused >= static_cast<std::uint64_t>(count));
+    // Reported, but far less often than refused: at most once per 250 ms over a run of about 0.3 s.
+    ZCHECK(link.reports.load() >= 1);
+    ZCHECK(link.reports.load() <= 4);
+
+    // Once the pressure is gone nothing is refused any more.
+    const auto before = link.client.stats().send_refused;
+    for (int i = 0; i < 50; ++i) ZCHECK(link.client.send_to(link.peer, message, SendFlags::None));
+    std::this_thread::sleep_for(50ms);
+    ZCHECK_EQ(link.client.stats().send_refused, before);
+}
+
+ZTEST(reliable_messages_survive_refused_sends) {
+    BackpressureLink link;
+    ZCHECK(link.open());
+    link.client.set_send_refusal_simulation(0.3);
+    constexpr int count = 200;
+    const std::vector<Byte> message(300, 5);
+    for (int i = 0; i < count; ++i) ZCHECK(link.client.send_to(link.peer, message, SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return link.received.load() == count; }, 30s));
+    ZCHECK(link.client.stats().send_refused > 0);
+}

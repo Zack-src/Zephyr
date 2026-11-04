@@ -51,6 +51,8 @@ inline constexpr std::size_t kFullPiece =
 inline constexpr std::size_t kMinHeadPiece = 256;
 // Packets a sender batches before a send call; also bounds the size of a message: kMaxFragments full pieces.
 inline constexpr std::size_t kMaxFragments = 64;
+// At most one on_error(WouldBlock) report per this interval when the socket refuses datagrams.
+inline constexpr std::chrono::milliseconds kRefusalReportInterval{250};
 // Ack-eliciting packets in flight for new data: the congestion window (up to Congestion::kMaxWindow), or this fixed
 // number when congestion control is off. Retransmissions and probes may go up to kSentRing - 1; new data keeps
 // kRetransmitRoom slots of the ring free for them.
@@ -361,6 +363,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
     std::optional<PathProbe> path_probe;
     // Path MTU discovery (B5): the datagram size this session sends, and the search for a larger one.
     std::atomic<std::uint32_t> mtu{static_cast<std::uint32_t>(kBaseDatagram)};
+    std::atomic<std::uint64_t> refused{0};  // datagrams the socket refused (send buffer full)
     struct MtuSearch {
         bool active = false;
         std::uint32_t low = 0;      // the largest size that went through
@@ -477,6 +480,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> mtu_probes{0};
     std::atomic<std::uint64_t> path_challenges{0};
     std::atomic<std::uint64_t> congestion_events{0};
+    std::atomic<std::uint64_t> send_refused{0};
 
     NodeStats load() const noexcept;
 };
@@ -571,6 +575,7 @@ public:
     Result<PeerHandle> connect_via_relay(const Endpoint& relay, const PublicKey& peer_key, const ConnectOptions& options);
     bool is_relayed(PeerHandle handle) const;
     void set_udp_loss_simulation(double probability) { loss_.store(probability, std::memory_order_relaxed); }
+    void set_send_refusal_simulation(double probability) { refusal_.store(probability, std::memory_order_relaxed); }
     void set_network_conditions(const NetworkConditions& conditions) { conditioner_.set(conditions); }
     Result<bool> test_hairpin(const Endpoint& own_public, std::chrono::milliseconds timeout);
     std::vector<Endpoint> local_endpoints() const;
@@ -679,6 +684,7 @@ private:
 
     void execute(Outbox& box);
     void transmit(OutBatch& batch);
+    void note_refused(const std::shared_ptr<Peer>& peer, const Endpoint& to, std::size_t datagrams);
     void account(OutBatch& batch);
 
     void start_handshake(Peer& peer);
@@ -841,6 +847,8 @@ private:
     std::optional<HairpinPending> hairpin_;
     Conditioner conditioner_;
     std::atomic<double> loss_{0.0};
+    std::atomic<double> refusal_{0.0};                  // simulated socket refusals (Node::set_send_refusal_simulation)
+    std::atomic<std::int64_t> last_refusal_report_ns_{0};
 
     LaneScheduler::Table lane_table_{};  // under mutex_
     AtomicStats stats_;

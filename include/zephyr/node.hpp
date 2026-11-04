@@ -201,6 +201,10 @@ struct NodeStats {
     std::uint64_t nat_keepalives = 0;  // STUN requests sent to keep the NAT mapping alive before a session
     // Times the UDP congestion window was cut after losses (at most one per round trip and peer).
     std::uint64_t congestion_events = 0;
+    // Datagrams the operating system refused because the socket's send buffer was full (EAGAIN/ENOBUFS). They are
+    // not sent: an unreliable message in them is lost, a reliable one is repaired by retransmission. Each burst of
+    // refusals also reaches on_error as Error::WouldBlock (at most one report per 250 ms), see Node::on_error.
+    std::uint64_t send_refused = 0;
 };
 
 // What a peer's reliable UDP path looks like right now (roadmap F3). Meant for adapting quality (frame rate, bitrate)
@@ -216,6 +220,7 @@ struct PeerStats {
     std::uint64_t delivery_rate = 0;            // bytes per second acknowledged recently (0 while idle or unmeasured)
     std::uint64_t congestion_events = 0;
     std::uint32_t path_mtu = 0;                 // datagram size in use (bytes), see NodeConfig::mtu_discovery
+    std::uint64_t send_refused = 0;             // datagrams to this peer the socket refused (send buffer full)
 };
 
 struct ConnectOptions {
@@ -326,6 +331,9 @@ public:
     // Test tools: change the simulated loss (0 to 1) and the network conditioner while the node runs. They apply to
     // the datagrams sent from then on.
     void set_udp_loss_simulation(double probability);
+    // Makes the node treat this share of its UDP sends (0 to 1) as refused by a full socket buffer, to test how an
+    // application reacts to backpressure: the datagram is not sent and counts in send_refused, as a real refusal would.
+    void set_send_refusal_simulation(double probability);
     void set_network_conditions(const NetworkConditions& conditions);
 
     // Hairpin NAT test: sends a datagram from this node's socket to `own_public` (the address a STUN server reported
