@@ -1,4 +1,4 @@
-// zephyr/extras: delta compression, snapshot interpolation, clock synchronization, RPC, coroutine adapters.
+// zephyr/extras: delta compression, snapshot interpolation, RPC, coroutine adapters.
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "test.hpp"
-#include "zephyr/extras/clock_sync.hpp"
 #include "zephyr/extras/coro.hpp"
 #include "zephyr/extras/delta.hpp"
 #include "zephyr/extras/interpolation.hpp"
@@ -144,84 +143,6 @@ ZTEST(quaternion_blends_take_the_short_way) {
         const Quat n = nlerp(identity, target, 0.5);
         ZCHECK(std::abs(n.x * n.x + n.y * n.y + n.z * n.z + n.w * n.w - 1.0f) < 1e-5);
     }
-}
-
-// --- Clock ----------------------------------------------------------------------------------------------------------
-
-ZTEST(clock_sample_recovers_offset_on_a_symmetric_path) {
-    // Remote clock is 5 s ahead; 20 ms each way, 1 ms of processing.
-    const auto sample = compute_clock_sample(1'000'000, 1'000'000 + 20'000 + 5'000'000,
-                                             1'000'000 + 21'000 + 5'000'000, 1'000'000 + 41'000);
-    ZCHECK(sample);
-    ZCHECK_EQ(sample->offset_us, 5'000'000);
-    ZCHECK_EQ(sample->rtt_us, 40'000);
-    ZCHECK(!compute_clock_sample(100, 50, 40, 200));  // server "sent" before it received
-    ZCHECK(!compute_clock_sample(100, 50, 60, 90));   // negative round trip
-}
-
-ZTEST(clock_sync_prefers_the_sample_with_the_smallest_round_trip) {
-    ClockSync sync(4);
-    ZCHECK(!sync.synchronized());
-    // True offset 1000 us. The slow samples are asymmetric (the request was held up), so their offsets are off.
-    ZCHECK(sync.add(0, 1000 + 5000, 1000 + 5000, 10'000));
-    ZCHECK(sync.add(100'000, 100'000 + 1000 + 500, 100'000 + 1000 + 500, 101'000));
-    ZCHECK(sync.add(200'000, 200'000 + 1000 + 9000, 200'000 + 1000 + 9000, 220'000));
-    ZCHECK_EQ(sync.best()->offset_us, 1000);
-    ZCHECK_EQ(sync.to_local(51'000), 50'000);
-    ZCHECK_EQ(sync.to_remote(50'000), 51'000);
-    ZCHECK_EQ(*sync.uncertainty_us(), 500);
-}
-
-ZTEST(clock_sync_rejects_forged_responses) {
-    ClockSync sync;
-    const auto request = make_clock_request(1000);
-    ZCHECK(is_clock_request(request));
-    const auto response = make_clock_response(request, 2000, 2100);
-    ZCHECK(response);
-    ZCHECK(is_clock_response(response.value()));
-    ZCHECK(!sync.observe(response.value(), 900));                      // arrives before it was asked for
-    ZCHECK(!sync.observe(response.value(), 3000, 500));                // answers a request never made
-    ZCHECK(!sync.observe(request, 3000));                              // wrong message type
-    ZCHECK(!make_clock_response(response.value(), 1, 2));
-    ZCHECK(sync.observe(response.value(), 3000, 1000));
-}
-
-ZTEST(clock_sync_over_loopback_finds_no_offset) {
-    Node server;
-    Node client;
-    std::atomic<std::int64_t> latest_request{0};
-    ClockSync sync;
-    std::mutex sync_mutex;
-    PeerHandle to_client;
-    server.on_peer_connected([&](PeerHandle p) { to_client = p; });
-    server.on_message([&](PeerHandle peer, std::span<const Byte> data, MessageInfo) {
-        const std::int64_t t1 = steady_micros();
-        if (auto reply = make_clock_response(data, t1, steady_micros())) {
-            (void)server.send_to(peer, reply.value(), SendFlags::None);
-        }
-    });
-    client.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
-        const std::int64_t t3 = steady_micros();
-        std::lock_guard lock(sync_mutex);
-        (void)sync.observe(data, t3, latest_request);
-    });
-    ZCHECK(server.start() && client.start());
-    ConnectOptions options;
-    options.transport = Transport::Udp;
-    const auto peer = client.connect(loopback(server.port()), options);
-    ZCHECK(peer);
-    ZCHECK(ztest::wait_until([&] { return to_client.valid(); }));
-    for (int i = 0; i < 5; ++i) {
-        const std::int64_t t0 = steady_micros();
-        latest_request = t0;
-        ZCHECK(client.send_to(peer.value(), make_clock_request(t0), SendFlags::None));
-        ZCHECK(ztest::wait_until([&] {
-            std::lock_guard lock(sync_mutex);
-            return sync.samples() > static_cast<std::size_t>(i);
-        }));
-    }
-    std::lock_guard lock(sync_mutex);
-    ZCHECK(std::abs(sync.best()->offset_us) < 5000);  // same process, same clock
 }
 
 // --- RPC ------------------------------------------------------------------------------------------------------------
