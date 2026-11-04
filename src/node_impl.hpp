@@ -218,12 +218,18 @@ struct Assembly {
     bool tiled() const noexcept;
 };
 
+// Orders 32-bit counters around the wrap: a is before b when b - a, read as signed, is positive. Valid while the
+// counters in one container are less than 2^31 apart (kMaxReceiveAhead keeps them far closer).
+struct WrapLess {
+    bool operator()(std::uint32_t a, std::uint32_t b) const noexcept { return static_cast<std::int32_t>(a - b) < 0; }
+};
+
 struct ChannelRx {
     std::uint32_t next = 0;
     std::map<std::uint32_t, Assembly> ordered;
     // Unordered messages: every counter below floor was delivered, done holds those delivered above it.
     std::uint32_t unordered_floor = 0;
-    std::set<std::uint32_t> unordered_done;
+    std::set<std::uint32_t, WrapLess> unordered_done;
     std::map<std::uint32_t, Assembly> unordered;
 };
 
