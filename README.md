@@ -116,6 +116,16 @@ Fiabilité UDP :
 - Acks différés (250 µs ou tous les 16 paquets), immédiats en cas de trou ou de doublon mais regroupés : un seul ack par lot de datagrammes reçus (ou avant de livrer des messages), et joints aux données quand c'est possible.
 - Les minuteries de la boucle suivent la prochaine échéance réelle, en O(1) par pair (fenêtre en anneau, pas de parcours des paquets en vol). Un envoi fiable depuis un thread applicatif avance le réveil de la boucle si elle dort plus longtemps (timerfd sous Linux, réveil ordinaire ailleurs). Les timers ont une précision de la microseconde sous Linux (`ppoll`, marge du timer du thread réseau réduite à 1 µs) et de la milliseconde sous Windows (`WSAPoll`), où la lib passe la résolution du timer à 1 ms pendant qu'elle tourne (`high_resolution_timers`).
 
+### Extras (en-têtes seuls)
+
+`#include <zephyr/extras/...>`, sans dépendance au reste de la bibliothèque sauf `rpc.hpp` et `coro.hpp` qui s'appuient sur `Node` :
+
+- `delta.hpp` : compression par delta de snapshots contre une base acquittée (`SnapshotEncoder`, `SnapshotDecoder`).
+- `interpolation.hpp` : `SnapshotBuffer<T>` pour interpoler et extrapoler des états, `nlerp` et `slerp` pour les quaternions.
+- `clock_sync.hpp` : synchronisation d'horloge entre pairs à la NTP (`ClockSync`).
+- `rpc.hpp` : requête/réponse avec identifiants et délais (`Rpc`).
+- `coro.hpp` : `co_await inbox.receive()`, `co_await connector.connect(...)` et `Task<T>` (C++20).
+
 ## Exemples
 
 ```
