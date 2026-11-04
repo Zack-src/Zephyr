@@ -73,7 +73,7 @@ LIB_C_SOURCES := \
     third_party/monocypher/monocypher.c \
     third_party/lz4/lz4.c
 
-TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp tests/test_congestion.cpp tests/test_rendezvous.cpp tests/test_conditioner.cpp tests/test_lanes.cpp tests/test_relay.cpp tests/test_stun_server.cpp tests/test_ipv6.cpp tests/test_migration.cpp tests/test_lan_discovery.cpp tests/test_invitation.cpp tests/test_path_probe.cpp tests/test_relay_move.cpp tests/test_mtu.cpp tests/test_fuzz.cpp
+TEST_SOURCES    := tests/main.cpp tests/test_core.cpp tests/test_node.cpp tests/test_scenario.cpp tests/test_features.cpp tests/test_rekey.cpp tests/test_congestion.cpp tests/test_rendezvous.cpp tests/test_conditioner.cpp tests/test_lanes.cpp tests/test_relay.cpp tests/test_stun_server.cpp tests/test_ipv6.cpp tests/test_migration.cpp tests/test_lan_discovery.cpp tests/test_invitation.cpp tests/test_path_probe.cpp tests/test_relay_move.cpp tests/test_mtu.cpp tests/test_fuzz.cpp tests/test_extras.cpp
 EXAMPLE_CHAT    := examples/chat.cpp
 EXAMPLE_FILE    := examples/file_transfer.cpp
 BENCH_SOURCES   := bench/zephyr_bench.cpp
