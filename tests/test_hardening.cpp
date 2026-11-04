@@ -1,5 +1,6 @@
 // Hardening tests that stay on loopback: counters that wrap at 2^32, and the handling of packets after decryption
 // (what an authenticated but hostile peer can send).
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #endif
 
 #include "node_impl.hpp"
+#include "crypto/aes_gcm.hpp"
 #include "platform/net.hpp"
 #include "test.hpp"
 #include "zephyr/core/endian.hpp"
@@ -362,4 +364,159 @@ ZTEST(a_batch_of_packets_of_different_sizes_goes_out_in_fewer_system_calls) {
     const auto calls = after.send_calls - before.send_calls;
     ZCHECK(datagrams >= rounds * per_round);
     ZCHECK(calls * 2 <= datagrams);  // 8 packets of one flush leave in about one call
+}
+
+// --- AES-GCM small-message path -----------------------------------------------------------------------------------------
+
+namespace {
+
+struct SmallGcmVector {
+    std::size_t aad;
+    std::size_t size;
+    const char* tag;
+    const char* cipher;  // the whole cipher text up to 48 bytes, else its first 16 bytes
+};
+
+// Generated with Python's `cryptography` AESGCM: key i*3+1, nonce A0.., aad 40.., plain i*7+3 (all mod 256).
+constexpr SmallGcmVector kSmallGcm[] = {
+    {0, 0, "a7125b93f40f0ce5e2bcb1f40e922352", ""},
+    {0, 1, "0ff9d4c9fba7af7a0b3157354c53c84e", "d1"},
+    {0, 15, "6c3f903a5643f18b7d4f08dc6ec78d9a", "d1ef5b6ef2d594b4e70f20b6302413"},
+    {0, 16, "e0a0da3d9b6d0daf7b245fbb1ba66e08", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {0, 17, "db5e2a9540f3969c9fdc3eeef69c9711", "d1ef5b6ef2d594b4e70f20b6302413d840"},
+    {0, 31, "008ba37c9e6d04e208f323cfc303edc0", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b"},
+    {0, 32, "8ea605ee08cef1e7c81c6fecfa9e1867", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e"},
+    {0, 33, "54f53c21d76b6a755045c8f84ea556e7", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9f"},
+    {0, 47, "20db9c9ffd338239c100b5f00d9c2363", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e741473"},
+    {0, 48, "6bba8eb13291d1a4ee3f09e41c03a226", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e74147348"},
+    {0, 49, "1679fce150b603d159ba319670f52fb2", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {0, 64, "594f18b5f6c854d231cf53ca4b585d2b", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {1, 0, "38c840e7303c0005769e7cdd05332f5d", ""},
+    {1, 1, "4e7153e140ac698d9607e24914a65f74", "d1"},
+    {1, 15, "2db71712ed48377ce079bda036321aa0", "d1ef5b6ef2d594b4e70f20b6302413"},
+    {1, 16, "a1285d152066cb58e612eac74353f932", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {1, 17, "72b517a2801ff8cc3462a647a916f44a", "d1ef5b6ef2d594b4e70f20b6302413d840"},
+    {1, 31, "a9609e4b5e816ab2a34dbb669c898e9b", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b"},
+    {1, 32, "274d38d9c8229fb763a2f745a5147b3c", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e"},
+    {1, 33, "3207672a74a9b9fd8aac8ef0cf81ce2c", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9f"},
+    {1, 47, "4629c7945ef151b11be9f3f88cb8bba8", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e741473"},
+    {1, 48, "0d48d5ba9153022c34d64fec9d273aed", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e74147348"},
+    {1, 49, "d6178abf7f705f3e58c3e3c72abe7be3", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {1, 64, "99216eebd90e083d30b6819b1113097a", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {16, 0, "d23926e89192c70f4fc0521e521dcd5e", ""},
+    {16, 1, "86b3cd088c270744ccd5a7ec47e4eddd", "d1"},
+    {16, 15, "e57589fb21c359b5baabf8056570a809", "d1ef5b6ef2d594b4e70f20b6302413"},
+    {16, 16, "69eac3fceceda591bcc0af6210114b9b", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {16, 17, "515ff3b5403541f5508b54f70cdc3e5c", "d1ef5b6ef2d594b4e70f20b6302413d840"},
+    {16, 31, "8a8a7a5c9eabd38bc7a449d63943448d", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b"},
+    {16, 32, "04a7dcce0808268e074b05f500deb12a", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e"},
+    {16, 33, "b5c4888bc8b03d4a7e3d58026b88c14f", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9f"},
+    {16, 47, "c1ea2835e2e8d506ef78250a28b1b4cb", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e741473"},
+    {16, 48, "8a8b3a1b2d4a869bc047991e392e358e", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e74147348"},
+    {16, 49, "095c34e061c876425eae59515847b993", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {16, 64, "466ad0b4c7b6214136db3b0d63eacb0a", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {18, 0, "3ee5c740586ee4ea736cc26c1a987719", ""},
+    {18, 1, "f63b24c17a67caabe394ad1a0f7d61cc", "d1"},
+    {18, 15, "95fd6032d783945a95eaf2f32de92418", "d1ef5b6ef2d594b4e70f20b6302413"},
+    {18, 16, "19622a351aad687e9381a5945888c78a", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {18, 17, "3c40b1550be8c049411be8843b6db4f9", "d1ef5b6ef2d594b4e70f20b6302413d840"},
+    {18, 31, "e79538bcd5765237d634f5a50ef2ce28", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b"},
+    {18, 32, "69b89e2e43d5a73216dbb986376f3b8f", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e"},
+    {18, 33, "411b87a3e2ba650a93e008d054e04e0c", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9f"},
+    {18, 47, "3535271dc8e28d4602a575d817d93b88", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e741473"},
+    {18, 48, "7e5435330740dedb2d9ac9cc0646bacd", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e74147348"},
+    {18, 49, "3a7bb1a60c63c1f33dc7ae6b394c0d4b", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {18, 64, "754d55f2aa1d96f055b2cc3702e17fd2", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {32, 0, "a52523ebeb3c7a7013b52e0927d262ad", ""},
+    {32, 1, "8adb64868beeedc2ac1000c9e40d6fc9", "d1"},
+    {32, 15, "e91d2075260ab333da6e5f20c6992a1d", "d1ef5b6ef2d594b4e70f20b6302413"},
+    {32, 16, "65826a72eb244f17dc050847b3f8c98f", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {32, 17, "23c78a33cd0bbdf9cb59f2bbe0d3b7a8", "d1ef5b6ef2d594b4e70f20b6302413d840"},
+    {32, 31, "f81203da13952f875c76ef9ad54ccd79", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b"},
+    {32, 32, "763fa5488536da829c99a3b9ecd138de", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e"},
+    {32, 33, "e650a39f062043723179d175fab88e43", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9f"},
+    {32, 47, "927e03212c78ab3ea03cac7db981fbc7", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e741473"},
+    {32, 48, "d91f110fe3daf8a38f031069a81e7a82", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e74147348"},
+    {32, 49, "04405eee56accbede72d2ec12dc7aa8d", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {32, 64, "4b76babaf0d29cee8f584c9d166ad814", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {33, 0, "2e3cdd7abd071d40398fcc16b1aad523", ""},
+    {33, 1, "ab1790bb0fba781eae38f501b7846fae", "d1"},
+    {33, 15, "c8d1d448a25e26efd846aae895102a7a", "d1ef5b6ef2d594b4e70f20b6302413"},
+    {33, 16, "444e9e4f6f70dacbde2dfd8fe071c9e8", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {33, 17, "48de36ef2e493f6ea2a0723d2bd9c6bd", "d1ef5b6ef2d594b4e70f20b6302413d840"},
+    {33, 31, "930bbf06f0d7ad10358f6f1c1e46bc6c", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b"},
+    {33, 32, "1d26199466745815f560233f27db49cb", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e"},
+    {33, 33, "cf7cc8c83c39c188fb6eb3004b36dc88", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9f"},
+    {33, 47, "bb526876166129c46a2bce08080fa90c", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e741473"},
+    {33, 48, "f0337a58d9c37a594514721c19902849", "d1ef5b6ef2d594b4e70f20b6302413d840534d6faf493aea5ffdf0494a0e1b9e9fa633127964ac8219602d9e74147348"},
+    {33, 49, "709c1b0cdacdf0ccc737578b0edc936b", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+    {33, 64, "3faaff587cb3a7cfaf4235d73571e1f2", "d1ef5b6ef2d594b4e70f20b6302413d8"},
+};
+
+std::string hex_of(const Byte* data, std::size_t size) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (std::size_t i = 0; i < size; ++i) {
+        out.push_back(digits[data[i] >> 4]);
+        out.push_back(digits[data[i] & 15]);
+    }
+    return out;
+}
+
+}  // namespace
+
+// Messages of up to 48 bytes with up to 32 bytes of associated data take a path of their own (four AES blocks at
+// once, grouped GHASH); everything around those limits must give the same answers as the general path and as OpenSSL.
+ZTEST(aes_gcm_small_message_path_matches_reference_vectors_at_every_boundary) {
+    if (!aes_gcm::available()) return;
+    alignas(16) std::array<Byte, aes_gcm::kContextSize> context{};
+    std::array<Byte, 32> key{};
+    for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<Byte>(i * 3 + 1);
+    aes_gcm::init(context.data(), key.data());
+    std::array<Byte, aes_gcm::kNonceSize> nonce{};
+    for (std::size_t i = 0; i < nonce.size(); ++i) nonce[i] = static_cast<Byte>(0xA0 + i);
+
+    for (const SmallGcmVector& v : kSmallGcm) {
+        std::vector<Byte> aad(v.aad);
+        for (std::size_t i = 0; i < aad.size(); ++i) aad[i] = static_cast<Byte>(0x40 + i);
+        std::vector<Byte> plain(v.size);
+        for (std::size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<Byte>(i * 7 + 3);
+
+        std::vector<Byte> cipher(plain.size());
+        std::array<Byte, 16> tag{};
+        aes_gcm::seal(context.data(), nonce.data(), aad.data(), aad.size(), plain.data(), plain.size(), cipher.data(),
+                      tag.data());
+        ZCHECK_EQ(hex_of(tag.data(), tag.size()), std::string(v.tag));
+        const std::size_t shown = std::min<std::size_t>(cipher.size(), v.size <= 48 ? 48 : 16);
+        ZCHECK_EQ(hex_of(cipher.data(), shown), std::string(v.cipher).substr(0, shown * 2));
+
+        std::vector<Byte> opened(plain.size());
+        ZCHECK(aes_gcm::open(context.data(), nonce.data(), aad.data(), aad.size(), cipher.data(), cipher.size(),
+                             tag.data(), opened.data()));
+        ZCHECK(opened == plain);
+
+        // In place, and a damaged tag or cipher text writes nothing.
+        std::vector<Byte> in_place = cipher;
+        ZCHECK(aes_gcm::open(context.data(), nonce.data(), aad.data(), aad.size(), in_place.data(), in_place.size(),
+                             tag.data(), in_place.data()));
+        ZCHECK(in_place == plain);
+        auto bad_tag = tag;
+        bad_tag[3] ^= 1;
+        std::vector<Byte> untouched(plain.size(), 0xEE);
+        ZCHECK(!aes_gcm::open(context.data(), nonce.data(), aad.data(), aad.size(), cipher.data(), cipher.size(),
+                              bad_tag.data(), untouched.data()));
+        ZCHECK(std::all_of(untouched.begin(), untouched.end(), [](Byte b) { return b == 0xEE; }));
+        if (!cipher.empty()) {
+            auto bad_cipher = cipher;
+            bad_cipher[cipher.size() - 1] ^= 0x80;
+            ZCHECK(!aes_gcm::open(context.data(), nonce.data(), aad.data(), aad.size(), bad_cipher.data(),
+                                  bad_cipher.size(), tag.data(), untouched.data()));
+        }
+        if (!aad.empty()) {
+            auto bad_aad = aad;
+            bad_aad[0] ^= 1;
+            ZCHECK(!aes_gcm::open(context.data(), nonce.data(), bad_aad.data(), bad_aad.size(), cipher.data(),
+                                  cipher.size(), tag.data(), untouched.data()));
+        }
+    }
 }
