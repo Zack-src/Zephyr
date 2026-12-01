@@ -115,7 +115,6 @@ Tests à écrire :
 |---|---|---|---|
 | F9 : TOFU (épinglage au premier contact) | Aucun code trouvé. Les jetons signés et la révocation existent. | M | Opus |
 | Flux et transfert de fichiers avec reprise et contrôle de flux | Il n'existe que l'exemple `file_transfer.cpp`. À découper en étapes. | L | Sonnet |
-| `zephyr/extras` : quantification (position, quaternion « smallest three ») | Fonctions pures. | S | Haiku |
 | Passerelle WebRTC / WebTransport | Pour atteindre les navigateurs. | L | Opus |
 | Delta-compression des positions (envoyer ce qui a changé, avec un instantané périodique) | Réduit les octets, pas la latence. | M | Sonnet |
 
@@ -170,6 +169,7 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | Migration de connexion, `probe_path`, avis de déplacement via le relais | `tests/test_migration.cpp`, `tests/test_path_probe.cpp` |
 | Découverte LAN par diffusion | `include/zephyr/lan_discovery.hpp`, `tests/test_lan_discovery.cpp` |
 | `zephyr/extras` : delta, interpolation, RPC, coroutines | `include/zephyr/extras/`, `tests/test_extras.cpp` |
+| `zephyr/extras` : quantification (scalaires, positions, quaternions « smallest three »), empaquetage bit à bit | `include/zephyr/extras/quantize.hpp`, `tests/test_extras.cpp` |
 | Hole punching manuel, perforation avec adresse locale, NAT keepalive | `probe/punch.hpp`, `tests/test_node.cpp` |
 | Événements de pipeline : piles de trames, paquets multi-trames, empaquetage | `tests/test_core.cpp`, `tests/test_features.cpp` |
 | Envois en file vers le thread réseau (`Queued`, `Auto`) | `tests/test_features.cpp` |

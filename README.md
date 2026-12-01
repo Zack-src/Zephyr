@@ -122,6 +122,7 @@ Fiabilité UDP :
 
 - `delta.hpp` : compression par delta de snapshots contre une base acquittée (`SnapshotEncoder`, `SnapshotDecoder`).
 - `interpolation.hpp` : `SnapshotBuffer<T>` pour interpoler et extrapoler des états, `nlerp` et `slerp` pour les quaternions.
+- `quantize.hpp` : quantification sur un nombre de bits choisi (`quantize`, `dequantize`, `bits_for` pour une précision donnée), positions (`quantize_vec3`), quaternions « smallest three » (`quantize_quat`, 2 + 3 × bits bits, 32 par défaut), et `BitWriter` / `BitReader` pour empaqueter les valeurs bit à bit. Les valeurs hors bornes et NaN sont bornées ; un quaternion forgé se décode toujours en rotation unitaire.
 - `rpc.hpp` : requête/réponse avec identifiants et délais (`Rpc`).
 - `coro.hpp` : `co_await inbox.receive()`, `co_await connector.connect(...)` et `Task<T>` (C++20).
 

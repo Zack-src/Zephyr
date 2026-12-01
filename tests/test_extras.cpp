@@ -11,6 +11,7 @@
 #include "zephyr/extras/coro.hpp"
 #include "zephyr/extras/delta.hpp"
 #include "zephyr/extras/interpolation.hpp"
+#include "zephyr/extras/quantize.hpp"
 #include "zephyr/extras/rpc.hpp"
 #include "zephyr/zephyr.hpp"
 
@@ -143,6 +144,118 @@ ZTEST(quaternion_blends_take_the_short_way) {
         const Quat n = nlerp(identity, target, 0.5);
         ZCHECK(std::abs(n.x * n.x + n.y * n.y + n.z * n.z + n.w * n.w - 1.0f) < 1e-5);
     }
+}
+
+// --- Quantization ---------------------------------------------------------------------------------------------------
+
+ZTEST(quantize_stays_within_half_a_step_and_clamps) {
+    for (unsigned bits : {1u, 8u, 12u, 16u, 24u, 32u}) {
+        const double error = quantization_error(-100.0, 100.0, bits);
+        std::mt19937 rng(bits);
+        std::uniform_real_distribution<double> value(-100.0, 100.0);
+        for (int i = 0; i < 2000; ++i) {
+            const double v = value(rng);
+            const double back = dequantize(quantize(v, -100.0, 100.0, bits), -100.0, 100.0, bits);
+            ZCHECK(std::abs(back - v) <= error * (1 + 1e-9));
+        }
+        const std::uint32_t top = bits == 32 ? 0xffffffffu : (1u << bits) - 1;
+        ZCHECK_EQ(quantize(-100.0, -100.0, 100.0, bits), 0u);
+        ZCHECK_EQ(quantize(100.0, -100.0, 100.0, bits), top);
+        ZCHECK_EQ(quantize(-1e30, -100.0, 100.0, bits), 0u);
+        ZCHECK_EQ(quantize(1e30, -100.0, 100.0, bits), top);
+        ZCHECK_EQ(quantize(std::nan(""), -100.0, 100.0, bits), 0u);
+        ZCHECK_EQ(quantize(INFINITY, -100.0, 100.0, bits), top);
+        ZCHECK(dequantize(0xffffffffu, -100.0, 100.0, bits) == 100.0);  // out of range input is clamped
+    }
+}
+
+ZTEST(bits_for_meets_the_requested_precision) {
+    // A 2 km map to the millimetre: 20 bits (error 0.95 mm); 19 bits would give 1.9 mm.
+    const unsigned bits = bits_for(-1000.0, 1000.0, 0.001);
+    ZCHECK(quantization_error(-1000.0, 1000.0, bits) <= 0.001);
+    ZCHECK(quantization_error(-1000.0, 1000.0, bits - 1) > 0.001);
+    ZCHECK_EQ(bits_for(0.0, 1.0, 1.0), 1u);
+    ZCHECK_EQ(bits_for(0.0, 1.0, 0.0), 32u);
+
+    const Bounds3 world{{-512, 0, -512}, {512, 64, 512}};
+    const Vec3 p{123.456f, 7.89f, -300.125f};
+    const auto q = quantize_vec3(p, world, 18);
+    const Vec3 back = dequantize_vec3(q, world, 18);
+    ZCHECK(std::abs(back.x - p.x) <= quantization_error(-512, 512, 18) + 1e-4);
+    ZCHECK(std::abs(back.y - p.y) <= quantization_error(0, 64, 18) + 1e-4);
+    ZCHECK(std::abs(back.z - p.z) <= quantization_error(-512, 512, 18) + 1e-4);
+}
+
+ZTEST(smallest_three_round_trips_rotations) {
+    std::mt19937 rng(11);
+    std::normal_distribution<double> gauss;
+    double worst10 = 0;
+    for (int i = 0; i < 20000; ++i) {
+        // Uniform random rotation: a normalized 4D Gaussian.
+        double c[4];
+        double length = 0;
+        for (double& v : c) {
+            v = gauss(rng);
+            length += v * v;
+        }
+        length = std::sqrt(length);
+        const Quat q{static_cast<float>(c[0] / length), static_cast<float>(c[1] / length),
+                     static_cast<float>(c[2] / length), static_cast<float>(c[3] / length)};
+        const std::uint64_t packed = quantize_quat(q);
+        ZCHECK(packed < (std::uint64_t{1} << 32));
+        const Quat back = dequantize_quat(packed);
+        ZCHECK(std::abs(back.x * back.x + back.y * back.y + back.z * back.z + back.w * back.w - 1.0f) < 1e-5);
+        worst10 = std::max(worst10, quat_angle(q, back));
+        ZCHECK(quat_angle(q, dequantize_quat(quantize_quat(q, 16), 16)) < 0.003 * 3.14159265 / 180);
+    }
+    ZCHECK(worst10 < 0.13 * 3.14159265 / 180);  // 0.12 degree at worst with 32 bits
+
+    // Signs: q and -q give the same packet; degenerate input gives the identity.
+    const Quat q{0.1f, -0.7f, 0.1f, 0.7f};
+    const Quat negated{-q.x, -q.y, -q.z, -q.w};
+    ZCHECK_EQ(quantize_quat(q), quantize_quat(negated));
+    const Quat identity = dequantize_quat(quantize_quat(Quat{0, 0, 0, 0}));
+    ZCHECK(quat_angle(identity, Quat{}) < 0.13 * 3.14159265 / 180);
+    ZCHECK(quat_angle(dequantize_quat(quantize_quat(Quat{NAN, 0, 0, 1})), Quat{}) < 0.13 * 3.14159265 / 180);
+
+    // Any 64-bit pattern decodes to a unit quaternion (forged input).
+    for (int i = 0; i < 5000; ++i) {
+        const std::uint64_t forged = (static_cast<std::uint64_t>(rng()) << 32) | rng();
+        for (unsigned bits : {2u, 10u, 20u}) {
+            const Quat r = dequantize_quat(forged, bits);
+            ZCHECK(std::abs(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w - 1.0f) < 1e-5);
+        }
+    }
+}
+
+ZTEST(bit_writer_and_reader_agree_and_refuse_to_overrun) {
+    BitWriter writer;
+    writer.write(5, 3);
+    writer.write_bool(true);
+    writer.write(0xabcdef, 24);
+    writer.write(0x123456789abcdef0ull, 64);
+    writer.write(0xff, 2);  // high bits ignored
+    ZCHECK_EQ(writer.bit_count(), static_cast<std::size_t>(3 + 1 + 24 + 64 + 2));
+    ZCHECK_EQ(writer.bytes().size(), static_cast<std::size_t>(12));
+    const auto bytes = writer.take();
+
+    BitReader reader(bytes);
+    ZCHECK_EQ(*reader.read(3), 5u);
+    ZCHECK(*reader.read_bool());
+    ZCHECK_EQ(*reader.read(24), 0xabcdefu);
+    ZCHECK_EQ(*reader.read(64), 0x123456789abcdef0ull);
+    ZCHECK_EQ(*reader.read(2), 3u);
+    ZCHECK_EQ(reader.remaining(), static_cast<std::size_t>(2));  // padding of the last byte
+    ZCHECK(!reader.read(3));
+    ZCHECK(reader.read(2));
+    ZCHECK(!reader.read_bool());
+
+    // A position and a rotation in one buffer: 3 x 18 + 32 = 86 bits, 11 bytes.
+    const Bounds3 world{{-512, 0, -512}, {512, 64, 512}};
+    BitWriter packet;
+    for (std::uint32_t q : quantize_vec3({1, 2, 3}, world, 18)) packet.write(q, 18);
+    packet.write(quantize_quat(Quat{0, 0, 0, 1}), 32);
+    ZCHECK_EQ(packet.bytes().size(), static_cast<std::size_t>(11));
 }
 
 // --- RPC ------------------------------------------------------------------------------------------------------------
