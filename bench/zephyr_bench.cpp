@@ -22,6 +22,7 @@
 #include "zephyr/crypto/cipher.hpp"
 #include "zephyr/crypto/handshake.hpp"
 #include "zephyr/pipeline/header.hpp"
+#include "zephyr/relay.hpp"
 #include "zephyr/zephyr.hpp"
 
 #ifdef _WIN32
@@ -706,6 +707,148 @@ void bench_throughput() {
     }
 }
 
+// --- Relay cost: the same measurements, direct and through a RelayService on loopback --------------------------------
+
+// The server node listens on the relay, the client connects through it. The relay only forwards ciphertext, so the
+// difference with a direct link is one extra hop through the relay's thread and socket, the 37 byte relay header and
+// the fixed 1400 byte datagrams of relayed sessions (no MTU discovery).
+std::unique_ptr<Link> open_relayed_link(const Endpoint& relay) {
+    auto link = std::make_unique<Link>(NodeConfig{});
+    std::atomic<bool> client_ready{false};
+    link->client.on_peer_connected([&](PeerHandle) { client_ready = true; });
+    link->server.on_peer_connected([&](PeerHandle peer) { link->to_client_id = peer.id.value; });
+    const auto fail = [](const char* step, Error error) -> std::unique_ptr<Link> {
+        std::cout << "  relayed link setup failed at " << step << ": " << to_string(error) << "\n";
+        return nullptr;
+    };
+    if (const auto r = link->server.start(); !r) return fail("server start", r.error());
+    if (const auto r = link->client.start(); !r) return fail("client start", r.error());
+    if (const auto r = link->server.relay_listen(relay); !r) return fail("relay_listen", r.error());
+    const auto handle = link->client.connect_via_relay(relay, link->server.public_key());
+    if (!handle) return fail("connect_via_relay", handle.error());
+    link->to_server = handle.value();
+    const auto deadline = Clock::now() + 10s;
+    while ((!client_ready || link->to_client_id == 0) && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    link->client.on_peer_connected(nullptr);
+    link->server.on_peer_connected(nullptr);
+    if (!client_ready || link->to_client_id == 0) return fail("handshake", Error::Timeout);
+    return link;
+}
+
+struct FloodResult {
+    double msgs_per_s = 0;
+    double mib_per_s = 0;
+    double loss = 0;
+};
+
+FloodResult flood(Link& link, SendFlags flags, const std::vector<Byte>& payload, Clock::duration duration) {
+    std::atomic<std::uint64_t> received{0};
+    std::atomic<std::uint64_t> last_arrival{0};
+    link.server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) {
+        received.fetch_add(1, std::memory_order_relaxed);
+        last_arrival.store(now_ns(), std::memory_order_relaxed);
+    });
+    std::uint64_t sent = 0;
+    const auto started = Clock::now();
+    const std::uint64_t started_ns = now_ns();
+    while (Clock::now() - started < duration) {
+        const auto r = link.client.send_to(link.to_server, payload, flags);
+        if (r) {
+            ++sent;
+        } else if (r.error() == Error::WouldBlock) {
+            std::this_thread::yield();
+        } else {
+            break;
+        }
+    }
+    std::uint64_t seen = received.load();
+    auto quiet_since = Clock::now();
+    while (Clock::now() - quiet_since < 300ms && received.load() < sent) {
+        std::this_thread::sleep_for(5ms);
+        if (received.load() != seen) {
+            seen = received.load();
+            quiet_since = Clock::now();
+        }
+    }
+    link.server.on_message(nullptr);
+    FloodResult result;
+    const double seconds = std::max(1e-9, static_cast<double>(last_arrival.load() - started_ns) / 1e9);
+    const double delivered = static_cast<double>(received.load());
+    result.msgs_per_s = delivered / seconds;
+    result.mib_per_s = delivered * static_cast<double>(payload.size()) / (1024.0 * 1024.0) / seconds;
+    result.loss = sent ? 100.0 * (1.0 - delivered / static_cast<double>(sent)) : 0.0;
+    return result;
+}
+
+void bench_relay() {
+    if (!selected("relay")) return;
+    const std::size_t iterations = g_options.quick ? 300 : 2000;
+    const auto duration = g_options.quick ? 300ms : 1000ms;
+    std::cout << "\n== relay: direct UDP session vs the same through a RelayService on loopback ==\n";
+    std::cout << "  relay      = rate limits lifted, to see the cost of the hop itself\n";
+    std::cout << "  relay-cap  = default RelayConfig (5000 datagrams/s per source IP; both nodes share 127.0.0.1)\n";
+
+    RelayConfig open_config;
+    open_config.rate_per_second = 1e9;
+    open_config.burst = 1e9;
+    RelayService open_relay(open_config);
+    RelayService capped_relay;
+    if (!open_relay.start(0, "127.0.0.1") || !capped_relay.start(0, "127.0.0.1")) {
+        std::cout << "  relay start failed\n";
+        return;
+    }
+
+    struct Path {
+        std::string name;
+        std::unique_ptr<Link> link;
+    };
+    std::vector<Path> paths;
+    paths.push_back({"direct", open_link(Transport::Udp)});
+    paths.push_back({"relay", open_relayed_link(loopback(open_relay.port()))});
+    paths.push_back({"relay-cap", open_relayed_link(loopback(capped_relay.port()))});
+
+    const std::vector<Config> rtt_configs = {{"udp", Transport::Udp, SendFlags::None},
+                                             {"udp-rel", Transport::Udp, SendFlags::Reliable}};
+    for (const std::size_t size : {40, 1200}) {
+        for (const Config& config : rtt_configs) {
+            for (Path& path : paths) {
+                if (!path.link || path.name == "relay-cap") continue;  // a round trip at a time stays under the cap
+                const std::string name = path.name + "/rtt/" + config.name + "/" + std::to_string(size);
+                const RttResult result = zephyr_rtt(*path.link, config, size, iterations, true);
+                record_stats("relay", name, result.stats, "us");
+                std::cout << "  " << pad(name, 30) << "p50 " << pad(fixed(result.stats.p50) + " us", 12) << "p99 "
+                          << pad(fixed(result.stats.p99) + " us", 12) << "max "
+                          << pad(fixed(result.stats.max) + " us", 12)
+                          << (result.lost ? "lost " + std::to_string(result.lost) : "") << "\n";
+            }
+        }
+    }
+
+    const std::vector<Config> flood_configs = {{"udp-rel+queued", Transport::Udp, SendFlags::Reliable | SendFlags::Queued},
+                                               {"udp", Transport::Udp, SendFlags::None}};
+    for (const std::size_t size : {40, 1200}) {
+        const auto payload = make_payload(size, PayloadKind::Transforms);
+        for (const Config& config : flood_configs) {
+            for (Path& path : paths) {
+                if (!path.link) continue;
+                const std::string name = path.name + "/flood/" + config.name + "/" + std::to_string(size);
+                const FloodResult result = flood(*path.link, config.flags, payload, duration);
+                record("relay", name, "msgs_per_s", result.msgs_per_s, "msg/s");
+                record("relay", name, "mib_per_s", result.mib_per_s, "MiB/s");
+                record("relay", name, "loss", result.loss, "%");
+                std::cout << "  " << pad(name, 38) << pad(fixed(result.msgs_per_s, 0) + " msg/s", 18)
+                          << pad(fixed(result.mib_per_s, 1) + " MiB/s", 16) << "loss " << fixed(result.loss, 1)
+                          << "%\n";
+            }
+        }
+    }
+    for (Path& path : paths) path.link.reset();
+    const RelayStats stats = open_relay.stats();
+    const RelayStats capped = capped_relay.stats();
+    std::cout << "  relay forwarded " << stats.forwarded << " datagrams; relay-cap forwarded " << capped.forwarded
+              << ", rate limited " << capped.rate_limited << "\n";
+}
+
 constexpr std::size_t kTransformSize = 32;
 constexpr std::size_t kFrameHeaderSize = 8 + 4 + 2 + 2;
 constexpr std::size_t kObjectsPerDatagram = 42;
@@ -1234,7 +1377,7 @@ int compare(const std::string& before_path, const std::string& after_path) {
 
 void usage() {
     std::cout << "usage: zephyr_bench [--quick] [--repeat N] [--csv FILE] [--ccd N|none]\n"
-                 "         [--filter micro|connect|rtt|throughput|recv|repair|peers|scene|scene-loss|scene-duplex]\n"
+                 "         [--filter micro|connect|rtt|throughput|relay|recv|repair|peers|scene|scene-loss|scene-duplex]\n"
                  "       --ccd pins every thread to one CCD (L3 domain), CCD 0 by default\n"
                  "       zephyr_bench --compare BEFORE.csv AFTER.csv\n";
 }
@@ -1281,6 +1424,7 @@ int main(int argc, char** argv) {
         bench_connect();
         bench_rtt();
         bench_throughput();
+        bench_relay();
         bench_recv();
         bench_repair();
         bench_peers();
