@@ -156,6 +156,12 @@ struct Session {
         });
     }
 
+    // The callbacks use the members declared after the nodes: stop the network threads before those are destroyed.
+    ~Session() {
+        client.stop();
+        server.stop();
+    }
+
     static NodeConfig prepare(NodeConfig config) { return config; }
     std::uint16_t start_server(std::uint16_t) {
         if (!server.start()) throw ztest::Failure{"server did not start"};
