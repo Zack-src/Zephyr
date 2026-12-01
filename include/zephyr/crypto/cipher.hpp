@@ -142,12 +142,17 @@ private:
     std::uint64_t next_epoch_at_ = ~std::uint64_t{0};
 };
 
-// Receiving side of a session, used by the network thread only. It holds the current epoch's key, the next one
-// (derived in advance) and, until the replay window has moved past the start of the current epoch, the previous one
-// for late datagrams. The ratchet moves forward only when a packet of the next epoch authenticates, so a forged
-// packet cannot make it skip, and it never moves back.
+// Receiving side of a session, used by the network thread only. It holds the current epoch's key, the keys of the
+// kLookahead epochs after it (derived in advance, when the ratchet moves) and, until the replay window has moved past
+// the start of the current epoch, the previous one for late datagrams. A datagram of any epoch held is checked with
+// that epoch's key, and the ratchet moves forward, by several epochs if need be, only when its tag authenticates: a
+// receiver that lost up to kLookahead - 1 whole epochs in a row catches up (A8). A forged datagram costs one tag check
+// whatever epoch it claims, since nothing is derived on its behalf, cannot make the ratchet move, and it never moves
+// back. Holding future keys costs no secrecy: they follow from the current key anyway.
 class ReceiveKeys {
 public:
+    static constexpr unsigned kLookahead = 3;
+
     void init(const std::array<Byte, 32>& key, CipherSuite suite);
     bool ready() const noexcept { return current().ready(); }
     CipherSuite suite() const noexcept { return current().suite(); }
@@ -164,11 +169,14 @@ public:
     }
 
 private:
-    const CipherState& current() const noexcept { return slots_[epoch_ % 3]; }
+    // Ring of the epochs epoch_ - 1 (while previous_) to epoch_ + kLookahead.
+    static constexpr unsigned kSlots = kLookahead + 2;
+    CipherState& slot(std::uint64_t epoch) noexcept { return slots_[epoch % kSlots]; }
+    const CipherState& current() const noexcept { return slots_[epoch_ % kSlots]; }
     void advance() noexcept;
     void drop_previous() noexcept;
 
-    std::array<CipherState, 3> slots_;
+    std::array<CipherState, kSlots> slots_;
     std::uint64_t epoch_ = 0;
     unsigned shift_ = kRekeyShift;
     bool previous_ = false;

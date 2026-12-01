@@ -403,7 +403,7 @@ ZTEST(receive_keys_keep_the_previous_epoch_only_while_the_window_accepts_it) {
     tx.init(key, CipherSuite::ChaCha20Poly1305);
     rx.init(key, CipherSuite::ChaCha20Poly1305);
     std::vector<Sealed> sealed;
-    for (int i = 0; i < 5 * 512; ++i) sealed.push_back(seal_next(tx));
+    for (int i = 0; i < 10 * 512; ++i) sealed.push_back(seal_next(tx));
 
     ReplayWindow window;
     const auto deliver = [&](std::uint64_t sequence) {
@@ -426,11 +426,77 @@ ZTEST(receive_keys_keep_the_previous_epoch_only_while_the_window_accepts_it) {
     ZCHECK(!rx.has_previous());
     ZCHECK(!deliver(511));
     ZCHECK(!open_with(rx, sealed[511]));  // even without the window
-    // A packet two epochs ahead is refused without moving the ratchet: the next epoch must authenticate first.
-    ZCHECK(!open_with(rx, sealed[2100]));  // epoch 4
-    ZCHECK_EQ(rx.epoch(), 1u);
     ZCHECK(deliver(1024));
     ZCHECK_EQ(rx.epoch(), 2u);
+
+    // Beyond the keys held (epoch 2 + kLookahead), a packet is refused without trying and moves nothing.
+    static_assert(ReceiveKeys::kLookahead == 3);
+    ZCHECK(!open_with(rx, sealed[6 * 512 + 3]));  // epoch 6
+    ZCHECK_EQ(rx.epoch(), 2u);
+    // A forged packet of an epoch held fails its tag and moves nothing either.
+    Sealed forged = sealed[5 * 512 + 9];  // epoch 5
+    forged.tag[0] ^= 1;
+    ZCHECK(!open_with(rx, forged));
+    ZCHECK_EQ(rx.epoch(), 2u);
+    // Epochs 3 and 4 lost entirely (A8): the first authentic packet of epoch 5 catches up.
+    ZCHECK(deliver(5 * 512 + 9));
+    ZCHECK_EQ(rx.epoch(), 5u);
+    ZCHECK(rx.has_previous());                // epoch 4, for packets the window still accepts
+    ZCHECK(!open_with(rx, sealed[3 * 512]));  // epoch 3 is gone
+    ZCHECK(deliver(5 * 512 + 8));             // late, same epoch
+    ZCHECK(deliver(5 * 512 - 1));             // late, epoch 4: still inside the window
+    for (std::uint64_t s = 5 * 512 + 10; s < 6 * 512; ++s) ZCHECK(deliver(s));
+    ZCHECK(!rx.has_previous());
+    ZCHECK(!open_with(rx, sealed[9 * 512]));  // epoch 9: four ahead
+    ZCHECK(deliver(8 * 512));                  // epoch 8: three ahead, from the new epoch
+    ZCHECK_EQ(rx.epoch(), 8u);
+}
+
+// End to end: a UDP receiver that misses every datagram of whole epochs in a row (A8) keeps its session. Before, the
+// first datagram after the gap belonged to an epoch two ahead and every later one was refused until the idle timeout.
+ZTEST(udp_receiver_catches_up_after_losing_whole_epochs) {
+    Hooks hooks(kTestShift);
+    std::mutex mutex;
+    std::vector<std::uint32_t> got;
+    NodeConfig config;
+    Node client(config);
+    Node server(config);
+    server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        if (data.size() < 4) return;
+        std::lock_guard lock(mutex);
+        got.push_back(load_le32(data.data()));
+    });
+    ZCHECK(server.start());
+    ZCHECK(client.start());
+    ConnectOptions options;
+    options.transport = Transport::Udp;
+    const auto peer = client.connect(loopback(server.port()), options);
+    ZCHECK(peer);
+    ZCHECK(ztest::wait_until([&] { return !server.peers().empty() && !client.peers().empty(); }));
+
+    const auto send = [&](std::uint32_t value, SendFlags flags) {
+        std::array<Byte, 8> message{};
+        store_le32(message.data(), value);
+        return static_cast<bool>(client.send_to(*peer, message, flags));
+    };
+    ZCHECK(send(1, SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(mutex);
+        return got.size() == 1;
+    }));
+
+    // Every datagram lost for two and a half epochs (512 sequences each in tests), unreliable so that nothing waits.
+    client.set_udp_loss_simulation(1.0);
+    for (std::uint32_t i = 0; i < 1300; ++i) ZCHECK(send(100 + i, SendFlags::None));
+    client.set_udp_loss_simulation(0.0);
+    ZCHECK(send(2, SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(mutex);
+        return got.size() == 2;
+    }));
+    std::lock_guard lock(mutex);
+    ZCHECK_EQ(got.back(), 2u);
+    ZCHECK_EQ(client.peers().size(), static_cast<std::size_t>(1));
 }
 
 ZTEST(stream_keys_follow_large_frames_across_skipped_epochs) {

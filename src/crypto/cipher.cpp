@@ -155,19 +155,19 @@ void ReceiveKeys::init(const std::array<Byte, 32>& key, CipherSuite suite) {
     shift_ = rekey_shift();
     previous_ = false;
     slots_[0].init(key, suite, shift_);
-    slots_[1].derive(slots_[0]);
+    for (std::uint64_t e = 1; e <= kLookahead; ++e) slot(e).derive(slot(e - 1));
 }
 
-// The next epoch becomes the current one, the current one the previous one, and the key two epochs back is replaced
-// by the one after the new current epoch.
+// The next epoch becomes the current one, the current one the previous one, and the slot of the epoch two back takes
+// the key kLookahead epochs after the new current one.
 void ReceiveKeys::advance() noexcept {
     ++epoch_;
-    slots_[(epoch_ + 1) % 3].derive(slots_[epoch_ % 3]);
+    slot(epoch_ + kLookahead).derive(slot(epoch_ + kLookahead - 1));
     previous_ = true;
 }
 
 void ReceiveKeys::drop_previous() noexcept {
-    slots_[(epoch_ + 2) % 3].wipe();
+    slot(epoch_ + kSlots - 1).wipe();  // epoch_ - 1
     previous_ = false;
 }
 
@@ -183,13 +183,15 @@ bool ReceiveKeys::open(std::uint64_t sequence, BufferView associated, const Byte
         while (epoch_ < epoch) advance();
         return current().open(sequence, associated, cipher, size, tag, plain);
     }
-    if (epoch == epoch_ + 1) {
-        if (!slots_[(epoch_ + 1) % 3].open(sequence, associated, cipher, size, tag, plain)) return false;
-        advance();
+    if (epoch > epoch_ && epoch - epoch_ <= kLookahead) {
+        // Usually the next epoch; further when whole epochs were lost. The key was derived in advance, so a forged
+        // datagram costs the same tag check as any other, and only an authentic one moves the ratchet.
+        if (!slot(epoch).open(sequence, associated, cipher, size, tag, plain)) return false;
+        while (epoch_ < epoch) advance();
         return true;
     }
     if (previous_ && epoch + 1 == epoch_) {
-        return slots_[(epoch_ + 2) % 3].open(sequence, associated, cipher, size, tag, plain);
+        return slot(epoch).open(sequence, associated, cipher, size, tag, plain);
     }
     return false;
 }
