@@ -742,6 +742,66 @@ ZTEST(queued_reliable_sends_are_never_dropped_when_the_peer_store_is_full) {
     ZCHECK_EQ(failures.load(), 0);
 }
 
+// A peer that stopped answering (its reliable store full until the idle timeout) holds up no other peer: its entries
+// wait on their own, sends to it are refused, and sends to the others, queued or direct, go through at once.
+ZTEST(a_blocked_peer_does_not_hold_up_queued_sends_to_the_others) {
+    std::atomic<std::uint32_t> at_live{0};
+    Node server;
+    Node gone;
+    Node live;
+    live.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++at_live; });
+    std::mutex peers_mutex;
+    std::vector<PeerHandle> peers;
+    server.on_peer_connected([&](PeerHandle peer) {
+        std::lock_guard lock(peers_mutex);
+        peers.push_back(peer);
+    });
+    ZCHECK(server.start());
+    ZCHECK(gone.start());
+    ZCHECK(live.start());
+    ConnectOptions udp;
+    udp.transport = Transport::Udp;
+    ZCHECK(gone.connect(loopback(server.port()), udp));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(peers_mutex);
+        return peers.size() == 1;
+    }));
+    ZCHECK(live.connect(loopback(server.port()), udp));
+    ZCHECK(ztest::wait_until([&] {
+        std::lock_guard lock(peers_mutex);
+        return peers.size() == 2;
+    }));
+    const PeerHandle to_gone = peers[0];
+    const PeerHandle to_live = peers[1];
+    gone.set_udp_loss_simulation(1.0);  // never acks again; the server keeps the session until its idle timeout
+
+    // Fill the stopped peer's reliable store (16 MiB) and queue more behind it.
+    const std::vector<Byte> chunk(1000, 7);
+    std::uint64_t accepted = 0;
+    const auto started = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - started < std::chrono::seconds(10)) {
+        const auto sent = server.send_to(to_gone, chunk, SendFlags::Reliable | SendFlags::Queued);
+        if (sent) {
+            ++accepted;
+            continue;
+        }
+        ZCHECK(sent.error() == Error::WouldBlock);
+        if (accepted > 16'000) break;  // past the store: blocked for good
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ZCHECK(accepted > 16'000);
+    ZCHECK(server.send_to(to_gone, chunk, SendFlags::Reliable).error() == Error::WouldBlock);  // direct as well
+
+    for (std::uint32_t i = 0; i < 200; ++i) {
+        const auto message = numbered(i, 500);
+        ZCHECK(server.send_to(to_live, message, SendFlags::Reliable | (i % 2 ? SendFlags::Queued : SendFlags::Inline)));
+    }
+    ZCHECK(ztest::wait_until([&] { return at_live.load() == 200; }, std::chrono::seconds(5)));
+    server.stop();
+    live.stop();
+    gone.stop();
+}
+
 // The queue and a disconnect or stop race: nothing may crash or hang, and the sender keeps getting clean errors.
 ZTEST(queued_sends_survive_disconnect_and_stop) {
     for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
