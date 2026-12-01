@@ -9,7 +9,9 @@ protocole, voir [PROTOCOL.md](PROTOCOL.md). Pour les tests manuels sur de vrais 
   Release, 238/238 sur trois passes, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp`,
   `known_peers.hpp`, A8 et du correctif des envois `Queued` (TSan surtout : ce correctif touche au partage entre
   threads).
-- Le workflow `.github/workflows/ci.yml` n'a **jamais tourné sur GitHub**. macOS n'a jamais été essayé.
+- Le workflow `.github/workflows/ci.yml` a tourné sur GitHub pour la première fois le 2026-12-01 (PR #2). macOS
+  (`macos-15`) y compile et passe la suite depuis ce jour ; le job reste non bloquant tant qu'il n'a pas fait ses
+  preuves.
 - Toute fonctionnalité marquée « faite » est testée sur loopback ou avec des faux pairs. Les points qui demandent un
   vrai réseau sont listés plus bas.
 
@@ -139,9 +141,6 @@ Tests à écrire :
 - **Comparaison avec les autres piles** : `zephyr_compare` n'est pas dans le dépôt (`bench/compare/` n'existe pas). Le
   versionner ou abandonner `COMPARISON.md`. S, Haiku. (La règle `.gitignore` que la note évoquait n'existe plus.)
 - **Mesures de référence** à refaire sur machine calme avec le code actuel (voir « Critères de succès »).
-- **CI** : lancer le workflow sur GitHub au moins une fois ; essayer macOS. S, Haiku.
-- **Tests instables sous charge** (Windows) : `small_reliable_messages_are_packed_and_stay_ordered_under_loss` et
-  `udp_rekey_under_loss_…` dépassent parfois leur attente de 60 s quand la machine est chargée. Cause non examinée.
 
 ## Fait (résumé)
 
@@ -150,6 +149,8 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | Sujet | Où |
 |---|---|
 | CI Linux : Makefile et CMake, g++ et clang, ASan, UBSan, TSan (non bloquant), libFuzzer, bindings, Windows, macOS | `.github/workflows/ci.yml` |
+| Premier passage de la CI sur GitHub (PR #2) : courses de données dans deux tests, faux positif g++ 13, cible de fuzz qui interrogeait le DNS, portage macOS (`poll`, `IPV6_DONTFRAG`, `SO_REUSEPORT`) | PR #2 |
+| Blocage fiable : une sonde qui trouve tout acquitté vidait la fenêtre sans relancer l'envoi ; la session restait figée avec sa réserve jusqu'au délai d'inactivité (≈ 1 passage sur 170 de `small_reliable_messages_…`, 0 sur 400 après ; `udp_rekey_under_loss_…`, l'autre test qui dépassait ses 60 s, 0 sur 250) | `src/udp.cpp` (`probe`) |
 | Fuzzing des analyseurs (en-tête, trames, poignée de main, rendez-vous, relais, STUN, invitations, adresses) | `fuzz/`, `tests/test_fuzz.cpp`, [FUZZING.md](FUZZING.md) |
 | Compteurs 16 et 32 bits qui bouclent | `tests/test_core.cpp`, `WrapLess` |
 | Contre-pression : `send_refused`, `on_error(WouldBlock)`, simulation de refus | `tests/test_hardening.cpp` |
