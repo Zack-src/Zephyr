@@ -265,7 +265,9 @@ void set_dont_fragment(Socket& socket) {
 #endif
 #elif defined(IP_DONTFRAG)
     (void)set_option(socket, IPPROTO_IP, IP_DONTFRAG, 1);
+#if defined(IPV6_DONTFRAG)  // macOS declares it only with __APPLE_USE_RFC_3542
     if (socket.ipv6()) (void)set_option(socket, IPPROTO_IPV6, IPV6_DONTFRAG, 1);
+#endif
 #else
     (void)socket;
 #endif
@@ -494,6 +496,9 @@ IoResult SegmentedSender::send(Socket& socket, const Byte* data, std::size_t siz
 int poll(PollFd* fds, std::size_t count, int timeout_us) {
 #ifdef _WIN32
     return ::WSAPoll(fds, static_cast<ULONG>(count), (timeout_us + 999) / 1000);
+#elif defined(__APPLE__)
+    // No ppoll on macOS: poll() counts in milliseconds, so round up as on Windows.
+    return ::poll(fds, static_cast<nfds_t>(count), timeout_us <= 0 ? 0 : (timeout_us + 999) / 1000);
 #else
     timespec limit{};
     limit.tv_sec = timeout_us / 1000000;
