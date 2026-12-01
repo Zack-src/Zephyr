@@ -270,11 +270,14 @@ ZTEST(refused_sends_are_counted_and_reported_once_per_burst) {
 
     constexpr int count = 400;
     const std::vector<Byte> message(100, 9);
+    const auto started = std::chrono::steady_clock::now();
     for (int i = 0; i < count; ++i) {
         ZCHECK(link.client.send_to(link.peer, message, SendFlags::None));  // the caller is not told per message
         std::this_thread::sleep_for(500us);
     }
     link.client.set_send_refusal_simulation(0.0);
+    // A 500 us sleep lasts much longer on some systems (macOS in CI): the report limit follows the real duration.
+    const auto pressure = std::chrono::steady_clock::now() - started;
     std::this_thread::sleep_for(200ms);
 
     const auto node = link.client.stats();
@@ -285,9 +288,9 @@ ZTEST(refused_sends_are_counted_and_reported_once_per_burst) {
     // What did not reach the server is what the socket refused (a few refused datagrams may be acks or keepalives).
     ZCHECK(link.received.load() < count);
     ZCHECK(static_cast<std::uint64_t>(link.received.load()) + node.send_refused >= static_cast<std::uint64_t>(count));
-    // Reported, but far less often than refused: at most once per 250 ms over a run of about 0.3 s.
+    // Reported, but far less often than refused: at most once per 250 ms (about 0.3 s of pressure on Linux and Windows).
     ZCHECK(link.reports.load() >= 1);
-    ZCHECK(link.reports.load() <= 4);
+    ZCHECK(link.reports.load() <= std::max(4, static_cast<int>(pressure / std::chrono::milliseconds(250)) + 2));
 
     // Once the pressure is gone nothing is refused any more.
     const auto before = link.client.stats().send_refused;
