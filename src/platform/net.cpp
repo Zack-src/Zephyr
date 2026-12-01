@@ -251,6 +251,11 @@ Result<void> set_exclusive_address(Socket& socket) {
 
 Result<void> set_shared_address(Socket& socket) {
     if (!set_option(socket, SOL_SOCKET, SO_REUSEADDR, 1)) return Error::SocketFailure;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    // BSD stacks let a second UDP socket bind the port only with SO_REUSEPORT; broadcasts then reach both. (On Linux
+    // it would spread unicast datagrams between the sockets instead, so it stays off there.)
+    if (!set_option(socket, SOL_SOCKET, SO_REUSEPORT, 1)) return Error::SocketFailure;
+#endif
     return {};
 }
 
