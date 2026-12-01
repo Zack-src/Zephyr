@@ -410,7 +410,9 @@ void NodeImpl::advance_wakeup(Clock::time_point deadline) {
 }
 
 int NodeImpl::poll_timeout(Clock::time_point now) const {
-    if (queued_entries_.load(std::memory_order_relaxed) != 0) return 0;
+    if (queued_entries_.load(std::memory_order_relaxed) != 0 && !queue_stalled_.load(std::memory_order_relaxed)) {
+        return 0;
+    }
     Clock::time_point next = now + 1s;
     const auto consider = [&](Clock::time_point at) { next = std::min(next, at); };
     if (!deferred_peers_.empty()) consider(deferred_deadline());
@@ -621,6 +623,8 @@ void NodeImpl::run() {
             reap();
         }
         dispatch_events();
+        // Acks read above may have made room for entries that waited: retry before deciding how long to sleep.
+        if (queue_stalled_.load(std::memory_order_relaxed)) drain_queue();
     }
 
     shutdown();
@@ -1056,7 +1060,8 @@ Result<void> NodeImpl::enqueue(PeerHandle handle, std::span<const BufferView> pa
     bool was_empty = false;
     {
         std::lock_guard lock(queue_mutex_);
-        was_empty = queue_.empty();
+        // A stalled queue is not empty but the loop sleeps: this entry may be for a peer that has room.
+        was_empty = queue_.empty() || queue_stalled_.exchange(false, std::memory_order_relaxed);
         queued_entries_.fetch_add(1, std::memory_order_release);
         queue_.push_back(std::move(item));
     }
@@ -1070,6 +1075,8 @@ Result<void> NodeImpl::enqueue(PeerHandle handle, std::span<const BufferView> pa
 void NodeImpl::drain_queue() {
     if (queued_entries_.load(std::memory_order_acquire) == 0) return;
     std::lock_guard drain(drain_mutex_);
+    drain_requeue_.clear();
+    drain_blocked_.clear();
     constexpr std::size_t kGroup = 64;
     for (std::size_t budget = 512; budget > 0;) {
         drain_group_.clear();
@@ -1080,10 +1087,25 @@ void NodeImpl::drain_queue() {
                 queue_.pop_front();
             }
         }
-        if (drain_group_.empty()) return;
+        if (drain_group_.empty()) break;
         budget -= drain_group_.size();
         send_queued(drain_group_);
     }
+    std::lock_guard lock(queue_mutex_);
+    if (drain_requeue_.empty()) {
+        queue_stalled_.store(false, std::memory_order_relaxed);
+        return;
+    }
+    // Back to the front, in their order; whatever was queued meanwhile stays behind them.
+    const bool only_blocked = queue_.empty();
+    queue_.insert(queue_.begin(), std::make_move_iterator(drain_requeue_.begin()),
+                  std::make_move_iterator(drain_requeue_.end()));
+    drain_requeue_.clear();
+    queue_stalled_.store(only_blocked, std::memory_order_relaxed);
+}
+
+bool NodeImpl::drain_blocked(PeerId peer) const {
+    return std::find(drain_blocked_.begin(), drain_blocked_.end(), peer) != drain_blocked_.end();
 }
 
 // Consecutive entries for UDP peers without compression are staged under one lock scope, so their messages share
@@ -1102,6 +1124,10 @@ void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
                 Scope scope(*this, box);
                 for (; i < group.size() && !has_flag(group[i].flags, SendFlags::Compress); ++i) {
                     QueuedSend& item = group[i];
+                    if (drain_blocked(item.peer)) {  // waits behind an earlier entry for the same peer
+                        results[i] = Error::WouldBlock;
+                        continue;
+                    }
                     Peer* peer = find_peer(item.peer);
                     if (peer != nullptr && peer->transport == Transport::Tcp && peer->phase == Peer::Phase::Established) {
                         break;
@@ -1113,18 +1139,30 @@ void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
                     } else {
                         const MessageSource source(BufferView(item.data.data(), item.size));
                         results[i] = send_udp(*peer, source, item.size, false, item.flags, item.channel);
+                        if (results[i].error() == Error::WouldBlock) drain_blocked_.push_back(item.peer);
                     }
                 }
             }
             execute(box);
         }
         if (i == start) {
-            const BufferView part(group[i].data.data(), group[i].size);
-            results[i] = send_now(PeerHandle{group[i].peer}, std::span<const BufferView>(&part, 1), group[i].flags,
-                                  group[i].channel);
+            if (drain_blocked(group[i].peer)) {
+                results[i] = Error::WouldBlock;
+            } else {
+                const BufferView part(group[i].data.data(), group[i].size);
+                results[i] = send_now(PeerHandle{group[i].peer}, std::span<const BufferView>(&part, 1),
+                                      group[i].flags, group[i].channel);
+                if (results[i].error() == Error::WouldBlock) drain_blocked_.push_back(group[i].peer);
+            }
             ++i;
         }
-        for (std::size_t k = start; k < i; ++k) finish_queued(group[k], results[k]);
+        for (std::size_t k = start; k < i; ++k) {
+            if (results[k].error() == Error::WouldBlock) {
+                drain_requeue_.push_back(std::move(group[k]));  // still counted in queued_entries_ and queued_bytes_
+            } else {
+                finish_queued(group[k], results[k]);
+            }
+        }
     }
 }
 
@@ -1207,7 +1245,12 @@ std::size_t NodeImpl::broadcast(std::span<const BufferView> parts, SendFlags fla
 }
 
 void NodeImpl::flush() {
-    while (queued_entries_.load(std::memory_order_acquire) != 0 && running_) drain_queue();
+    // Entries for a peer without room stay queued: waiting for them here could wait forever when flush() runs on the
+    // network thread (from a callback), which is the one that reads the acks that make room.
+    while (queued_entries_.load(std::memory_order_acquire) != 0 && running_) {
+        drain_queue();
+        if (queue_stalled_.load(std::memory_order_relaxed)) break;
+    }
     Outbox& box = local_outbox();
     {
         std::lock_guard lock(mutex_);

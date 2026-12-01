@@ -699,6 +699,49 @@ ZTEST(queued_sends_report_a_full_queue_and_reject_bad_requests_at_once) {
     ZCHECK(limited.client.send_to(limited.to_server, big, SendFlags::Queued).error() == Error::MessageTooLarge);
 }
 
+// A reliable queued send that reaches a peer whose reliable store is full (16 MiB) used to be dropped by the network
+// thread after send_to had returned Ok. It now waits in the queue; the queue fills and send_to says WouldBlock.
+ZTEST(queued_reliable_sends_are_never_dropped_when_the_peer_store_is_full) {
+    std::mutex mutex;  // before the nodes, whose threads use it until they stop
+    std::uint32_t received = 0;
+    bool in_order = true;
+    std::atomic<int> failures{0};
+    NodeConfig config;
+    config.network.latency = std::chrono::milliseconds(20);  // slow acks: the store fills faster than it drains
+    config.max_queued_bytes = 1024 * 1024;                     // so that queue + store hold less than what is sent
+    Pair pair(config, {});
+    pair.server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        std::lock_guard lock(mutex);
+        if (data.size() < 4 || load_le32(data.data()) != received) in_order = false;
+        ++received;
+    });
+    pair.client.on_error([&](const Endpoint&, Error) { ++failures; });
+    ZCHECK(pair.open(Transport::Udp));
+
+    constexpr std::uint32_t kCount = 30000;  // 30 MB of 1000 byte messages, about twice the store
+    std::uint64_t would_block = 0;
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        const auto message = numbered(i, 1000);
+        for (;;) {
+            const auto sent = pair.client.send_to(pair.to_server, message, SendFlags::Reliable | SendFlags::Queued);
+            if (sent) break;
+            ZCHECK(sent.error() == Error::WouldBlock);
+            ++would_block;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    ZCHECK(would_block > 0);  // the backpressure reached the caller
+    ZCHECK(ztest::wait_until(
+        [&] {
+            std::lock_guard lock(mutex);
+            return received == kCount;
+        },
+        std::chrono::seconds(60)));
+    std::lock_guard lock(mutex);
+    ZCHECK(in_order);
+    ZCHECK_EQ(failures.load(), 0);
+}
+
 // The queue and a disconnect or stop race: nothing may crash or hang, and the sender keeps getting clean errors.
 ZTEST(queued_sends_survive_disconnect_and_stop) {
     for (const Transport transport : {Transport::Tcp, Transport::Udp}) {

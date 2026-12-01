@@ -559,6 +559,7 @@ public:
     Result<void> enqueue(PeerHandle handle, std::span<const BufferView> parts, std::size_t total, SendFlags flags,
                          std::uint8_t channel);
     void drain_queue();
+    bool drain_blocked(PeerId peer) const;  // under drain_mutex_
     // Sends a group of queued entries; consecutive UDP entries share one lock scope, so their messages share packets.
     void send_queued(std::vector<QueuedSend>& group);
     void finish_queued(QueuedSend& item, const Result<void>& result);
@@ -783,6 +784,15 @@ private:
     std::mutex drain_mutex_;
     std::atomic<std::size_t> queued_entries_{0};
     std::vector<QueuedSend> drain_group_;  // under drain_mutex_
+    // Entries the network thread could not hand over because their peer had no room (Error::WouldBlock: the reliable
+    // store of a UDP peer, the send queue of a TCP peer). They go back to the front of the queue in order, and later
+    // entries for the same peer wait behind them, so a queued send is never dropped for lack of room: the queue fills
+    // and enqueue() refuses instead, as a direct send would. Under drain_mutex_.
+    std::vector<QueuedSend> drain_requeue_;
+    std::vector<PeerId> drain_blocked_;
+    // Every entry left in the queue waits for a blocked peer: the loop sleeps until something arrives (an ack, the
+    // socket becoming writable) instead of spinning. Written under queue_mutex_.
+    std::atomic<bool> queue_stalled_{false};
     std::atomic<std::size_t> queued_bytes_{0};
     std::mutex wake_mutex_;
     std::mutex lifecycle_mutex_;
