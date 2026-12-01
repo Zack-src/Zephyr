@@ -196,13 +196,41 @@ inline void invitation(const std::uint8_t* data, std::size_t size) {
 // --- Endpoint text (numeric only: a name would be looked up on the network) ----------------------------------------------
 
 inline void endpoint_text(const std::uint8_t* data, std::size_t size) {
+    // Hex letters only inside brackets ([::1]:80): outside, "4044A:4" is a host name, and its lookup on the network
+    // can outlast the fuzzer's timeout (seen in CI).
+    bool bracketed = false;
     for (std::size_t i = 0; i < size; ++i) {
         const char c = static_cast<char>(data[i]);
-        const bool numeric = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' ||
-                             c == '.' || c == '[' || c == ']';
+        if (c == '[') bracketed = true;
+        if (c == ']') bracketed = false;
+        const bool hex_letter = (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        const bool numeric = (c >= '0' && c <= '9') || (hex_letter && bracketed) || c == ':' || c == '.' || c == '[' ||
+                             c == ']';
         if (!numeric) return;
     }
     const std::string text(reinterpret_cast<const char*>(data), size);
+    if (text.empty() || text.front() != '[') {
+        // Without brackets the host goes to the resolver: only a strict dotted quad is sure to stay off the network.
+        const auto colon = text.rfind(':');
+        const std::string host = colon == std::string::npos ? text : text.substr(0, colon);
+        std::size_t dots = 0;
+        std::size_t run = 0;
+        unsigned value = 0;
+        for (const char c : host) {
+            if (c == '.') {
+                if (run == 0) return;
+                ++dots;
+                run = 0;
+                value = 0;
+            } else if (c >= '0' && c <= '9') {
+                value = value * 10 + static_cast<unsigned>(c - '0');
+                if (++run > 3 || value > 255) return;
+            } else {
+                return;
+            }
+        }
+        if (dots != 3 || run == 0) return;
+    }
     if (const auto parsed = Endpoint::parse(text)) {
         const std::string printed = parsed->to_string();
         const auto again = Endpoint::parse(printed);
