@@ -11,6 +11,7 @@ int main(int argc, char** argv) {
     for (const auto& test : ztest::registry()) {
         if (filter != nullptr && std::strstr(test.name, filter) == nullptr) continue;
         ++executed;
+        std::cout << std::flush;  // what came before is on screen if this test crashes the process
         const auto started = std::chrono::steady_clock::now();
         try {
             test.run();
