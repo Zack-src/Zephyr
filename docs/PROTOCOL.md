@@ -227,8 +227,10 @@ below. Their wire formats start with a magic that is neither a Zephyr packet nor
 
   This bench found a real bug: a `Reliable | Queued` message that reached a peer whose reliable store was full was
   dropped by the network thread after `send_to` had returned `Ok` (91 % of a relayed flood was lost). Such a message now
-  waits at the front of the queue, so the queue fills and `send_to` reports `WouldBlock`
-  (`queued_reliable_sends_are_never_dropped_when_the_peer_store_is_full`).
+  moves to a queue of its peer's own, retried on every pass of the loop, and sends to that peer are refused with
+  `WouldBlock` until it is empty (`queued_reliable_sends_are_never_dropped_when_the_peer_store_is_full`). A first
+  version put the message back at the front of the shared queue: a peer that stopped answering then starved every
+  other peer until its idle timeout (`a_blocked_peer_does_not_hold_up_queued_sends_to_the_others`).
 - **STUN** (`include/zephyr/stun_server.hpp`). Binding requests only, rate limited per IP.
 - **Invitations** (`include/zephyr/invitation.hpp`). The issuer's Ed25519 signature over the holder's key, an optional
   audience key, an optional room, a validity window and an id; at most 253 bytes. A rendezvous server configured with
