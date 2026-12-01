@@ -206,6 +206,29 @@ below. Their wire formats start with a magic that is neither a Zephyr packet nor
   remote peer as a loopback UDP endpoint, so the handshake and everything above it run end to end unchanged. Limits: a
   token bucket per source IP (5,000 datagrams/s by default), signed registrations expiring after 40 s, at most 8 keys
   per source IP.
+
+  Cost, measured on loopback (`zephyr_bench --filter relay`, Windows, three runs, 2026-12-01). A relayed datagram makes
+  four UDP hops instead of one: node → its `RelayClient` thread → relay → the other `RelayClient` → node. Each hop is a
+  thread wake-up, so a round trip pays six more of them:
+
+  | | direct | relayed (limits lifted) |
+  |---|---|---|
+  | Round trip p50, 40 B and 1,200 B, unreliable or reliable | 24 to 28 µs | 80 to 94 µs |
+  | Round trip p99 | 37 to 92 µs | 130 to 260 µs |
+  | Reliable flood (`Queued`), 40 B | 2.6 M msg/s | 2.2 to 2.4 M msg/s |
+  | Reliable flood (`Queued`), 1,200 B | 395 MiB/s | 196 MiB/s, nothing lost |
+  | Unreliable flood, 1,200 B | 290 MiB/s | 195 to 205 MiB/s, 1.5 to 6 % lost in the hops |
+
+  On a real path the relay's own detour (tens of milliseconds) dwarfs the ~60 µs of local hops, and the relay process,
+  one thread with one `sendto` per datagram, is the throughput limit. With the default limits the relay forwards 5,000
+  datagrams per second per source IP: about 7 MB/s for a peer sending 1,400-byte datagrams, far above a game's state
+  updates (a few hundred datagrams per second), but a bulk transfer is cut to that rate (4.5 MiB/s on loopback, where
+  both peers share 127.0.0.1 and so one bucket). Raise `RelayConfig::rate_per_second` on a relay meant for bulk.
+
+  This bench found a real bug: a `Reliable | Queued` message that reached a peer whose reliable store was full was
+  dropped by the network thread after `send_to` had returned `Ok` (91 % of a relayed flood was lost). Such a message now
+  waits at the front of the queue, so the queue fills and `send_to` reports `WouldBlock`
+  (`queued_reliable_sends_are_never_dropped_when_the_peer_store_is_full`).
 - **STUN** (`include/zephyr/stun_server.hpp`). Binding requests only, rate limited per IP.
 - **Invitations** (`include/zephyr/invitation.hpp`). The issuer's Ed25519 signature over the holder's key, an optional
   audience key, an optional room, a validity window and an id; at most 253 bytes. A rendezvous server configured with

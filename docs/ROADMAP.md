@@ -6,8 +6,8 @@ protocole, voir [PROTOCOL.md](PROTOCOL.md). Pour les tests manuels sur de vrais 
 ## État de vérification
 
 - Les suites automatiques (`zephyr_tests`) passent sur Linux (g++ 11 à 13, ASan, UBSan, TSan) et sur Windows (MSVC
-  Release, 235/235 au dernier passage, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp` et
-  `known_peers.hpp` (vérifiés seulement par `clang++ -fsyntax-only -Wall -Wextra -Werror`).
+  Release, 236/236 au dernier passage, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp`,
+  `known_peers.hpp` et du correctif des envois `Queued`.
 - Le workflow `.github/workflows/ci.yml` n'a **jamais tourné sur GitHub**. macOS n'a jamais été essayé.
 - Toute fonctionnalité marquée « faite » est testée sur loopback ou avec des faux pairs. Les points qui demandent un
   vrai réseau sont listés plus bas.
@@ -36,7 +36,11 @@ Procédures et résultats attendus dans [TEST_REEL.md](TEST_REEL.md), section «
 
 - Simuler des NAT avec des namespaces (les tests actuels utilisent de faux NAT en mémoire). M, Sonnet. Seulement si le
   réseau de la machine le permet.
-- Relais : mesurer son coût en latence et en débit. S, Haiku.
+- Relais : le client du relais tourne dans son propre thread, joint par loopback, ce qui ajoute deux sauts UDP par sens
+  (≈ 60 µs par aller-retour, voir PROTOCOL section 9). Le passer dans le thread réseau du nœud. Seulement si ce coût
+  compte face au détour réel par le relais. M, Sonnet.
+- Relais : un seul thread, un `sendto` par datagramme (≈ 200 MiB/s sur loopback). `sendmmsg`, lecture par lots, ou
+  plusieurs sockets avant d'héberger du transfert de masse. M, Sonnet.
 - Relais : transport TCP pour les réseaux qui bloquent l'UDP. L, Sonnet.
 - Invitations : la poignée de main directe ne transporte pas l'invitation (un nœud joint sans serveur décide avec
   `trusted_peers` / `on_authenticate`). Invitations présentées au relais. Listes de révocation partagées entre serveurs.
@@ -159,6 +163,8 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | Contrôle de congestion CUBIC, HyStart, `peer_stats` | `src/congestion.hpp`, `tests/test_congestion.cpp` |
 | Rendez-vous UDP et serveur `zephyr_rendezvous` (abus, cookies, signatures, port de sonde) | `src/rendezvous*.cpp`, `tests/test_rendezvous.cpp` |
 | Relais (`connect_via_relay`, `relay_listen`) | `src/relay*.cpp`, `tests/test_relay.cpp` |
+| Relais : coût mesuré (latence, débit, limites par défaut) | `zephyr_bench --filter relay`, PROTOCOL section 9 |
+| Envois `Queued` : un message qui trouve le pair plein attend en file au lieu d'être jeté | `tests/test_features.cpp` |
 | Serveur STUN propre | `include/zephyr/stun_server.hpp`, `tests/test_stun_server.cpp` |
 | IPv6, double pile, Happy Eyeballs (UDP et TCP) | `tests/test_ipv6.cpp` |
 | Conditionneur réseau intégré, `zephyr_netem` | `src/conditioner.*`, `probe/netem.cpp` |
