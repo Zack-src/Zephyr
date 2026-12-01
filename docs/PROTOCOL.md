@@ -149,9 +149,12 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   cost is that the epoch length is a protocol constant.
 - **Sender.** The sequence is reserved under the node lock; the frame is sealed later, outside it. Each epoch's key is an
   immutable reference-counted `CipherState`, wiped when the last holder drops it.
-- **Receiver (UDP).** Holds the current, next and previous keys. The previous key is kept only while the replay window can
-  still accept one of its sequences. The ratchet moves forward only when a packet of the next epoch authenticates; a
-  packet two epochs ahead is refused without trying.
+- **Receiver (UDP).** Holds the previous key, the current one and the three after it (`ReceiveKeys::kLookahead`). The
+  previous key is kept only while the replay window can still accept one of its sequences. A packet of any epoch held
+  is checked with that epoch's key, and the ratchet moves forward, by several epochs at once if need be, only when its
+  tag authenticates; a packet four or more epochs ahead is refused without trying. The future keys are derived when the
+  ratchet moves, never on a packet's behalf, so a forged packet costs one tag check whatever epoch it claims. Holding
+  them costs no secrecy: they follow from the current key anyway.
 - **Receiver (TCP).** The sequence must equal the expected one, which advances by the frame's units. A large frame can
   skip whole epochs; the skipped keys are derived on the way.
 - **Replay.** The window runs over the global sequence, which never restarts, so anti-replay works across epochs.
@@ -161,8 +164,11 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   `Error::DecryptionFailed` past the integrity limit of its suite (2^52 for AES-GCM, 2^36 for ChaCha20-Poly1305, RFC 9001
   section 6.6). Lower thresholds were rejected on purpose: a forged datagram needs only the peer's address, so a small
   threshold would let an off-path attacker cut any session cheaply.
-- **Known limit.** A UDP receiver that loses a whole epoch (2^22 datagrams in a row) cannot open the next one. Deriving a
-  few epochs ahead on a valid tag would fix it, at the cost of letting forged packets trigger derivations.
+- **Lost epochs (A8).** A UDP receiver that loses up to two whole epochs in a row (about 8.4 M datagrams) catches up on
+  the first packet that authenticates after the gap (`udp_receiver_catches_up_after_losing_whole_epochs`). Losing more
+  would need 12.6 M datagrams lost in a row inside `idle_timeout` (30 s), over 400 K datagrams/s with none arriving:
+  the session then ends by its idle timeout, as any dead path does. Before, losing one whole epoch had that effect.
+  Cost: two more key states per UDP peer (about 740 bytes).
 
 Test hooks: `zephyr::testing::set_rekey_shift()` and `set_integrity_limit()` (`zephyr/crypto/cipher.hpp`), process-wide,
 for tests only.

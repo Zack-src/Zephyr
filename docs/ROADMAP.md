@@ -6,8 +6,9 @@ protocole, voir [PROTOCOL.md](PROTOCOL.md). Pour les tests manuels sur de vrais 
 ## État de vérification
 
 - Les suites automatiques (`zephyr_tests`) passent sur Linux (g++ 11 à 13, ASan, UBSan, TSan) et sur Windows (MSVC
-  Release, 236/236 au dernier passage, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp`,
-  `known_peers.hpp` et du correctif des envois `Queued`.
+  Release, 238/238 sur trois passes, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp`,
+  `known_peers.hpp`, A8 et du correctif des envois `Queued` (TSan surtout : ce correctif touche au partage entre
+  threads).
 - Le workflow `.github/workflows/ci.yml` n'a **jamais tourné sur GitHub**. macOS n'a jamais été essayé.
 - Toute fonctionnalité marquée « faite » est testée sur loopback ou avec des faux pairs. Les points qui demandent un
   vrai réseau sont listés plus bas.
@@ -50,9 +51,6 @@ Procédures et résultats attendus dans [TEST_REEL.md](TEST_REEL.md), section «
 
 ### Protocole et transport
 
-- **A8, rattrapage d'époque.** Un récepteur UDP qui perd une époque entière (2^22 datagrammes d'affilée) ne peut pas
-  rattraper la suite. Dériver quelques époques à l'avance sur un tag valide, sans ouvrir la porte aux paquets forgés.
-  M, Opus pour le design puis Sonnet pour le code.
 - **D4, reste.** La décompression, les acquittements, le réassemblage et les retransmissions tournent encore sous
   `mutex_`. L, Opus.
 - **Reprise de session par ticket** (I3, 0,5 RTT de données). L, Opus (sécurité).
@@ -159,12 +157,13 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | AES-GCM matériel : contexte lu sur place, petits messages (32 B : 67 → 51 ns) | `src/crypto/aes_gcm.cpp` |
 | Choix de suite à la poignée de main, protégé contre la rétrogradation | `tests/test_core.cpp` |
 | Rotation des clés (époques de 2^22), limites d'intégrité, rejet des rejeux | `tests/test_rekey.cpp` (12 tests) |
+| A8 : rattrapage d'époque (clés de trois époques d'avance, dérivées quand le cliquet avance) | `src/crypto/cipher.cpp`, `tests/test_rekey.cpp` |
 | Découverte du MTU (protocole 6) | `src/mtu.cpp`, `tests/test_mtu.cpp` |
 | Contrôle de congestion CUBIC, HyStart, `peer_stats` | `src/congestion.hpp`, `tests/test_congestion.cpp` |
 | Rendez-vous UDP et serveur `zephyr_rendezvous` (abus, cookies, signatures, port de sonde) | `src/rendezvous*.cpp`, `tests/test_rendezvous.cpp` |
 | Relais (`connect_via_relay`, `relay_listen`) | `src/relay*.cpp`, `tests/test_relay.cpp` |
 | Relais : coût mesuré (latence, débit, limites par défaut) | `zephyr_bench --filter relay`, PROTOCOL section 9 |
-| Envois `Queued` : un message qui trouve le pair plein attend en file au lieu d'être jeté | `tests/test_features.cpp` |
+| Envois `Queued` : un message qui trouve le pair plein attend dans une file propre au pair au lieu d'être jeté | `tests/test_features.cpp` |
 | Serveur STUN propre | `include/zephyr/stun_server.hpp`, `tests/test_stun_server.cpp` |
 | IPv6, double pile, Happy Eyeballs (UDP et TCP) | `tests/test_ipv6.cpp` |
 | Conditionneur réseau intégré, `zephyr_netem` | `src/conditioner.*`, `probe/netem.cpp` |
