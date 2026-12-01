@@ -1559,8 +1559,12 @@ void NodeImpl::probe(Peer& peer, Clock::time_point now) {
         if (packet != nullptr && outstanding(*packet)) last = packet;
     }
     if (last == nullptr) {
-        // Every piece in flight was acknowledged through other packets: nothing is left to protect.
+        // Every piece in flight was acknowledged through other packets: nothing is left to protect. The window is
+        // empty now, and with nothing in flight no timer and no ack would ever call fill() again: the waiting pieces
+        // must go now, or the session stalls with its backlog until the idle timeout.
         while (SentPacket* packet = rel.sent.oldest_live()) rel.sent.release(*packet);
+        fill(peer);
+        close_packet(peer);
         return;
     }
 
