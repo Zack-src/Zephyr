@@ -1,10 +1,13 @@
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <numeric>
 #include <thread>
 #include <vector>
 
 #include "test.hpp"
+#include "zephyr/known_peers.hpp"
 #include "zephyr/zephyr.hpp"
 
 using namespace zephyr;
@@ -295,6 +298,129 @@ ZTEST(pinned_server_key_mismatch_is_refused) {
     options.expected_key = server.public_key();
     ZCHECK(client.connect(loopback(server), options));
     ZCHECK(ztest::wait_until([&] { return at_client.connected() == 1; }));
+}
+
+ZTEST(known_peers_pins_on_first_use_and_refuses_a_changed_key) {
+    KnownPeers known;
+    Node client;
+    Probe at_client(client);
+    std::atomic<int> pinned{0};
+    std::atomic<int> mismatched{0};
+    client.on_peer_connected([&](PeerHandle peer) {
+        const auto key = client.peer_identity(peer);
+        if (!key) return;
+        const auto check = known.pin("game-server", *key);
+        if (check == KnownPeers::Check::New) ++pinned;
+        if (check == KnownPeers::Check::Mismatch) ++mismatched;
+    });
+    ZCHECK(client.start());
+
+    Node first;
+    ZCHECK(first.start());
+    ConnectOptions udp;
+    udp.transport = Transport::Udp;
+    auto options = known.connect_options("game-server", udp);
+    ZCHECK(!options.expected_key);  // nothing pinned yet: any key is accepted
+    ZCHECK(client.connect(loopback(first), options));
+    ZCHECK(ztest::wait_until([&] { return pinned.load() == 1; }));
+    ZCHECK(known.find("game-server") == first.public_key());
+
+    // Same name, another key (an impostor, or the server lost its identity): the handshake refuses it.
+    Node impostor;
+    ZCHECK(impostor.start());
+    options = known.connect_options("game-server", udp);
+    ZCHECK(options.expected_key == first.public_key());
+    ZCHECK(options.transport == Transport::Udp);
+    ZCHECK(client.connect(loopback(impostor), options));
+    ZCHECK(ztest::wait_until([&] { return at_client.errors() == 1; }));
+    ZCHECK(at_client.first_error() == Error::UntrustedPeer);
+    ZCHECK_EQ(mismatched.load(), 0);  // never got as far as connecting
+    ZCHECK(known.find("game-server") == first.public_key());
+
+    // A key given in the options wins over the pin.
+    ConnectOptions explicit_key = udp;
+    explicit_key.expected_key = impostor.public_key();
+    ZCHECK(known.connect_options("game-server", explicit_key).expected_key == impostor.public_key());
+}
+
+ZTEST(known_peers_never_replaces_a_pin_by_itself) {
+    KnownPeers known;
+    const PublicKey a = Identity().public_key();
+    const PublicKey b = Identity().public_key();
+    ZCHECK(known.check("x", a) == KnownPeers::Check::New);
+    ZCHECK(known.pin("x", a) == KnownPeers::Check::New);
+    ZCHECK(known.pin("x", a) == KnownPeers::Check::Match);
+    ZCHECK(known.pin("x", b) == KnownPeers::Check::Mismatch);
+    ZCHECK(known.find("x") == a);
+    ZCHECK(known.replace("x", b));
+    ZCHECK(known.check("x", b) == KnownPeers::Check::Match);
+    ZCHECK(known.forget("x"));
+    ZCHECK(!known.forget("x"));
+    ZCHECK(!known.find("x"));
+
+    // Names that would break the file are refused.
+    ZCHECK(known.pin("", a) == KnownPeers::Check::Mismatch);
+    ZCHECK(known.pin("two words", a) == KnownPeers::Check::Mismatch);
+    ZCHECK(known.pin("line\nbreak", a) == KnownPeers::Check::Mismatch);
+    ZCHECK(known.pin(std::string(256, 'n'), a) == KnownPeers::Check::Mismatch);
+    ZCHECK(!known.replace("tab\there", a));
+    ZCHECK_EQ(known.size(), static_cast<std::size_t>(0));
+}
+
+ZTEST(known_peers_file_round_trips_and_rejects_malformed_lines) {
+    const auto directory = std::filesystem::temp_directory_path();
+    const auto file = directory / ("zephyr_known_peers_" + to_hex(Identity().public_key()).substr(0, 16) + ".txt");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    } cleanup{file};
+
+    const PublicKey a = Identity().public_key();
+    const PublicKey b = Identity().public_key();
+    {
+        KnownPeers known(file);
+        ZCHECK(known.load());  // missing file: empty store
+        ZCHECK_EQ(known.size(), static_cast<std::size_t>(0));
+        known.pin("eu1.example.com:7777", a);
+        known.pin("friend", b);
+        ZCHECK(known.save());
+        ZCHECK(!std::filesystem::exists(file.string() + ".tmp"));
+    }
+    {
+        KnownPeers known(file);
+        ZCHECK(known.load());
+        ZCHECK_EQ(known.size(), static_cast<std::size_t>(2));
+        ZCHECK(known.find("eu1.example.com:7777") == a);
+        ZCHECK(known.find("friend") == b);
+    }
+
+    const auto write = [&](const std::string& text) {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << text;
+    };
+    const std::string hex_a = to_hex(a);
+    const std::string hex_b = to_hex(b);
+
+    write("# comment\r\n\r\n   \nalpha " + hex_a + "\r\n  # indented comment\nalpha " + hex_a + "\n");
+    KnownPeers known(file);
+    ZCHECK(known.load());  // CRLF, blank lines, comments, a repeated identical pin
+    ZCHECK_EQ(known.size(), static_cast<std::size_t>(1));
+
+    for (const std::string& bad : {std::string("alpha\n"), "alpha " + hex_a.substr(1) + "\n", "alpha " + hex_a + " extra\n",
+                                   "alpha zz" + hex_a.substr(2) + "\n", "alpha " + hex_a + "\nalpha " + hex_b + "\n"}) {
+        write("ok " + hex_b + "\n" + bad);
+        ZCHECK(!known.load());
+        // A refused file leaves the pins in memory as they were.
+        ZCHECK_EQ(known.size(), static_cast<std::size_t>(1));
+        ZCHECK(known.find("alpha") == a);
+    }
+
+    KnownPeers in_memory;  // no file: load and save do nothing
+    ZCHECK(in_memory.load());
+    ZCHECK(in_memory.save());
 }
 
 ZTEST(persistent_identity_is_reused) {

@@ -87,6 +87,7 @@ Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decry
 - `SecurityLevel::Standard` : accepte tout pair authentifié cryptographiquement.
 - `SecurityLevel::Strict` : n'accepte que `trusted_peers`, ou ce que valide `on_authenticate`. Sans liste ni callback, tout est refusé.
 - `ConnectOptions::expected_key` épingle la clé attendue d'un serveur, quel que soit le niveau.
+- Épinglage au premier contact (TOFU, `include/zephyr/known_peers.hpp`), à la manière de `known_hosts` de SSH : `KnownPeers` associe un nom choisi par l'application (« eu1.example.com:7777 », un pseudo) à la clé qui a répondu la première fois. `connect_options(nom)` remplit `expected_key` quand le nom est connu, `pin(nom, clé)` dans `on_peer_connected` épingle la clé d'un nom nouveau. Une clé qui change n'est jamais remplacée d'elle-même (`pin` répond `Mismatch`, la poignée de main échoue en `Error::UntrustedPeer`) : seuls `replace()` et `forget()` modifient une épingle. Fichier texte « nom clé_hex », écrit par renommage atomique ; une ligne mal formée fait refuser tout le fichier. Le premier contact ne vaut que ce que vaut son chemin : quand la clé peut être donnée autrement (invitation, rendez-vous, QR code), la préférer.
 
 ### Format de trame
 

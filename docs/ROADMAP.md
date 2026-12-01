@@ -5,8 +5,9 @@ protocole, voir [PROTOCOL.md](PROTOCOL.md). Pour les tests manuels sur de vrais 
 
 ## État de vérification
 
-- Les suites automatiques (`zephyr_tests`) passent sur Linux (g++ 11 à 13, ASan, UBSan, TSan) et sur Windows (MSVC, 91 tests
-  au dernier passage documenté). Ce dépôt n'a pas été recompilé pour ce document.
+- Les suites automatiques (`zephyr_tests`) passent sur Linux (g++ 11 à 13, ASan, UBSan, TSan) et sur Windows (MSVC
+  Release, 235/235 au dernier passage, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp` et
+  `known_peers.hpp` (vérifiés seulement par `clang++ -fsyntax-only -Wall -Wextra -Werror`).
 - Le workflow `.github/workflows/ci.yml` n'a **jamais tourné sur GitHub**. macOS n'a jamais été essayé.
 - Toute fonctionnalité marquée « faite » est testée sur loopback ou avec des faux pairs. Les points qui demandent un
   vrai réseau sont listés plus bas.
@@ -113,7 +114,6 @@ Tests à écrire :
 
 | Fonctionnalité | Remarque | Difficulté | Modèle |
 |---|---|---|---|
-| F9 : TOFU (épinglage au premier contact) | Aucun code trouvé. Les jetons signés et la révocation existent. | M | Opus |
 | Flux et transfert de fichiers avec reprise et contrôle de flux | Il n'existe que l'exemple `file_transfer.cpp`. À découper en étapes. | L | Sonnet |
 | Passerelle WebRTC / WebTransport | Pour atteindre les navigateurs. | L | Opus |
 | Delta-compression des positions (envoyer ce qui a changé, avec un instantané périodique) | Réduit les octets, pas la latence. | M | Sonnet |
@@ -166,6 +166,7 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | Synchronisation d'horloge entre pairs | `Node::sync_clock`, `tests/test_features.cpp` |
 | API C stable et liaisons Python, C#, Rust | `src/c_api.cpp`, `bindings/` |
 | Invitations signées et expirables, révocation | `include/zephyr/invitation.hpp`, `tests/test_invitation.cpp` |
+| F9 : TOFU, épinglage au premier contact (`KnownPeers`, fichier « nom clé ») | `include/zephyr/known_peers.hpp`, `tests/test_node.cpp` |
 | Migration de connexion, `probe_path`, avis de déplacement via le relais | `tests/test_migration.cpp`, `tests/test_path_probe.cpp` |
 | Découverte LAN par diffusion | `include/zephyr/lan_discovery.hpp`, `tests/test_lan_discovery.cpp` |
 | `zephyr/extras` : delta, interpolation, RPC, coroutines | `include/zephyr/extras/`, `tests/test_extras.cpp` |
