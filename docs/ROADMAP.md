@@ -1,0 +1,219 @@
+# Zephyr : feuille de route
+
+Ce document dit ce qui reste à faire, ce qui est fait, et ce qui a été essayé puis abandonné. Pour le fonctionnement du
+protocole, voir [PROTOCOL.md](PROTOCOL.md). Pour les tests manuels sur de vrais réseaux, voir [TEST_REEL.md](TEST_REEL.md).
+
+## État de vérification
+
+- Les suites automatiques (`zephyr_tests`) passent sur Linux (g++ 11 à 13, ASan, UBSan, TSan) et sur Windows (MSVC, 91 tests
+  au dernier passage documenté). Ce dépôt n'a pas été recompilé pour ce document.
+- Le workflow `.github/workflows/ci.yml` n'a **jamais tourné sur GitHub**. macOS n'a jamais été essayé.
+- Toute fonctionnalité marquée « faite » est testée sur loopback ou avec des faux pairs. Les points qui demandent un
+  vrai réseau sont listés plus bas.
+
+## Ouvert
+
+Par ordre de priorité pour le cas d'usage (jeu, synchronisation d'état entre deux PC).
+
+### Validation sur vrais réseaux (tests humains)
+
+Procédures et résultats attendus dans [TEST_REEL.md](TEST_REEL.md), section « Tests qui demandent une personne ».
+
+- Serveur de rendez-vous sur un VPS entre deux connexions domestiques.
+- Détection de NAT symétrique (box, puis 4G/5G en CGNAT).
+- Relais : session derrière un NAT symétrique, puis Wi-Fi vers 4G avec session relayée.
+- Hole punching manuel et hairpin NAT (deux PC derrière la même box). Le test d'adresse locale n'est pas validé.
+- STUN propre, maintien du NAT pendant 2 minutes d'attente.
+- IPv6 réel. Le double pile n'a été testé que sur loopback.
+- Migration Wi-Fi vers 4G, changement d'antenne, NAT qui change de port, les deux pairs bougeant ensemble.
+- MTU réduit (VPN, PPPoE, 4G).
+- Découverte LAN avec isolation des clients Wi-Fi.
+- Synchronisation d'état (`--scene`) sur le chemin percé : 10 minutes ou plus, à plusieurs heures. Regarder les *stalls*
+  et le p99 du RTT, pas la moyenne.
+
+### Rendez-vous et relais
+
+- Simuler des NAT avec des namespaces (les tests actuels utilisent de faux NAT en mémoire). M, Sonnet. Seulement si le
+  réseau de la machine le permet.
+- Relais : mesurer son coût en latence et en débit. S, Haiku.
+- Relais : transport TCP pour les réseaux qui bloquent l'UDP. L, Sonnet.
+- Invitations : la poignée de main directe ne transporte pas l'invitation (un nœud joint sans serveur décide avec
+  `trusted_peers` / `on_authenticate`). Invitations présentées au relais. Listes de révocation partagées entre serveurs.
+  M, Opus (sécurité).
+- Découverte LAN : IPv6 (multicast `ff02::`), compatibilité mDNS/DNS-SD, annonce sur chaque interface d'une machine à
+  plusieurs cartes. M, Sonnet.
+
+### Protocole et transport
+
+- **A8, rattrapage d'époque.** Un récepteur UDP qui perd une époque entière (2^22 datagrammes d'affilée) ne peut pas
+  rattraper la suite. Dériver quelques époques à l'avance sur un tag valide, sans ouvrir la porte aux paquets forgés.
+  M, Opus pour le design puis Sonnet pour le code.
+- **D4, reste.** La décompression, les acquittements, le réassemblage et les retransmissions tournent encore sous
+  `mutex_`. L, Opus.
+- **Reprise de session par ticket** (I3, 0,5 RTT de données). L, Opus (sécurité).
+- **Ed25519 plus rapide** ou vérification en parallèle (I2). La vérification coûte environ 105 µs, c'est le plus gros
+  poste du handshake. M, Opus.
+- **ARM64 : AES matériel** (A3). Instructions `vaeseq`/`vmull_p64`, détection par `getauxval` ou
+  `IsProcessorFeaturePresent`, vecteurs OpenSSL. Non vérifiable ici : L, Opus.
+- **AEGIS-128L** comme suite `0x03` (A6). Changement de format, brouillon CFRG. L, Opus.
+- **VAES / AVX-512** (A7). Estimation : 130 à 160 ns pour 1,400 B. M, Sonnet.
+
+### Performance (à mesurer avant d'implémenter)
+
+- Re-mesurer `scene-loss` sur machine calme après le correctif `ToEnd` (les 1,360 B coupés en deux paquets ont été
+  corrigés). S, Haiku.
+- Profiler (`perf`) : flood UDP fiable à 60 FPS, TCP bulk, coût de `Deferred`. M, Sonnet.
+- Flood `Deferred` fiable 40 B : 0,74× de la référence a3239e3 (empaquetage par pièces). Coût par message sur les trois
+  threads, sans point chaud unique. M-L, Opus.
+- Paquets `Inline` : un flood d'envois `Inline` de petits messages paie un appel système par message. Il faut `Queued`,
+  `Deferred`, ou un futur `end_frame()`. M, Sonnet.
+- Réveil `eventfd` sur un envoi `Queued` : c'est maintenant le coût dominant de l'envoi. Réveil plus léger, ou
+  `spin_before_sleep` mesuré (il consomme un cœur). M, Sonnet.
+- `H1` : `Node::acquire_buffer()` pour écrire directement dans le tampon d'envoi. M, Sonnet.
+- `H3` : vues directes dans le tampon de réception en mode callback. M-L, Sonnet.
+- `K6` pour UDP : chiffrer depuis le tampon utilisateur. M, Sonnet. Gain estimé de quelques pour cent.
+- `C1` : file d'envoi sans verrou (MPSC). Seulement si un profil le demande. M, Opus.
+- `D1` : `connect`, `disconnect` et envois inline comme commandes du thread I/O. L, Opus.
+- `D3` : événements par anneau SPSC. Ne convient pas en l'état (plusieurs producteurs). À laisser sauf preuve.
+- `G2` : `recvmmsg` + `UDP_GRO` sur Linux, avec repli. Gain faible d'après la mesure G0. M, Sonnet.
+- `G1` : URO (`WSARecvMsg` + `UDP_COALESCED_INFO`) ou RIO sur Windows. M, Sonnet.
+
+### Chemin optimal (routage par un pair)
+
+Idée non commencée. Le relais (F2) et `peer_stats` existent ; rien d'autre. Le mode `Latency` vient en premier, le mode
+`Bandwidth` (arbre de relais) après.
+
+| # | Étape | Difficulté | Modèle | Dépend de |
+|---|---|---|---|---|
+| 1 | Introductions : A présente C à B quand ils sont déjà connectés chacun à A (aujourd'hui le rendez-vous ne présente que deux inconnus) | M | Sonnet | F1 |
+| 2 | Échange des mesures RTT entre pairs (petit message de contrôle, toutes les quelques secondes et au changement) | M | Sonnet | 1 |
+| 3 | Tunnel relais via un pair : en-tête de routage (pairs origine et destination), limite de sauts à 1, à bâtir sur `relay.hpp` | L | Opus | F2 |
+| 4 | Choix de route : plus court chemin sur la matrice RTT, hystérésis (changer seulement si le gain dépasse 20 % et 10 ms) | M | Opus | 2 à 3 |
+| 5 | Mode `Bandwidth` (arbre de relais), avec une estimation de débit montant par pair | L | Opus | 4 |
+
+Principes retenus :
+
+- **Chiffrement de bout en bout.** Le pair relais ne déchiffre rien : A et C gardent leur propre session. C'est le même
+  mécanisme que le relais F2, le code est partagé.
+- **Coût pour le relais.** Il paie l'envoi et expose son adresse à C. Un pair doit y consentir (`allow_relay`), et
+  l'application peut restreindre qui peut relayer.
+- **Retransmissions de bout en bout.** Le relais ne garde aucun état.
+- **Repli.** Si le relais tombe, retour au chemin direct sans perdre de message fiable.
+
+Tests à écrire :
+
+- Trois nœuds avec une matrice RTT simulée : la route choisie est la bonne.
+- Le relais disparaît : retour au chemin direct, sans perte de message fiable.
+- Pas de bascule en boucle quand deux chemins sont dans la marge d'hystérésis.
+- Le relais ne peut ni lire ni modifier le contenu transporté (altération détectée de bout en bout).
+- `allow_relay = false` refuse de relayer.
+- Limite de sauts : un paquet à sauts épuisés est jeté.
+
+### Fonctionnalités restantes
+
+| Fonctionnalité | Remarque | Difficulté | Modèle |
+|---|---|---|---|
+| F9 : TOFU (épinglage au premier contact) | Aucun code trouvé. Les jetons signés et la révocation existent. | M | Opus |
+| Flux et transfert de fichiers avec reprise et contrôle de flux | Il n'existe que l'exemple `file_transfer.cpp`. À découper en étapes. | L | Sonnet |
+| `zephyr/extras` : quantification (position, quaternion « smallest three ») | Fonctions pures. | S | Haiku |
+| Passerelle WebRTC / WebTransport | Pour atteindre les navigateurs. | L | Opus |
+| Delta-compression des positions (envoyer ce qui a changé, avec un instantané périodique) | Réduit les octets, pas la latence. | M | Sonnet |
+
+### Synchronisation d'état (`--scene`) : pistes
+
+- Si le chemin réel montre une gigue côté Zephyr : la résolution de 1 ms du `WSAPoll` sur Windows est traitée (minuterie
+  haute résolution), le délai de regroupement `Deferred` de 50 µs n'est pas utilisé par `LowLatency`, et un message de
+  plus de ~1,350 B est fragmenté (une fragment perdue perd tout le message). Garder une mise à jour sous un paquet, ou la
+  découper par zone d'intérêt.
+- Contrôle de congestion, suite : pacing réel (étaler les paquets sur l'aller-retour, ce qui évite les rafales qui font
+  partir HyStart trop tôt), redémarrage depuis une petite fenêtre après une longue inactivité, fenêtre partagée entre les
+  pairs d'un nœud, fenêtre et RTT exposés dans `PeerStats` (déjà fait), pacing à partir d'une estimation de débit plutôt
+  que `fenêtre / srtt`. À valider sur le vrai chemin, pas seulement avec `zephyr_netem`.
+
+### Outillage
+
+- **Fuzzing après déchiffrement** : la ligne « fait » de la liste précédente est partielle. Le test
+  `a_session_peer_that_seals_hostile_frames_cannot_hurt_the_node` couvre une partie. Une cible libFuzzer qui passe par un
+  hook dans le nœud reste à écrire. M, Sonnet.
+- **Comparaison avec les autres piles** : `zephyr_compare` n'est pas dans le dépôt (`bench/compare/` n'existe pas). Le
+  versionner ou abandonner `COMPARISON.md`. S, Haiku. (La règle `.gitignore` que la note évoquait n'existe plus.)
+- **Mesures de référence** à refaire sur machine calme avec le code actuel (voir « Critères de succès »).
+- **CI** : lancer le workflow sur GitHub au moins une fois ; essayer macOS. S, Haiku.
+- **Tests instables sous charge** (Windows) : `small_reliable_messages_are_packed_and_stay_ordered_under_loss` et
+  `udp_rekey_under_loss_…` dépassent parfois leur attente de 60 s quand la machine est chargée. Cause non examinée.
+
+## Fait (résumé)
+
+Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dans les tests cités ici.
+
+| Sujet | Où |
+|---|---|
+| CI Linux : Makefile et CMake, g++ et clang, ASan, UBSan, TSan (non bloquant), libFuzzer, bindings, Windows, macOS | `.github/workflows/ci.yml` |
+| Fuzzing des analyseurs (en-tête, trames, poignée de main, rendez-vous, relais, STUN, invitations, adresses) | `fuzz/`, `tests/test_fuzz.cpp`, [FUZZING.md](FUZZING.md) |
+| Compteurs 16 et 32 bits qui bouclent | `tests/test_core.cpp`, `WrapLess` |
+| Contre-pression : `send_refused`, `on_error(WouldBlock)`, simulation de refus | `tests/test_hardening.cpp` |
+| `sendmmsg` pour les paquets hors segmentation | `net::send_many`, `plan_calls` (`src/udp.cpp`) |
+| AES-GCM matériel : contexte lu sur place, petits messages (32 B : 67 → 51 ns) | `src/crypto/aes_gcm.cpp` |
+| Choix de suite à la poignée de main, protégé contre la rétrogradation | `tests/test_core.cpp` |
+| Rotation des clés (époques de 2^22), limites d'intégrité, rejet des rejeux | `tests/test_rekey.cpp` (12 tests) |
+| Découverte du MTU (protocole 6) | `src/mtu.cpp`, `tests/test_mtu.cpp` |
+| Contrôle de congestion CUBIC, HyStart, `peer_stats` | `src/congestion.hpp`, `tests/test_congestion.cpp` |
+| Rendez-vous UDP et serveur `zephyr_rendezvous` (abus, cookies, signatures, port de sonde) | `src/rendezvous*.cpp`, `tests/test_rendezvous.cpp` |
+| Relais (`connect_via_relay`, `relay_listen`) | `src/relay*.cpp`, `tests/test_relay.cpp` |
+| Serveur STUN propre | `include/zephyr/stun_server.hpp`, `tests/test_stun_server.cpp` |
+| IPv6, double pile, Happy Eyeballs (UDP et TCP) | `tests/test_ipv6.cpp` |
+| Conditionneur réseau intégré, `zephyr_netem` | `src/conditioner.*`, `probe/netem.cpp` |
+| Priorités et poids des canaux (voies) | `src/lanes.hpp`, `tests/test_lanes.cpp`, [LANES_AND_CLOCK.md](LANES_AND_CLOCK.md) |
+| Synchronisation d'horloge entre pairs | `Node::sync_clock`, `tests/test_features.cpp` |
+| API C stable et liaisons Python, C#, Rust | `src/c_api.cpp`, `bindings/` |
+| Invitations signées et expirables, révocation | `include/zephyr/invitation.hpp`, `tests/test_invitation.cpp` |
+| Migration de connexion, `probe_path`, avis de déplacement via le relais | `tests/test_migration.cpp`, `tests/test_path_probe.cpp` |
+| Découverte LAN par diffusion | `include/zephyr/lan_discovery.hpp`, `tests/test_lan_discovery.cpp` |
+| `zephyr/extras` : delta, interpolation, RPC, coroutines | `include/zephyr/extras/`, `tests/test_extras.cpp` |
+| Hole punching manuel, perforation avec adresse locale, NAT keepalive | `probe/punch.hpp`, `tests/test_node.cpp` |
+| Événements de pipeline : piles de trames, paquets multi-trames, empaquetage | `tests/test_core.cpp`, `tests/test_features.cpp` |
+| Envois en file vers le thread réseau (`Queued`, `Auto`) | `tests/test_features.cpp` |
+| Verrou global retiré du chemin d'envoi (`peers_mutex_`, statistiques atomiques) | `tests/test_features.cpp` |
+| Minuterie haute résolution et événement de réveil sous Windows | `src/platform/net.cpp` |
+
+Les éléments de performance faits (lecture par lots, pertes, acquittements, I/O hors du verrou) sont dans
+[PROTOCOL.md](PROTOCOL.md) avec leurs mesures.
+
+## Essayé et abandonné (ne pas refaire sans nouvelle mesure)
+
+| Piste | Résultat | Où |
+|---|---|---|
+| Réutiliser le tampon de lot UDP (au lieu du pool) | Gain sous le bruit (< 2 %). Retiré : garder un tampon de 90 Ko par pair coûte trop quand les pairs sont calmes. Peut compter si le verrou du pool est contendu. | PROTOCOL |
+| Lecture par `recvmmsg` (G0) | `recvfrom` ne pèse que 5,9 % des échantillons d'un flood. Le déficit de réception vient du tampon du noyau (`rmem_max`), pas des appels. À reconsidérer avec une vraie carte réseau. | PROTOCOL |
+| Traiter la réception en fin de lot (G3 complet) | +0,5 µs (5 %) sur les allers-retours : `recvfrom` placé devant chaque callback. Retiré. | LANES, PROTOCOL |
+| Un acquittement sur deux paquets | Non retenu : le délai de 250 µs et un acquittement tous les 16 suffisent. | PROTOCOL |
+| Limite de 64 plages d'acquittement au lieu de 16 | Aucun gain mesurable, même au pire point (30 % de pertes, 50 % de réordonnancement). On garde 16. | PROTOCOL |
+| Pacing (token bucket, F2) | Ne paie pas sur Windows : la minuterie (≈ 1 ms) ne permet pas d'étaler les paquets. Désactivé par défaut. | PROTOCOL |
+| Mode d'envoi `Auto` par défaut (inline sous 1 Ko, file au-delà) | Ajoute un saut de thread à chaque gros message : régression pour qui n'a rien demandé. Le défaut reste `Inline`. | PROTOCOL |
+| Mbed TLS AES-GCM comme accélération | Aussi rapide que Monocypher (2,2 ns/octet) : aucun intérêt. | PROTOCOL |
+| BCrypt AES-GCM (Windows) | Coût fixe par appel, pas de gain pour les petits messages. | PROTOCOL |
+| BCrypt ChaCha20-Poly1305 | Seulement 1,45× plus rapide que Monocypher. | PROTOCOL |
+| Lot `seal_batch()` / `open_batch()` (A5) | Ne sort que quelques ns. Remplacé par des optimisations dans `aes_gcm.cpp`. | PROTOCOL |
+| Rekey par message explicite ou bit de phase (style QUIC) | Demande une machine à états et laisse passer des paquets rejoués. Rejeté au profit de l'époque implicite. | PROTOCOL |
+| Seuil d'échecs de déchiffrement bas (quelques centaines) | Un attaquant hors chemin couperait n'importe quelle session à bon marché. Les seuils de RFC 9001 sont retenus. | PROTOCOL |
+
+## Critères de succès
+
+Repris de la conception initiale. Les valeurs de la colonne « Référence » viennent de la comparaison d'avant les
+optimisations de la version 2 ([COMPARISON.md](COMPARISON.md)) et ne sont pas re-mesurées.
+
+| Métrique | Cible | Référence (avant) |
+|---|---|---|
+| Scène, 1 000 objets, p50 | < 100 µs | 272 µs |
+| Coût d'envoi sur l'appelant, 1 000 objets | < 15 µs | 169 µs (18 µs en `Queued` mesuré depuis) |
+| Fiable 40 B, débit | > 3,6 M msg/s | 208 K/s (1,72 M en flood `Queued` non fiable, 1,57 M fiable, depuis) |
+| Gros transfert fiable, 64 KiB | > 475 MiB/s | 167 MiB/s |
+| Fiable, 1 % de perte, p99 | < 1,7 ms | 4,3 ms (≈ 0,25 ms sur loopback depuis) |
+| Scène, 100 objets, p50 | ≤ 41 µs | 53 µs |
+| Non fiable, 5 % de perte, p99 | ≤ 90 µs | 111 µs |
+| Connexion | ≤ 912 µs | 983 µs |
+
+Règle : pour les lignes où ENet est le meilleur (il ne chiffre rien), une égalité dans le bruit compte comme atteint.
+
+Méthode après chaque étape : tous les tests en Release, en Debug avec ASan et UBSan, et avec TSan ; `zephyr_bench --repeat 3`
+contre l'étape précédente ; mesures sur machine calme, plusieurs passes entrelacées.

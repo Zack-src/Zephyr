@@ -6,7 +6,7 @@
 //
 // Each side registers (room, key); the server answers with the address it saw, and once both are in the room it sends
 // each the other's address and key with a start delay, then forgets the room. See include/zephyr/rendezvous.hpp for the
-// protocol and the abuse limits, docs/TODO_RENDEZVOUS.md for the deployment.
+// protocol and the abuse limits, docs/PROTOCOL.md (section 9) and docs/TEST_REEL.md for the deployment.
 
 #include <atomic>
 #include <chrono>

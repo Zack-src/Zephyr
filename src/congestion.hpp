@@ -57,7 +57,7 @@ public:
     // (RFC 9002), or 2 ms of sending at the current rate when that is more: the loop wakes with a granularity of about
     // a millisecond (WSAPoll rounds up), and a smaller burst would cap the rate at burst / granularity. Off when congestion control is off, before the first round trip sample, and below 1 ms of round trip
     // (loopback, LAN: a timer cannot be that precise, and msquic does the same). Opt-in (NodeConfig::pacing): see the
-    // measurements in docs/OPTIMIZATION_PLAN_V2.md.
+    // measurements in docs/PROTOCOL.md (section 5).
     static constexpr double kPaceBurst = 10.0;
     static constexpr double kPaceSlack = 0.002;  // seconds of sending allowed as a burst
     static constexpr Clock::duration kPaceMinRtt = std::chrono::milliseconds(1);

@@ -1,5 +1,10 @@
 # Zephyr compared with conventional P2P stacks
 
+> **Snapshot, not current.** These figures were measured before the optimisation work of protocol 4 to 6 (AES-GCM,
+> packing, congestion control, lock-free send path). They are kept as the reference the success criteria in
+> [ROADMAP.md](ROADMAP.md) were written against. The tool `zephyr_compare` (`bench/compare/`) is **not in the repository**
+> at the moment; re-running the comparison means restoring it first (see the roadmap).
+
 `bench/compare/` builds `zephyr_compare`. It runs the same scenarios against six stacks:
 
 - Zephyr UDP;
@@ -21,7 +26,7 @@ The dependencies are downloaded at configure time (CMake `FetchContent`, plus th
 
 ## Method
 
-- Both peers run in one process on loopback, on the machine described in `docs/PERFORMANCE_PLAN.md`. Median of 3 full passes.
+- Both peers run in one process on loopback, on a Ryzen 9 7900X3D with Windows 11 and MSVC, Release. Median of 3 full passes.
 - Each stack is used the usual way, with no tuning:
 
 | Stack | Unreliable messages | Reliable messages |
@@ -71,7 +76,7 @@ Scene rows use the unreliable mode when the stack has one, and the reliable mode
 **Where it is behind, and why**
 
 - **Large frames:** a 1,000-object scene takes 272 µs, versus 104–153 µs for QUIC, ENet and TLS.
-  - Each 1.4 KiB datagram is encrypted with portable ChaCha20-Poly1305 (~3.7 µs, see the performance plan). QUIC and TLS use AES-GCM with AES-NI, and ENet does no encryption.
+  - Each 1.4 KiB datagram is encrypted with portable ChaCha20-Poly1305 (~3.7 µs at the time; AES-GCM is now used on AES-NI machines). QUIC and TLS use AES-GCM with AES-NI, and ENet does no encryption.
   - Each datagram also costs one `sendto`.
 - **Bulk throughput:** 167 MiB/s versus 357–475 MiB/s for TLS and QUIC.
   - The cipher caps every Zephyr path at about 400 MiB/s. Zephyr TCP spends 94% of its time in it and reaches 372 MiB/s, level with TLS, whose Mbed TLS AES-GCM is no faster per byte.
@@ -83,7 +88,7 @@ Scene rows use the unreliable mode when the stack has one, and the reliable mode
 
 **What this suggests for Zephyr, in order of impact on the use case**
 
-1. **A faster cipher.** AES-256-GCM through AES-NI, or a SIMD ChaCha20. This is the main cause of the gap on large frames, and the cap on bulk throughput. Mbed TLS AES-GCM measured 2.2 ns/B, the same as Monocypher, which is why Zephyr TCP and TLS are level. The rest of the UDP gap comes from per-datagram costs. See `docs/OPTIMIZATION_PLAN_V2.md`.
+1. **A faster cipher.** AES-256-GCM through AES-NI, or a SIMD ChaCha20. This is the main cause of the gap on large frames, and the cap on bulk throughput. Mbed TLS AES-GCM measured 2.2 ns/B, the same as Monocypher, which is why Zephyr TCP and TLS are level. The rest of the UDP gap comes from per-datagram costs. Progress since then, and what is still open: [PROTOCOL.md](PROTOCOL.md) (section 2) and [ROADMAP.md](ROADMAP.md).
 2. **Packing several small messages into one datagram,** within a frame.
 3. **Optional worker-thread sending as the default for large messages,** to keep the render thread free like msquic does.
 4. **Time-based loss detection (RACK-style) and a lower minimum RTO,** to improve the p99 under light loss.

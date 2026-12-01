@@ -97,7 +97,7 @@ Le serveur affiche au démarrage son port, sa clé publique et la version du pro
 zephyr_probe_server 0.2.0
 listening on 0.0.0.0:9000 (TCP and UDP)
 identity 3f0c...b7a1
-protocol 2, Ctrl-C to stop
+protocol 6, Ctrl-C to stop
 ```
 
 Il tourne jusqu'à `Ctrl-C` (`SIGINT`/`SIGTERM`), accepte plusieurs clients successifs ou simultanés, et journalise
@@ -186,8 +186,7 @@ Quand ça échoue :
 | `STUN lookup failed` | UDP sortant vers `stun.l.google.com:19302` bloqué : essayer `--stun` avec un autre serveur. |
 | `timeout after 180000 ms: the peer did not start in time` | l'autre n'a pas collé la ligne à temps, ou une des lignes était fausse (IP, port ou clé recopiés de travers). |
 
-Le mode manuel reste disponible ; le serveur de rendez-vous ci-dessous évite le copier-coller. Le plan de la suite
-(relais) est dans `docs/TODO_RENDEZVOUS.md`.
+Le mode manuel reste disponible ; le serveur de rendez-vous ci-dessous évite le copier-coller. Les points restant à valider sont dans `docs/ROADMAP.md`.
 
 ### Hole punching avec un serveur de rendez-vous : `zephyr_rendezvous`
 
@@ -523,10 +522,11 @@ démarrage et rappelée par `zephyr_probe` dans la ligne `hello`.
 ## Limites
 
 - IPv4 par défaut ; `--ipv6` active la double pile (voir le tableau « Tests qui demandent une personne »).
-- Hole punching en UDP seulement (manuel ou via `zephyr_rendezvous`), sans relais : derrière un NAT symétrique ou un
-  CGNAT, une des deux machines doit être joignable. Le serveur de rendez-vous n'a été essayé qu'en local (loopback),
-  pas encore sur un VPS entre deux box.
-- UDP : 60 Kio maximum par message contrôlé (fragmentation), 1400 octets par paquet, pas de découverte du MTU.
+- Hole punching en UDP seulement (manuel ou via `zephyr_rendezvous`). Le relais (`--relay`) prend le relais quand la
+  perforation échoue, mais il n'a pas encore été essayé derrière un vrai NAT symétrique ou CGNAT. Le serveur de
+  rendez-vous n'a été essayé qu'en local (loopback), pas encore sur un VPS entre deux box.
+- UDP : 60 Kio maximum par message contrôlé (fragmentation), Découverte du MTU du chemin activée par défaut
+  (`NodeConfig::mtu_discovery`) : la taille des paquets monte jusqu'à la MTU mesurée, la ligne `path MTU found` le montre.
 - La perte simulée ne s'applique qu'aux envois du client (phase `udp-loss`) ; elle ne modélise pas la perte sur le
   chemin retour.
 - Le test de débit utilise des messages de taille fixe générés à la volée : il ne remplace pas un test applicatif avec

@@ -144,7 +144,7 @@ struct NodeConfig {
     bool congestion_control = true;
     // Spreads the packets the window allows over the round trip instead of sending them in bursts (needs
     // congestion_control; inactive below 1 ms of round trip). Off by default: it helps a path with a shallow queue and
-    // costs throughput on long paths, see docs/OPTIMIZATION_PLAN_V2.md (F2).
+    // costs throughput on long paths, see docs/PROTOCOL.md (section 5).
     bool pacing = false;
 
     // Channel priorities and weights for the reliable UDP pieces that wait for room in the congestion window (F6). Off:
