@@ -4,6 +4,7 @@
 #include <future>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "test.hpp"
@@ -122,7 +123,7 @@ ZTEST(rendezvous_service_requires_an_invitation_when_it_trusts_an_issuer) {
     const Identity issuer;
     RendezvousConfig config;
     config.trusted_issuers = {issuer.public_key()};
-    RendezvousService service(config);
+    RendezvousService service(std::move(config));  // a copy trips a false -Warray-bounds in g++ 13
     ZCHECK(service.start(0, "127.0.0.1"));
     const Endpoint server = loopback(service.port());
 
@@ -164,7 +165,7 @@ ZTEST(rendezvous_service_lets_an_invitation_meet_only_the_key_it_names) {
     const Identity issuer;
     RendezvousConfig config;
     config.trusted_issuers = {issuer.public_key()};
-    RendezvousService service(config);
+    RendezvousService service(std::move(config));  // a copy trips a false -Warray-bounds in g++ 13
     ZCHECK(service.start(0, "127.0.0.1"));
     const Endpoint server = loopback(service.port());
 
@@ -208,7 +209,7 @@ ZTEST(rendezvous_service_refuses_a_revoked_invitation_and_an_expired_one) {
     RendezvousConfig config;
     config.trusted_issuers = {issuer.public_key()};
     config.unix_time = [&] { return clock.load(); };
-    RendezvousService service(config);
+    RendezvousService service(std::move(config));  // a copy trips a false -Warray-bounds in g++ 13
     ZCHECK(service.start(0, "127.0.0.1"));
     const Endpoint server = loopback(service.port());
 
