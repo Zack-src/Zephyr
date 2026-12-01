@@ -264,7 +264,7 @@ namespace {
 
 struct RpcPair {
     RpcPair() : server_rpc(server), client_rpc(client) {
-        server.on_peer_connected([this](PeerHandle p) { to_client = p; });
+        server.on_peer_connected([this](PeerHandle) { server_connected = true; });
         server.on_message([this](PeerHandle p, std::span<const Byte> d, MessageInfo i) {
             server_rpc.handle(p, d, i);
         });
@@ -278,14 +278,14 @@ struct RpcPair {
         if (!peer) return false;
         to_server = peer.value();
         // Both ends must be established: a send on a peer still in its handshake fails with PeerNotReady.
-        return ztest::wait_until([&] { return to_client.valid() && client.peer_identity(to_server); });
+        return ztest::wait_until([&] { return server_connected.load() && client.peer_identity(to_server); });
     }
     Node server;
     Node client;
     Rpc server_rpc;
     Rpc client_rpc;
     PeerHandle to_server;
-    PeerHandle to_client;
+    std::atomic<bool> server_connected{false};  // set by the server's network thread
     std::atomic<int> other{0};
 };
 
