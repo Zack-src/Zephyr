@@ -107,7 +107,7 @@ jobs:
 
   macos:
     name: macOS, Makefile (clang)
-    runs-on: macos-14
+    runs-on: macos-15
     # Not tried on a Mac yet: until the first green run this job reports but does not block.
     continue-on-error: true
     steps:
