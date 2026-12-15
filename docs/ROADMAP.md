@@ -141,7 +141,7 @@ Tests à écrire :
 
 Fait : niveaux de protection, clé partagée (PSK), clé par message, rotation par nombre de paquets et par durée,
 nouvel échange DH signé en cours de session (`Node::rekey`, `fresh_keys_every`, protocole 8 ; récupération après
-compromission), voir `docs/PROTOCOL.md` section 6. Vérifié : 281 tests (Linux), TSan propre sur la suite complète.
+compromission), voir `docs/PROTOCOL.md` section 6. Vérifié : 281 tests (Linux), 268 (Windows MSVC), TSan propre sur la suite complète, fuzz `session_frames` 90 s sans crash (1,9 M exécutions).
 
 ## Fait (résumé)
 
