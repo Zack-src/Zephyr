@@ -24,12 +24,13 @@ from typing import Iterator, List, Optional, Sequence
 __all__ = [
     "Node", "Event", "PeerStats", "RendezvousResult", "ZephyrError", "abi_version", "version", "identity_public_key",
     "issue_invitation", "TCP", "UDP", "SEND_NONE", "SEND_COMPRESS", "SEND_RELIABLE", "SEND_LOW_LATENCY",
-    "SEND_SEQUENCED", "SEND_UNORDERED", "SEND_DEFERRED", "SEND_QUEUED", "SEND_INLINE", "EVENT_CONNECTED",
+    "SEND_SEQUENCED", "SEND_UNORDERED", "SEND_DEFERRED", "SEND_QUEUED", "SEND_INLINE", "EVENT_CONNECTED", "ENCRYPTED", "AUTHENTICATED", "UNPROTECTED",
     "EVENT_DISCONNECTED", "EVENT_MESSAGE", "EVENT_ERROR", "EVENT_MIGRATED", "MESSAGE_RELIABLE", "MESSAGE_COMPRESSED",
     "MESSAGE_UDP",
 ]
 
 C_ABI_VERSION = 1
+ENCRYPTED, AUTHENTICATED, UNPROTECTED = 0, 1, 2  # protection levels of a connection
 
 TCP, UDP = 0, 1
 SEND_NONE, SEND_COMPRESS, SEND_RELIABLE, SEND_LOW_LATENCY = 0, 1, 2, 4
@@ -54,7 +55,19 @@ class _Config(ctypes.Structure):
         ("mtu_discovery", ctypes.c_int32), ("allow_migration", ctypes.c_int32), ("enable_lanes", ctypes.c_int32),
         ("identity_seed", ctypes.POINTER(ctypes.c_uint8)), ("idle_timeout_ms", ctypes.c_uint32),
         ("handshake_timeout_ms", ctypes.c_uint32), ("max_pending_events", ctypes.c_uint32),
-        ("reserved1", ctypes.c_uint32),
+        ("reserved1", ctypes.c_uint32), ("allow_authenticated_only", ctypes.c_int32),
+        ("allow_unprotected", ctypes.c_int32), ("pre_shared_key", ctypes.POINTER(ctypes.c_uint8)),
+        ("rekey_interval_ms", ctypes.c_uint32), ("fresh_keys_interval_ms", ctypes.c_uint32),
+    ]
+
+
+class _ConnectOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32), ("transport", ctypes.c_int32), ("protection", ctypes.c_int32),
+        ("hole_punch", ctypes.c_int32), ("expected_key", ctypes.POINTER(ctypes.c_uint8)),
+        ("pre_shared_key", ctypes.POINTER(ctypes.c_uint8)), ("per_message_keys", ctypes.c_int32),
+        ("reserved0", ctypes.c_uint32), ("rekey_after_packets", ctypes.c_uint64),
+        ("rekey_interval_ms", ctypes.c_uint32), ("fresh_keys_interval_ms", ctypes.c_uint32),
     ]
 
 
@@ -74,6 +87,7 @@ class _PeerStats(ctypes.Structure):
         ("rtt_variation_us", ctypes.c_int64), ("min_rtt_us", ctypes.c_int64), ("loss_rate", ctypes.c_double),
         ("congestion_window", ctypes.c_uint32), ("packets_in_flight", ctypes.c_uint32),
         ("delivery_rate", ctypes.c_uint64), ("congestion_events", ctypes.c_uint64),
+        ("protection", ctypes.c_int32), ("reserved0", ctypes.c_uint32), ("key_exchanges", ctypes.c_uint64),
     ]
 
 
@@ -113,6 +127,8 @@ class PeerStats:
     packets_in_flight: int
     delivery_rate: int
     congestion_events: int
+    protection: int = 0       # ENCRYPTED, AUTHENTICATED or NONE
+    key_exchanges: int = 0    # fresh key exchanges completed on this session
 
 
 @dataclass
@@ -175,6 +191,10 @@ def _lib():
         "zephyr_node_connect_candidates": (ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p),
                                                             ctypes.c_size_t, ctypes.c_int32, ctypes.c_int32, u8p,
                                                             ctypes.POINTER(ctypes.c_uint64)]),
+        "zephyr_connect_options_default": (None, [ctypes.POINTER(_ConnectOptions)]),
+        "zephyr_node_connect_ex": (ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_size_t,
+                                                    ctypes.POINTER(_ConnectOptions), ctypes.POINTER(ctypes.c_uint64)]),
+        "zephyr_node_rekey": (ctypes.c_int32, [ctypes.c_void_p, ctypes.c_uint64]),
         "zephyr_node_disconnect": (ctypes.c_int32, [ctypes.c_void_p, ctypes.c_uint64]),
         "zephyr_node_send": (ctypes.c_int32, [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t,
                                               ctypes.c_uint32, ctypes.c_uint8]),
@@ -248,7 +268,10 @@ class Node:
     def __init__(self, port: int = 0, bind_address: Optional[str] = None, enable_ipv6: bool = False,
                  enable_compression: bool = True, mtu_discovery: bool = True, allow_migration: bool = True,
                  enable_lanes: bool = False, identity_seed: Optional[bytes] = None, idle_timeout_ms: int = 0,
-                 handshake_timeout_ms: int = 0, max_pending_events: int = 0):
+                 handshake_timeout_ms: int = 0, max_pending_events: int = 0,
+                 allow_authenticated_only: bool = False, allow_unprotected: bool = False,
+                 pre_shared_key: Optional[bytes] = None, rekey_interval_ms: int = 0,
+                 fresh_keys_interval_ms: int = 0):
         lib = _lib()
         config = _Config()
         lib.zephyr_config_default(ctypes.byref(config))
@@ -269,6 +292,13 @@ class Node:
             config.handshake_timeout_ms = handshake_timeout_ms
         if max_pending_events:
             config.max_pending_events = max_pending_events
+        config.allow_authenticated_only = int(allow_authenticated_only)
+        config.allow_unprotected = int(allow_unprotected)
+        self._psk = _bytes32(pre_shared_key, "pre_shared_key") if pre_shared_key else None
+        if self._psk is not None:
+            config.pre_shared_key = ctypes.cast(self._psk, ctypes.POINTER(ctypes.c_uint8))
+        config.rekey_interval_ms = rekey_interval_ms
+        config.fresh_keys_interval_ms = fresh_keys_interval_ms
         self._handle = lib.zephyr_node_create(ctypes.byref(config))
         if not self._handle:
             raise ZephyrError(1, "creating a node")
@@ -314,6 +344,34 @@ class Node:
                                           ctypes.byref(peer)), f"connecting to {address}")
         return peer.value
 
+    def connect_secure(self, address: str, transport: int = UDP, protection: int = ENCRYPTED,
+                       expected_key: Optional[bytes] = None, pre_shared_key: Optional[bytes] = None,
+                       per_message_keys: bool = False, rekey_after_packets: int = 0, rekey_interval_ms: int = 0,
+                       fresh_keys_interval_ms: int = 0, hole_punch: bool = False) -> int:
+        """A connection with its own protection level and key policy (see the security section of the README)."""
+        options = _ConnectOptions()
+        _lib().zephyr_connect_options_default(ctypes.byref(options))
+        options.transport = transport
+        options.protection = protection
+        options.hole_punch = int(hole_punch)
+        keep = [_bytes32(k, n) if k else None for k, n in ((expected_key, "expected_key"), (pre_shared_key, "pre_shared_key"))]
+        for field, value in (("expected_key", keep[0]), ("pre_shared_key", keep[1])):
+            if value is not None:
+                setattr(options, field, ctypes.cast(value, ctypes.POINTER(ctypes.c_uint8)))
+        options.per_message_keys = int(per_message_keys)
+        options.rekey_after_packets = rekey_after_packets
+        options.rekey_interval_ms = rekey_interval_ms
+        options.fresh_keys_interval_ms = fresh_keys_interval_ms
+        addresses = (ctypes.c_char_p * 1)(address.encode())
+        peer = ctypes.c_uint64(0)
+        _check(_lib().zephyr_node_connect_ex(self._h(), addresses, 1, ctypes.byref(options), ctypes.byref(peer)),
+               f"connecting to {address}")
+        return peer.value
+
+    def rekey(self, peer: int) -> None:
+        """Starts a fresh key exchange with the peer now (from either end); see PeerStats.key_exchanges."""
+        _check(_lib().zephyr_node_rekey(self._h(), peer), "rekeying")
+
     def connect_candidates(self, addresses: Sequence[str], transport: int = UDP, hole_punch: bool = False,
                            expected_key: Optional[bytes] = None) -> int:
         array = (ctypes.c_char_p * len(addresses))(*[a.encode() for a in addresses])
@@ -357,7 +415,7 @@ class Node:
         _check(_lib().zephyr_peer_stats_get(self._h(), peer, ctypes.byref(stats)))
         return PeerStats(stats.path_mtu, stats.rtt_us, stats.rtt_variation_us, stats.min_rtt_us, stats.loss_rate,
                          stats.congestion_window, stats.packets_in_flight, stats.delivery_rate,
-                         stats.congestion_events)
+                         stats.congestion_events, stats.protection, stats.key_exchanges)
 
     def probe_path(self, peer: int, address: str) -> None:
         _check(_lib().zephyr_node_probe_path(self._h(), peer, address.encode()))

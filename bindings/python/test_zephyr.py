@@ -36,6 +36,24 @@ class ZephyrBindingTest(unittest.TestCase):
         a, _ = self.make_pair()
         self.assertEqual(a.public_key, zephyr.identity_public_key(seed))
 
+    def test_security_options_and_fresh_keys(self):
+        key = bytes(range(32))
+        a, b = self.make_pair(allow_authenticated_only=True, pre_shared_key=key)
+        peer = a.connect_secure(f"127.0.0.1:{b.port}", zephyr.UDP, zephyr.AUTHENTICATED, per_message_keys=True)
+        a.wait_for(zephyr.EVENT_CONNECTED)
+        b.wait_for(zephyr.EVENT_CONNECTED)
+        a.rekey(peer)
+        deadline = time.time() + 10
+        while a.peer_stats(peer).key_exchanges == 0 and time.time() < deadline:
+            a.poll(0.02)
+        stats = a.peer_stats(peer)
+        self.assertEqual(stats.key_exchanges, 1)
+        self.assertEqual(stats.protection, zephyr.AUTHENTICATED)
+        a.send(peer, b"after the exchange")
+        self.assertEqual(b.wait_for(zephyr.EVENT_MESSAGE).data, b"after the exchange")
+        with self.assertRaises(zephyr.ZephyrError):
+            a.connect_secure(f"127.0.0.1:{b.port}", zephyr.UDP, zephyr.UNPROTECTED)  # not allowed on this node
+
     def test_udp_session_messages_and_stats(self):
         a, b = self.make_pair()
         peer = a.connect(f"127.0.0.1:{b.port}", zephyr.UDP, expected_key=b.public_key)

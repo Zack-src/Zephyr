@@ -241,6 +241,15 @@ zephyr_node* zephyr_node_create(const zephyr_config* config) {
             std::memcpy(seed.data(), defaults.identity_seed, seed.size());
             node_config.identity = Identity(seed);
         }
+        node_config.allow_authenticated_only = defaults.allow_authenticated_only != 0;
+        node_config.allow_unprotected = defaults.allow_unprotected != 0;
+        if (defaults.pre_shared_key != nullptr) {
+            std::array<Byte, 32> psk{};
+            std::memcpy(psk.data(), defaults.pre_shared_key, psk.size());
+            node_config.pre_shared_key = psk;
+        }
+        node_config.rekey_interval = std::chrono::milliseconds(defaults.rekey_interval_ms);
+        node_config.fresh_keys_interval = std::chrono::milliseconds(defaults.fresh_keys_interval_ms);
         if (defaults.idle_timeout_ms != 0) node_config.idle_timeout = std::chrono::milliseconds(defaults.idle_timeout_ms);
         if (defaults.handshake_timeout_ms != 0) {
             node_config.handshake_timeout = std::chrono::milliseconds(defaults.handshake_timeout_ms);
@@ -330,6 +339,68 @@ int32_t zephyr_node_connect(zephyr_node* node, const char* address, int32_t tran
         if (!handle) return status_of(handle.error());
         if (peer != nullptr) *peer = peer_of(*handle);
         return ZEPHYR_OK;
+    });
+}
+
+void zephyr_connect_options_default(zephyr_connect_options* options) {
+    if (options == nullptr) return;
+    std::memset(options, 0, sizeof(*options));
+    options->struct_size = sizeof(zephyr_connect_options);
+    options->transport = ZEPHYR_TCP;
+}
+
+int32_t zephyr_node_connect_ex(zephyr_node* node, const char* const* addresses, size_t count,
+                               const zephyr_connect_options* given, zephyr_peer* peer) {
+    if (node == nullptr || addresses == nullptr || count == 0 || count > 16 || given == nullptr ||
+        given->struct_size < offsetof(zephyr_connect_options, reserved0)) {
+        return ZEPHYR_ERR_INVALID_ARGUMENT;
+    }
+    zephyr_connect_options o;
+    zephyr_connect_options_default(&o);
+    std::memcpy(&o, given, std::min<std::size_t>(given->struct_size, sizeof(o)));
+    if (o.transport != ZEPHYR_TCP && o.transport != ZEPHYR_UDP) return ZEPHYR_ERR_INVALID_ARGUMENT;
+    if (o.protection != ZEPHYR_PROTECTION_ENCRYPTED && o.protection != ZEPHYR_PROTECTION_AUTHENTICATED &&
+        o.protection != ZEPHYR_PROTECTION_NONE) {
+        return ZEPHYR_ERR_INVALID_ARGUMENT;
+    }
+    return guarded([&]() -> int32_t {
+        std::vector<Endpoint> endpoints;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (addresses[i] == nullptr) return ZEPHYR_ERR_INVALID_ARGUMENT;
+            const auto parsed = Endpoint::parse(addresses[i]);
+            if (!parsed) return status_of(parsed.error());
+            endpoints.push_back(*parsed);
+        }
+        ConnectOptions options;
+        options.transport = o.transport == ZEPHYR_UDP ? Transport::Udp : Transport::Tcp;
+        options.protection = o.protection == ZEPHYR_PROTECTION_NONE            ? Protection::None
+                             : o.protection == ZEPHYR_PROTECTION_AUTHENTICATED ? Protection::Authenticated
+                                                                               : Protection::Encrypted;
+        options.hole_punch = o.hole_punch != 0;
+        PublicKey key{};
+        if (read_key(o.expected_key, key)) options.expected_key = key;
+        if (o.pre_shared_key != nullptr) {
+            std::array<Byte, 32> psk{};
+            std::memcpy(psk.data(), o.pre_shared_key, psk.size());
+            options.pre_shared_key = psk;
+        }
+        options.per_message_keys = o.per_message_keys != 0;
+        options.rekey_after_packets = o.rekey_after_packets;
+        options.rekey_interval = std::chrono::milliseconds(o.rekey_interval_ms);
+        options.fresh_keys_interval = std::chrono::milliseconds(o.fresh_keys_interval_ms);
+        auto handle = endpoints.size() == 1 ? node->node.connect(endpoints.front(), options)
+                                            : node->node.connect_candidates(endpoints, options);
+        if (!handle) return status_of(handle.error());
+        if (peer != nullptr) *peer = peer_of(*handle);
+        return ZEPHYR_OK;
+    });
+}
+
+int32_t zephyr_node_rekey(zephyr_node* node, zephyr_peer peer) {
+    if (node == nullptr) return ZEPHYR_ERR_INVALID_ARGUMENT;
+    return guarded([&]() -> int32_t {
+        const auto result = node->node.rekey(handle_of(peer));
+        return result ? ZEPHYR_OK : status_of(result.error());
     });
 }
 
@@ -444,6 +515,10 @@ int32_t zephyr_peer_stats_get(const zephyr_node* node, zephyr_peer peer, zephyr_
         full.packets_in_flight = got->packets_in_flight;
         full.delivery_rate = got->delivery_rate;
         full.congestion_events = got->congestion_events;
+        full.protection = got->protection == Protection::None            ? ZEPHYR_PROTECTION_NONE
+                          : got->protection == Protection::Authenticated ? ZEPHYR_PROTECTION_AUTHENTICATED
+                                                                         : ZEPHYR_PROTECTION_ENCRYPTED;
+        full.key_exchanges = got->key_exchanges;
         const uint32_t size = stats->struct_size;
         std::memcpy(stats, &full, std::min<std::size_t>(size, sizeof(full)));
         stats->struct_size = size;

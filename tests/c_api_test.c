@@ -127,6 +127,65 @@ int main(void) {
         CHECK(event.status != ZEPHYR_OK);
     }
 
+    /* Security options: authenticated-only with a pre-shared key and per-message keys, then a fresh key exchange. */
+    {
+        zephyr_config config;
+        zephyr_connect_options options;
+        zephyr_node* c;
+        zephyr_node* d;
+        zephyr_peer to_d = 0;
+        zephyr_peer_stats secure;
+        uint8_t psk[32];
+        const char* addresses[1];
+        char where[64];
+        memset(psk, 7, sizeof(psk));
+        zephyr_config_default(&config);
+        config.bind_address = "127.0.0.1";
+        config.allow_authenticated_only = 1;
+        config.pre_shared_key = psk;
+        c = zephyr_node_create(&config);
+        d = zephyr_node_create(&config);
+        CHECK(c != NULL && d != NULL);
+        if (c != NULL && d != NULL) {
+            CHECK(zephyr_node_start(c) == ZEPHYR_OK);
+            CHECK(zephyr_node_start(d) == ZEPHYR_OK);
+            snprintf(where, sizeof(where), "127.0.0.1:%u", (unsigned)zephyr_node_port(d));
+            addresses[0] = where;
+            zephyr_connect_options_default(&options);
+            options.transport = ZEPHYR_UDP;
+            options.protection = ZEPHYR_PROTECTION_AUTHENTICATED;
+            options.per_message_keys = 1;
+            CHECK(zephyr_node_connect_ex(c, addresses, 1, &options, &to_d) == ZEPHYR_OK);
+            CHECK(wait_event(c, ZEPHYR_EVENT_CONNECTED, &event));
+            CHECK(wait_event(d, ZEPHYR_EVENT_CONNECTED, &event));
+            CHECK(zephyr_node_send(c, to_d, (const uint8_t*)message, sizeof(message), ZEPHYR_SEND_RELIABLE, 0) == ZEPHYR_OK);
+            CHECK(wait_event(d, ZEPHYR_EVENT_MESSAGE, &event));
+            CHECK(event.length == sizeof(message));
+            CHECK(zephyr_node_rekey(c, to_d) == ZEPHYR_OK);
+            memset(&secure, 0, sizeof(secure));
+            for (i = 0; i < 100 && secure.key_exchanges == 0; ++i) {
+                secure.struct_size = sizeof(secure);
+                CHECK(zephyr_peer_stats_get(c, to_d, &secure) == ZEPHYR_OK);
+                if (secure.key_exchanges == 0) zephyr_node_poll_event(c, &event, 20);
+            }
+            CHECK(secure.key_exchanges == 1);
+            CHECK(secure.protection == ZEPHYR_PROTECTION_AUTHENTICATED);
+            CHECK(zephyr_node_send(c, to_d, (const uint8_t*)"after", 5, ZEPHYR_SEND_RELIABLE, 0) == ZEPHYR_OK);
+            CHECK(wait_event(d, ZEPHYR_EVENT_MESSAGE, &event));
+            CHECK(event.length == 5 && memcmp(event.data, "after", 5) == 0);
+
+            /* A node that does not allow the level refuses to ask for it; a bad value is an argument error. */
+            options.protection = ZEPHYR_PROTECTION_NONE;
+            CHECK(zephyr_node_connect_ex(c, addresses, 1, &options, &to_d) == ZEPHYR_ERR_INVALID_ARGUMENT);
+            options.protection = 9;
+            CHECK(zephyr_node_connect_ex(c, addresses, 1, &options, &to_d) == ZEPHYR_ERR_INVALID_ARGUMENT);
+            CHECK(zephyr_node_rekey(NULL, to_d) == ZEPHYR_ERR_INVALID_ARGUMENT);
+            CHECK(zephyr_node_rekey(c, 424242) == ZEPHYR_ERR_PEER_NOT_FOUND);
+        }
+        zephyr_node_destroy(c);
+        zephyr_node_destroy(d);
+    }
+
     /* Invitations: the buffer is checked. */
     {
         uint8_t buffer[400];

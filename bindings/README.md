@@ -20,6 +20,6 @@ Each test runs a UDP session and a TCP one on loopback with the real library: me
 path MTU found, a wrong pinned key refused, errors as exceptions, invitations.
 
 What the C API covers: nodes (TCP and UDP, IPv4 and IPv6), connections (one address, several at once, hole punching,
-through a relay), sends with every flag, broadcast, events, statistics, rendezvous, `probe_path`, invitations.
+through a relay), sends with every flag, broadcast, events, statistics, rendezvous, `probe_path`, invitations, protection levels, pre-shared key, key policy and fresh key exchanges (`zephyr_node_connect_ex`, `zephyr_node_rekey`). The Python binding wraps them (`connect_secure`, `rekey`); the C# and Rust bindings do not yet.
 What it does not (yet): running the rendezvous, relay and STUN servers (`zephyr_rendezvous` does that), LAN discovery,
 lanes configuration (`set_lane`), the clock synchronisation, the network conditioner.

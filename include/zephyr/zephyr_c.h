@@ -127,7 +127,33 @@ typedef struct zephyr_config {
     uint32_t handshake_timeout_ms;
     uint32_t max_pending_events; /* queued for zephyr_node_poll_event; past it the oldest are dropped */
     uint32_t reserved1;
+    /* Security (added later: a caller built against an older header leaves these at their defaults, all off). */
+    int32_t allow_authenticated_only; /* accept or ask for ZEPHYR_PROTECTION_AUTHENTICATED (data readable, any change detected) */
+    int32_t allow_unprotected;        /* accept or ask for ZEPHYR_PROTECTION_NONE (plain bytes, nothing checked) */
+    const uint8_t* pre_shared_key;    /* 32 bytes both ends hold beforehand, mixed into the keys; NULL: none */
+    uint32_t rekey_interval_ms;       /* new sending key after this long (0: off) */
+    uint32_t fresh_keys_interval_ms;  /* a new key exchange inside connections this node opens, this often (0: off) */
 } zephyr_config;
+
+#define ZEPHYR_PROTECTION_ENCRYPTED 0
+#define ZEPHYR_PROTECTION_AUTHENTICATED 1
+#define ZEPHYR_PROTECTION_NONE 2
+
+/* Per-connection options for zephyr_node_connect_ex; zephyr_connect_options_default sets the defaults (encrypted, no
+   per-connection key policy: the node's settings apply). */
+typedef struct zephyr_connect_options {
+    uint32_t struct_size;
+    int32_t transport;            /* ZEPHYR_TCP or ZEPHYR_UDP */
+    int32_t protection;           /* ZEPHYR_PROTECTION_* (the node must allow it) */
+    int32_t hole_punch;           /* UDP: the peer connects to this node at the same moment */
+    const uint8_t* expected_key;  /* 32 bytes the peer must have, or NULL */
+    const uint8_t* pre_shared_key; /* 32 bytes for this connection, or NULL: the node's */
+    int32_t per_message_keys;     /* a key of its own for every packet */
+    uint32_t reserved0;
+    uint64_t rekey_after_packets; /* packets one key lives (rounded up to a power of two; UDP: 512 minimum; 0: default) */
+    uint32_t rekey_interval_ms;   /* new sending key after this long (0: the node's) */
+    uint32_t fresh_keys_interval_ms; /* a fresh key exchange this often (0: the node's) */
+} zephyr_connect_options;
 
 typedef struct zephyr_event {
     uint32_t struct_size; /* the caller sets sizeof(zephyr_event) before the call */
@@ -156,6 +182,9 @@ typedef struct zephyr_peer_stats {
     uint32_t packets_in_flight;
     uint64_t delivery_rate;     /* bytes per second */
     uint64_t congestion_events;
+    int32_t protection;         /* ZEPHYR_PROTECTION_* the session agreed on */
+    uint32_t reserved0;
+    uint64_t key_exchanges;     /* fresh key exchanges completed on this session */
 } zephyr_peer_stats;
 
 typedef struct zephyr_rendezvous_result {
@@ -197,6 +226,13 @@ ZEPHYR_C_API int32_t zephyr_node_poll_event(zephyr_node* node, zephyr_event* eve
    ZEPHYR_EVENT_CONNECTED (or ZEPHYR_EVENT_ERROR). */
 ZEPHYR_C_API int32_t zephyr_node_connect(zephyr_node* node, const char* address, int32_t transport,
                                          const uint8_t* expected_key, zephyr_peer* peer);
+/* The same with every per-connection option: one address, or several of one peer at once (count 1 to 16). */
+ZEPHYR_C_API void zephyr_connect_options_default(zephyr_connect_options* options);
+ZEPHYR_C_API int32_t zephyr_node_connect_ex(zephyr_node* node, const char* const* addresses, size_t count,
+                                            const zephyr_connect_options* options, zephyr_peer* peer);
+/* Starts a fresh key exchange with the peer now (from either end); it completes a round trip later, see
+   zephyr_peer_stats.key_exchanges. ZEPHYR_ERR_INVALID_ARGUMENT for a session without protection. */
+ZEPHYR_C_API int32_t zephyr_node_rekey(zephyr_node* node, zephyr_peer peer);
 /* Several addresses of one peer at once (UDP or TCP): the first handshake to complete wins. hole_punch: UDP, for a peer
    that connects to this node at the same moment (after a rendezvous). */
 ZEPHYR_C_API int32_t zephyr_node_connect_candidates(zephyr_node* node, const char* const* addresses, size_t count,
