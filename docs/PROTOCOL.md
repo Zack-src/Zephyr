@@ -138,6 +138,12 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
 
 ## 6. Keys, rekeying and integrity
 
+- **Pre-shared key.** `NodeConfig::pre_shared_key` (or `ConnectOptions::pre_shared_key` for one connection) is 32 bytes both
+  ends hold beforehand. It keys the BLAKE2b that derives the session keys, so the key exchange alone is not enough to
+  read or join a session, and the signed handshake transcript carries a MAC of itself under the key, so a different key
+  fails at the first signature check, before either side is established. Bit 7 of the offer byte says the initiator uses
+  one: an end with a key refuses an offer without the flag and the other way round (`HandshakeFailed`). It works with
+  every protection level below.
 - **Protection levels.** A connection chooses what the session does to its data (`ConnectOptions::protection`): `Encrypted`
   (AES-256-GCM or ChaCha20-Poly1305, the default), `Authenticated` (suite 3, `AuthOnly`: data readable, 16-byte keyed
   BLAKE2b tag over nonce, header and data) or `None` (suite 4: data as is, zero tag, nothing checked). The initiator

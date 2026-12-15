@@ -25,7 +25,8 @@ bool NodeImpl::protection_allowed(Protection protection) const noexcept {
 }
 
 void NodeImpl::start_handshake(Peer& peer) {
-    peer.handshake.emplace(Handshake::Role::Initiator, identity_, suites_for(peer.protection, config_.enable_aes_gcm));
+    peer.handshake.emplace(Handshake::Role::Initiator, identity_, suites_for(peer.protection, config_.enable_aes_gcm),
+                           peer.psk ? &*peer.psk : node_psk());
     const auto init = peer.handshake->init();
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
 }

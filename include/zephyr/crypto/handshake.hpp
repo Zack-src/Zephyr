@@ -23,8 +23,14 @@ public:
     static constexpr std::size_t kInitSize = 33;
     static constexpr std::size_t kResponseSize = 129;
     static constexpr std::size_t kFinishSize = 96;
+    // Bit of the offer byte: the initiator mixes a pre-shared key into the keys.
+    static constexpr std::uint8_t kPskFlag = 0x80;
 
-    Handshake(Role role, const Identity& identity, std::uint8_t offered_suites = supported_suites());
+    // psk: a key both ends hold beforehand (null: none). It is mixed into the session keys, so a peer without it cannot
+    // derive them even with the right identity, and the offer says a key is used: both ends must agree, or the
+    // handshake fails at once instead of ending in unreadable packets.
+    Handshake(Role role, const Identity& identity, std::uint8_t offered_suites = supported_suites(),
+              const std::array<Byte, 32>* psk = nullptr);
     Handshake(const Handshake&) = delete;
     Handshake& operator=(const Handshake&) = delete;
     ~Handshake();
@@ -53,7 +59,9 @@ private:
     std::array<Byte, 32> ephemeral_public_{};
     std::array<Byte, 32> remote_ephemeral_{};
     bool has_remote_ = false;
-    std::uint8_t offered_ = 0;  // suites offered by the initiator
+    std::array<Byte, 32> psk_{};
+    bool has_psk_ = false;
+    std::uint8_t offered_ = 0;  // suites offered by the initiator (bits 0-3), and the PSK flag (kPskFlag)
     std::uint8_t own_suites_ = 0;
     CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
     PublicKey peer_identity_{};

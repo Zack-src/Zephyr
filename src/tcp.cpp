@@ -17,7 +17,7 @@ void NodeImpl::accept_tcp() {
         Peer& peer = create_peer(Transport::Tcp, accepted.value().remote, false);
         peer.socket = std::move(socket);
         peer.phase = Peer::Phase::Handshaking;
-        peer.handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites());
+        peer.handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites(), node_psk());
     }
 }
 

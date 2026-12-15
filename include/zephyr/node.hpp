@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -79,6 +80,11 @@ struct NodeConfig {
     // Ignored under SecurityLevel::Strict.
     bool allow_authenticated_only = false;
     bool allow_unprotected = false;
+    // A key both ends hold beforehand, 32 random bytes (random_bytes). It is mixed into every session's keys on top of
+    // the key exchange, so a peer without it cannot talk to this node, and a stolen identity key is not enough. Both ends
+    // must have one, or neither: a mismatch fails the handshake. Applies to every connection this node accepts or opens,
+    // unless ConnectOptions::pre_shared_key says otherwise for one connection.
+    std::optional<std::array<Byte, 32>> pre_shared_key;
 
     std::string bind_address = ZEPHYR_DEFAULT_BIND_ADDRESS;
     // Dual-stack IPv6 (roadmap F3): the node's TCP and UDP sockets accept and reach both IPv6 and IPv4 peers. The default
@@ -245,6 +251,8 @@ struct ConnectOptions {
     // What the session does to its data. Anything but Encrypted needs the matching NodeConfig flag, or connect fails
     // with Error::InvalidArgument. The other end must allow it as well.
     Protection protection = Protection::Encrypted;
+    // A key for this connection only, instead of NodeConfig::pre_shared_key.
+    std::optional<std::array<Byte, 32>> pre_shared_key;
 };
 
 // Node::rendezvous (roadmap F1). The registration is sent from the node's UDP socket, so the address the server sees is

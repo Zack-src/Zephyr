@@ -936,6 +936,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                 peer.punch = options.hole_punch;
                 peer.expected_key = options.expected_key;
                 peer.protection = options.protection;
+                peer.psk = options.pre_shared_key;
                 peer.group = group;
                 start_handshake(peer);
                 if (!first) first = PeerHandle{peer.id};
@@ -964,6 +965,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
     Peer& peer = create_peer(Transport::Tcp, endpoint, true);
     peer.expected_key = options.expected_key;
     peer.protection = options.protection;
+    peer.psk = options.pre_shared_key;
     peer.group = group;
     peer.socket = std::move(socket);
     if (state.value() == net::ConnectState::Connected) {
@@ -995,12 +997,14 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     existing->punch = options.hole_punch;
                     existing->expected_key = options.expected_key;
                     existing->protection = options.protection;
+                    existing->psk = options.pre_shared_key;
                     return PeerHandle{existing->id};
                 }
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
                 peer.punch = options.hole_punch;
                 peer.expected_key = options.expected_key;
                 peer.protection = options.protection;
+                peer.psk = options.pre_shared_key;
                 start_handshake(peer);
                 wake();
                 return PeerHandle{peer.id};

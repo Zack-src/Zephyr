@@ -193,3 +193,107 @@ ZTEST(strict_security_refuses_weaker_protection_even_when_allowed) {
     options.protection = Protection::None;
     ZCHECK_EQ(client.connect(loopback(9), options).error(), Error::InvalidArgument);
 }
+
+// --- Pre-shared key --------------------------------------------------------------------------------------------------
+
+namespace {
+
+std::array<Byte, 32> key_of(Byte seed) {
+    std::array<Byte, 32> key{};
+    for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<Byte>(seed + i);
+    return key;
+}
+
+NodeConfig with_psk(const std::array<Byte, 32>& key) {
+    NodeConfig config;
+    config.pre_shared_key = key;
+    return config;
+}
+
+// A connection that must not establish: nothing on the server, no identity on the client, after a while.
+bool never_established(Pair& pair, Transport transport, const ConnectOptions& base = {}) {
+    if (!pair.server.start() || !pair.client.start()) return false;
+    ConnectOptions options = base;
+    options.transport = transport;
+    const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+    if (!peer) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    return !pair.client.peer_identity(peer.value()).has_value() && pair.server.peers().empty();
+}
+
+}  // namespace
+
+ZTEST(a_pre_shared_key_changes_the_keys_and_both_ends_must_use_one) {
+    const Identity a;
+    const Identity b;
+    const auto k1 = key_of(1);
+    const auto k2 = key_of(2);
+    const auto run = [&](const std::array<Byte, 32>* ip, const std::array<Byte, 32>* rp, SessionKeys* keys) {
+        Handshake initiator(Handshake::Role::Initiator, a, supported_suites(), ip);
+        Handshake responder(Handshake::Role::Responder, b, supported_suites(), rp);
+        const auto init = initiator.init();
+        const auto response = responder.respond(init);
+        if (!response) return false;
+        const auto finish = initiator.finish_initiator(response.value());
+        if (!finish) return false;
+        if (!responder.finish_responder(finish.value())) return false;
+        *keys = initiator.keys();
+        return std::equal(initiator.keys().send.begin(), initiator.keys().send.end(), responder.keys().receive.begin());
+    };
+    SessionKeys without{};
+    SessionKeys with{};
+    ZCHECK(run(nullptr, nullptr, &without));
+    ZCHECK(run(&k1, &k1, &with));
+    ZCHECK(without.send != with.send);  // the key is part of the derivation
+    SessionKeys other{};
+    ZCHECK(!run(&k1, &k2, &other));     // the ends derive different keys
+    ZCHECK(!run(&k1, nullptr, &other)); // one end without a key: refused at once
+    ZCHECK(!run(nullptr, &k1, &other));
+}
+
+ZTEST(nodes_with_the_same_pre_shared_key_talk_and_others_do_not) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        {
+            Pair pair(with_psk(key_of(7)), with_psk(key_of(7)));
+            const auto peer = pair.open(transport, Protection::Encrypted);
+            ZCHECK(peer);
+            const auto message = sample(500);
+            ZCHECK(pair.client.send_to(peer.value(), message, SendFlags::Reliable));
+            ZCHECK(ztest::wait_until([&] { return pair.count() == 1; }));
+        }
+        {
+            Pair pair(with_psk(key_of(7)), with_psk(key_of(8)));  // a different key
+            ZCHECK(never_established(pair, transport));
+        }
+        {
+            Pair pair(with_psk(key_of(7)), NodeConfig{});  // the client has none
+            ZCHECK(never_established(pair, transport));
+        }
+        {
+            Pair pair(NodeConfig{}, with_psk(key_of(7)));  // the server has none
+            ZCHECK(never_established(pair, transport));
+        }
+    }
+}
+
+ZTEST(a_pre_shared_key_can_be_given_to_one_connection_and_works_with_every_protection_level) {
+    for (const Protection protection : {Protection::Encrypted, Protection::Authenticated, Protection::None}) {
+        NodeConfig server = with_psk(key_of(3));
+        server.allow_authenticated_only = true;
+        server.allow_unprotected = true;
+        NodeConfig client = allowing_everything();  // no node-wide key
+        Pair pair(server, client);
+        ZCHECK(pair.server.start() && pair.client.start());
+        ConnectOptions options;
+        options.transport = Transport::Udp;
+        options.protection = protection;
+        options.pre_shared_key = key_of(3);
+        const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return pair.client.peer_identity(peer.value()).has_value(); }));
+        const auto message = sample(300);
+        ZCHECK(pair.client.send_to(peer.value(), message, SendFlags::Reliable));
+        ZCHECK(ztest::wait_until([&] { return pair.count() == 1; }));
+        ZCHECK(pair.client.peer_stats(peer.value())->protection == protection);
+    }
+}

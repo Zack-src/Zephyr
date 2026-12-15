@@ -405,6 +405,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
     Error close_reason = Error::Closed;
     std::optional<PublicKey> expected_key;
     Protection protection = Protection::Encrypted;
+    std::optional<std::array<Byte, 32>> psk;
     PublicKey identity{};
 
     Clock::time_point created = Clock::now();
@@ -716,6 +717,7 @@ private:
     void start_handshake(Peer& peer);
     // Suites this node accepts as the responder, and may offer for a protection as the initiator.
     std::uint8_t accepted_suites() const noexcept;
+    const std::array<Byte, 32>* node_psk() const noexcept { return config_.pre_shared_key ? &*config_.pre_shared_key : nullptr; }
     bool protection_allowed(Protection protection) const noexcept;
     void on_handshake(Peer& peer, const PacketHeader& header, const Byte* body);
     Opened open_sealed(Peer& peer, const PacketHeader& header, Byte* frame, Byte* plain);

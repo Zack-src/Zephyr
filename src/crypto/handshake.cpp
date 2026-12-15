@@ -15,15 +15,20 @@ constexpr char kKeyLabel[] = "zephyr/keys";
 
 }  // namespace
 
-Handshake::Handshake(Role role, const Identity& identity, std::uint8_t offered_suites)
+Handshake::Handshake(Role role, const Identity& identity, std::uint8_t offered_suites, const std::array<Byte, 32>* psk)
     : role_(role), identity_(&identity), own_suites_(offered_suites) {
-    if (role == Role::Initiator) offered_ = offered_suites;
+    if (psk != nullptr) {
+        psk_ = *psk;
+        has_psk_ = true;
+    }
+    if (role == Role::Initiator) offered_ = static_cast<std::uint8_t>(offered_suites | (has_psk_ ? kPskFlag : 0));
     random_bytes(ephemeral_secret_);
     crypto_x25519_public_key(ephemeral_public_.data(), ephemeral_secret_.data());
 }
 
 Handshake::~Handshake() {
     crypto_wipe(ephemeral_secret_.data(), ephemeral_secret_.size());
+    crypto_wipe(psk_.data(), psk_.size());
     crypto_wipe(&keys_, sizeof(keys_));
 }
 
@@ -43,6 +48,14 @@ std::array<Byte, 74> Handshake::transcript(const char* label) const noexcept {
     std::memcpy(out.data() + 40, responder.data(), 32);
     out[72] = offered_;
     out[73] = static_cast<Byte>(suite_);
+    if (has_psk_) {
+        // Proof of the pre-shared key: the signed bytes carry a MAC of the transcript under the key, in place of the
+        // responder's ephemeral key (which the MAC covers). A peer with another key signs, or verifies, other bytes,
+        // so the handshake fails here, before either side takes the session for established.
+        std::array<Byte, 32> mac{};
+        crypto_blake2b_keyed(mac.data(), mac.size(), psk_.data(), psk_.size(), out.data(), out.size());
+        std::memcpy(out.data() + 40, mac.data(), 32);
+    }
     return out;
 }
 
@@ -70,7 +83,11 @@ bool Handshake::derive_keys() {
     cursor[1] = static_cast<Byte>(suite_);
 
     std::array<Byte, 64> okm{};
-    crypto_blake2b(okm.data(), okm.size(), input.data(), input.size());
+    if (has_psk_) {
+        crypto_blake2b_keyed(okm.data(), okm.size(), psk_.data(), psk_.size(), input.data(), input.size());
+    } else {
+        crypto_blake2b(okm.data(), okm.size(), input.data(), input.size());
+    }
 
     const Byte* first = okm.data();
     const Byte* second = okm.data() + 32;
@@ -93,6 +110,8 @@ Result<std::array<Byte, Handshake::kResponseSize>> Handshake::respond(BufferView
     // suites without encryption are in an offer only when the initiator asked for exactly that, and in `own_suites_`
     // only when this node allows them, so neither side can be pushed down to them.
     const std::uint8_t encrypting = suite_bit(CipherSuite::ChaCha20Poly1305) | suite_bit(CipherSuite::Aes256Gcm);
+    // Both ends must agree on using a pre-shared key; a mismatch cannot end well, so it ends now.
+    if (((offered_ & kPskFlag) != 0) != has_psk_) return Error::HandshakeFailed;
     const std::uint8_t common = offered_ & own_suites_;
     if (common == 0 || ((offered_ & encrypting) != 0 && (offered_ & suite_bit(CipherSuite::ChaCha20Poly1305)) == 0)) {
         return Error::HandshakeFailed;
