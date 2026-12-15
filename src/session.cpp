@@ -26,7 +26,7 @@ bool NodeImpl::protection_allowed(Protection protection) const noexcept {
 
 void NodeImpl::start_handshake(Peer& peer) {
     peer.handshake.emplace(Handshake::Role::Initiator, identity_, suites_for(peer.protection, config_.enable_aes_gcm),
-                           peer.psk ? &*peer.psk : node_psk());
+                           peer.psk ? &*peer.psk : node_psk(), peer.key_policy);
     const auto init = peer.handshake->init();
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
 }
@@ -55,6 +55,11 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             }
             const auto response = peer.handshake->respond(view);
             if (!response) return close_peer(peer, Error::HandshakeFailed);
+            // A datagram session cannot renew keys faster than its replay window (see KeyPolicy).
+            if (peer.transport == Transport::Udp && peer.handshake->key_policy().shift &&
+                *peer.handshake->key_policy().shift < kMinRekeyShift) {
+                return close_peer(peer, Error::HandshakeFailed);
+            }
             send_plain(peer, PacketKind::HandshakeResponse, response->data(), response->size());
             return;
         }
@@ -75,8 +80,8 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             }
             peer.identity = peer.handshake->peer_identity();
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
-            peer.tx.init(peer.handshake->keys().send, peer.handshake->suite());
-            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite());
+            peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
+            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
             peer.keys_ready = true;
             send_plain(peer, PacketKind::HandshakeFinish, finish->data(), finish->size());
             return;
@@ -96,8 +101,8 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             peer.identity = peer.handshake->peer_identity();
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
             if (peer.handshake_retransmits == 0) peer.handshake_rtt = now - peer.handshake_sent_at;
-            peer.tx.init(peer.handshake->keys().send, peer.handshake->suite());
-            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite());
+            peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
+            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
             peer.keys_ready = true;
             send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
             establish(peer);

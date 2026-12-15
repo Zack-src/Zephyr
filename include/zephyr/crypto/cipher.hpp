@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "zephyr/core/types.hpp"
 
@@ -32,6 +33,22 @@ bool suite_available(CipherSuite suite) noexcept;
 std::uint8_t supported_suites(bool allow_aes_gcm = true) noexcept;
 // The suite bits of a protection level, offered by a connection that asks for it.
 std::uint8_t suites_for(Protection protection, bool allow_aes_gcm = true) noexcept;
+
+// How a session derives and renews its keys, asked for by the initiator and agreed in the handshake (signed, so it
+// cannot be changed on the way).
+//  - shift: epochs of 2^shift sequence units (nullopt: kRekeyShift). Each new epoch's key comes from the previous one by
+//    a one-way function, and the old key is wiped. UDP needs at least kMinRekeyShift (the replay window); a stream
+//    (TCP) may go down to 0: a new key for every packet.
+//  - per_message: every packet is sealed with a key of its own, MK(n) = BLAKE2b(key = epoch key, "zephyr/mk" || n),
+//    never used twice and independent of the epoch key and of the other messages. Learning one message key (by breaking
+//    that one message) reveals that message only. It costs one BLAKE2b and one key setup per packet, and works for
+//    UDP as it is: nothing depends on the order packets arrive in.
+struct KeyPolicy {
+    std::optional<unsigned> shift;
+    bool per_message = false;
+
+    friend bool operator==(const KeyPolicy&, const KeyPolicy&) = default;
+};
 
 // Key update (A8). Each direction's sequence space is cut into epochs of 2^kRekeyShift sequence units, and epoch e is
 // sealed with its own key: K(e + 1) = BLAKE2b(key = K(e), "zephyr/ku" || e + 1 || suite), a one-way ratchet, so the
@@ -72,7 +89,7 @@ public:
     // Expands the key once; every seal and open of the epoch reuses it. A suite that is not available leaves the
     // state not ready. The state belongs to epoch 0 of a schedule with epochs of 2^shift sequence units.
     void init(const std::array<Byte, 32>& key, CipherSuite suite = CipherSuite::ChaCha20Poly1305,
-              unsigned shift = kRekeyShift) noexcept;
+              unsigned shift = kRekeyShift, bool per_message = false) noexcept;
     // The key of the epoch after previous's.
     void derive(const CipherState& previous) noexcept;
     void wipe() noexcept;
@@ -94,6 +111,7 @@ private:
     CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
     std::uint64_t epoch_ = 0;
     unsigned shift_ = kRekeyShift;
+    bool per_message_ = false;
     bool ready_ = false;
 };
 
@@ -116,7 +134,7 @@ struct SealKeys {
 // starts a new epoch, and the old key is wiped once no SealKeys refers to it any more.
 class SendKeys {
 public:
-    void init(const std::array<Byte, 32>& key, CipherSuite suite);
+    void init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy = {});
     bool ready() const noexcept { return current_ && current_->ready(); }
     CipherSuite suite() const noexcept { return current_->suite(); }
     std::uint64_t epoch() const noexcept { return current_ ? current_->epoch() : 0; }
@@ -160,7 +178,7 @@ class ReceiveKeys {
 public:
     static constexpr unsigned kLookahead = 3;
 
-    void init(const std::array<Byte, 32>& key, CipherSuite suite);
+    void init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy = {});
     bool ready() const noexcept { return current().ready(); }
     CipherSuite suite() const noexcept { return current().suite(); }
     std::uint64_t epoch() const noexcept { return epoch_; }
@@ -186,6 +204,7 @@ private:
     std::array<CipherState, kSlots> slots_;
     std::uint64_t epoch_ = 0;
     unsigned shift_ = kRekeyShift;
+    bool per_message_ = false;
     bool previous_ = false;
 };
 

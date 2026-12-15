@@ -15,8 +15,27 @@ constexpr char kKeyLabel[] = "zephyr/keys";
 
 }  // namespace
 
-Handshake::Handshake(Role role, const Identity& identity, std::uint8_t offered_suites, const std::array<Byte, 32>* psk)
+namespace {
+
+// The key policy on the wire: bit 7 per-message keys, bits 0-6 the epoch shift plus one (0: the default).
+Byte encode_policy(const KeyPolicy& policy) noexcept {
+    const unsigned code = policy.shift ? std::min(*policy.shift, 62U) + 1 : 0;
+    return static_cast<Byte>((policy.per_message ? 0x80 : 0) | code);
+}
+
+KeyPolicy decode_policy(Byte value) noexcept {
+    KeyPolicy policy;
+    policy.per_message = (value & 0x80) != 0;
+    if ((value & 0x7F) != 0) policy.shift = static_cast<unsigned>(value & 0x7F) - 1;
+    return policy;
+}
+
+}  // namespace
+
+Handshake::Handshake(Role role, const Identity& identity, std::uint8_t offered_suites, const std::array<Byte, 32>* psk,
+                     const KeyPolicy& key_policy)
     : role_(role), identity_(&identity), own_suites_(offered_suites) {
+    if (role == Role::Initiator) key_policy_ = key_policy;
     if (psk != nullptr) {
         psk_ = *psk;
         has_psk_ = true;
@@ -36,18 +55,20 @@ std::array<Byte, Handshake::kInitSize> Handshake::init() const noexcept {
     std::array<Byte, kInitSize> out{};
     std::memcpy(out.data(), ephemeral_public_.data(), 32);
     out[32] = offered_;
+    out[33] = encode_policy(key_policy_);
     return out;
 }
 
-std::array<Byte, 74> Handshake::transcript(const char* label) const noexcept {
+std::array<Byte, 75> Handshake::transcript(const char* label) const noexcept {
     const auto& initiator = role_ == Role::Initiator ? ephemeral_public_ : remote_ephemeral_;
     const auto& responder = role_ == Role::Initiator ? remote_ephemeral_ : ephemeral_public_;
-    std::array<Byte, 74> out{};
+    std::array<Byte, 75> out{};
     std::memcpy(out.data(), label, 8);
     std::memcpy(out.data() + 8, initiator.data(), 32);
     std::memcpy(out.data() + 40, responder.data(), 32);
     out[72] = offered_;
     out[73] = static_cast<Byte>(suite_);
+    out[74] = encode_policy(key_policy_);
     if (has_psk_) {
         // Proof of the pre-shared key: the signed bytes carry a MAC of the transcript under the key, in place of the
         // responder's ephemeral key (which the MAC covers). A peer with another key signs, or verifies, other bytes,
@@ -69,7 +90,7 @@ bool Handshake::derive_keys() {
     const auto& initiator = role_ == Role::Initiator ? ephemeral_public_ : remote_ephemeral_;
     const auto& responder = role_ == Role::Initiator ? remote_ephemeral_ : ephemeral_public_;
 
-    std::array<Byte, sizeof(kKeyLabel) - 1 + 32 * 3 + 2> input{};
+    std::array<Byte, sizeof(kKeyLabel) - 1 + 32 * 3 + 3> input{};
     Byte* cursor = input.data();
     std::memcpy(cursor, kKeyLabel, sizeof(kKeyLabel) - 1);
     cursor += sizeof(kKeyLabel) - 1;
@@ -81,6 +102,7 @@ bool Handshake::derive_keys() {
     cursor += 32;
     cursor[0] = offered_;
     cursor[1] = static_cast<Byte>(suite_);
+    cursor[2] = encode_policy(key_policy_);
 
     std::array<Byte, 64> okm{};
     if (has_psk_) {
@@ -104,6 +126,7 @@ Result<std::array<Byte, Handshake::kResponseSize>> Handshake::respond(BufferView
     if (role_ != Role::Responder || init.size() != kInitSize) return Error::HandshakeFailed;
     std::memcpy(remote_ephemeral_.data(), init.data(), 32);
     offered_ = init.data()[32];
+    key_policy_ = decode_policy(init.data()[33]);
     has_remote_ = true;
 
     // An offer that includes an encrypting suite must include the mandatory one. The strongest common suite wins; the

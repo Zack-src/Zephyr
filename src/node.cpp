@@ -902,8 +902,30 @@ void NodeImpl::seed_rtt(Peer& peer, Clock::duration sample) {
     update_rtt(peer, sample);
 }
 
+namespace {
+
+// The key policy an outgoing connection asks for. 0 packets per key: the protocol default.
+KeyPolicy key_policy_of(const ConnectOptions& options) {
+    KeyPolicy policy;
+    policy.per_message = options.per_message_keys;
+    if (options.rekey_after_packets != 0) {
+        unsigned shift = 0;
+        while (shift < 62 && (std::uint64_t{1} << shift) < options.rekey_after_packets) ++shift;
+        policy.shift = shift;
+    }
+    return policy;
+}
+
+// UDP cannot go below the replay window; a stream may.
+bool key_policy_fits(const ConnectOptions& options) {
+    if (options.rekey_after_packets == 0 || options.transport == Transport::Tcp) return true;
+    return key_policy_of(options).shift.value_or(kRekeyShift) >= kMinRekeyShift;
+}
+
+}  // namespace
+
 Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given, const ConnectOptions& options) {
-    if (!protection_allowed(options.protection)) return Error::InvalidArgument;
+    if (!protection_allowed(options.protection) || !key_policy_fits(options)) return Error::InvalidArgument;
     if (given.empty()) return Error::InvalidArgument;
     std::vector<Endpoint> candidates;  // IPv6 addresses only count when this node has IPv6
     for (const Endpoint& endpoint : given) {
@@ -937,6 +959,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                 peer.expected_key = options.expected_key;
                 peer.protection = options.protection;
                 peer.psk = options.pre_shared_key;
+                peer.key_policy = key_policy_of(options);
                 peer.group = group;
                 start_handshake(peer);
                 if (!first) first = PeerHandle{peer.id};
@@ -966,6 +989,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
     peer.expected_key = options.expected_key;
     peer.protection = options.protection;
     peer.psk = options.pre_shared_key;
+    peer.key_policy = key_policy_of(options);
     peer.group = group;
     peer.socket = std::move(socket);
     if (state.value() == net::ConnectState::Connected) {
@@ -979,7 +1003,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
 }
 
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {
-    if (!protection_allowed(options.protection)) return Error::InvalidArgument;
+    if (!protection_allowed(options.protection) || !key_policy_fits(options)) return Error::InvalidArgument;
     if (endpoint.v6 && !config_.enable_ipv6) return Error::InvalidArgument;  // this node cannot reach IPv6
     Outbox& box = local_outbox();
     Result<PeerHandle> result = Error::NotRunning;
@@ -998,6 +1022,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     existing->expected_key = options.expected_key;
                     existing->protection = options.protection;
                     existing->psk = options.pre_shared_key;
+                    existing->key_policy = key_policy_of(options);
                     return PeerHandle{existing->id};
                 }
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
@@ -1005,6 +1030,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                 peer.expected_key = options.expected_key;
                 peer.protection = options.protection;
                 peer.psk = options.pre_shared_key;
+                peer.key_policy = key_policy_of(options);
                 start_handshake(peer);
                 wake();
                 return PeerHandle{peer.id};

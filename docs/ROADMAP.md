@@ -139,9 +139,9 @@ Tests à écrire :
 
 ## Sécurité : prochaines étapes (objectif de la bibliothèque : liberté maximale)
 
-Fait : niveaux de protection et clé partagée (PSK), voir plus bas. À faire, dans l'ordre : ratchet par message
-(TCP d'abord, puis UDP avec une fenêtre bornée de clés sautées) ; rotation configurable par durée ou par nombre de
-messages avec nouvel échange DH ; API `Security::...` (une seule expression par connexion). L, Opus.
+Fait : niveaux de protection, clé partagée (PSK), clé par message et rotation par nombre de paquets, voir plus bas. À
+faire : rotation par durée ; nouvel échange DH en cours de session (récupération après compromission : aujourd'hui
+une clé d'époque volée donne les clés suivantes) ; API `Security::...` (une seule expression par connexion). L, Opus.
 
 ## Fait (résumé)
 
@@ -162,6 +162,7 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | A8 : rattrapage d'époque (clés de trois époques d'avance, dérivées quand le cliquet avance) | `src/crypto/cipher.cpp`, `tests/test_rekey.cpp` |
 | Réordonnancement : un paquet déclaré perdu puis acquitté est une fausse perte ; la réduction de fenêtre est annulée et les seuils s'adaptent (RFC 9002 6.1). Réordonnancement 3 % : 12 → 210 kmsg/s. `congestion_loss_tolerance` réglable | `src/udp.cpp` (`spurious_losses`), `src/congestion.hpp`, `tests/test_congestion.cpp`, `tests/test_features.cpp` |
 | Bench `stress` : intégrité (contenu, ordre, rotation de clés forcée, pertes, réordonnancement), churn, RPC, transfert | `zephyr_bench --filter stress` |
+| Politique de clés : une clé par message (MK(n) dérivée de la clé d'époque), époque réglable (1 paquet en TCP, 512 en UDP) | `src/crypto/cipher.cpp`, `tests/test_protection.cpp` |
 | Clé partagée (PSK) par nœud ou par connexion, mêlée aux clés et aux signatures ; désaccord refusé avant l'établissement | `src/crypto/handshake.cpp`, `tests/test_protection.cpp` |
 | Niveaux de protection par connexion : chiffré, authentifié seul (MAC), sans protection ; négocié et signé, sans repli | `include/zephyr/core/types.hpp` (`Protection`), `tests/test_protection.cpp` |
 | Découverte du MTU (protocole 6) | `src/mtu.cpp`, `tests/test_mtu.cpp` |

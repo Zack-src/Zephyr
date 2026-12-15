@@ -138,6 +138,16 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
 
 ## 6. Keys, rekeying and integrity
 
+- **Key policy.** The initiator may ask for two things (byte 33 of the init message, signed and mixed into the keys like
+  the offer): *per-message keys* and a shorter epoch (`ConnectOptions::per_message_keys`, `rekey_after_packets`). With
+  per-message keys a packet with sequence *n* is sealed with MK(n) = BLAKE2b(key = epoch key, `"zephyr/mk"` ‖ n): one key
+  per packet, derived one way from the epoch key and unrelated to the other packets' keys, so breaking one message's key
+  exposes that message only; the derivation depends on the sequence alone, so loss, duplication and reordering change
+  nothing. The epoch shift (default 22) can be lowered to 9 on UDP (the replay window) and to 0 on a stream, where every
+  packet then has a new epoch key and the previous one is wiped: a stolen device state exposes the packets of the
+  current epoch only. The responder takes what is asked, except an epoch shorter than the window on UDP
+  (`HandshakeFailed`). Measured (loopback, 20,000 messages of 16 to 1,200 bytes): per-message keys cost about 15 % of
+  TCP throughput, and a new epoch key for every packet about 15 % more.
 - **Pre-shared key.** `NodeConfig::pre_shared_key` (or `ConnectOptions::pre_shared_key` for one connection) is 32 bytes both
   ends hold beforehand. It keys the BLAKE2b that derives the session keys, so the key exchange alone is not enough to
   read or join a session, and the signed handshake transcript carries a MAC of itself under the key, so a different key

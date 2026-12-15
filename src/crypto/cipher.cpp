@@ -13,6 +13,7 @@ namespace zephyr {
 namespace {
 
 constexpr char kRekeyLabel[] = "zephyr/ku";
+constexpr char kMessageLabel[] = "zephyr/mk";
 
 std::atomic<unsigned> g_rekey_shift{0};
 std::atomic<std::uint64_t> g_integrity_limit{0};
@@ -83,7 +84,7 @@ void CipherState::wipe() noexcept {
     ready_ = false;
 }
 
-void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite, unsigned shift) noexcept {
+void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite, unsigned shift, bool per_message) noexcept {
     ready_ = false;
     if (!suite_available(suite)) return;
     key_ = key;
@@ -91,6 +92,7 @@ void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite, unsig
     if (suite == CipherSuite::Aes256Gcm) aes_gcm::init(aes_.data(), key_.data());
     epoch_ = 0;
     shift_ = shift;
+    per_message_ = per_message;
     ready_ = true;
 }
 
@@ -102,7 +104,7 @@ void CipherState::derive(const CipherState& previous) noexcept {
     std::array<Byte, 32> key{};
     crypto_blake2b_keyed(key.data(), key.size(), previous.key_.data(), previous.key_.size(), input.data(),
                          input.size());
-    init(key, previous.suite_, previous.shift_);
+    init(key, previous.suite_, previous.shift_, previous.per_message_);
     epoch_ = previous.epoch_ + 1;
     ready_ = ready_ && previous.ready_;
     crypto_wipe(key.data(), key.size());
@@ -121,8 +123,26 @@ static void mac_tag(const std::array<Byte, 32>& key, const std::array<Byte, 12>&
     crypto_wipe(&context, sizeof(context));
 }
 
+// The key of one packet (KeyPolicy::per_message): one-way from the epoch key and the sequence, so it says nothing about
+// the epoch key or any other packet's key.
+static void message_key(const std::array<Byte, 32>& key, std::uint64_t sequence, std::array<Byte, 32>& out) noexcept {
+    std::array<Byte, sizeof(kMessageLabel) - 1 + 8> input{};
+    std::memcpy(input.data(), kMessageLabel, sizeof(kMessageLabel) - 1);
+    store_le64(input.data() + sizeof(kMessageLabel) - 1, sequence);
+    crypto_blake2b_keyed(out.data(), out.size(), key.data(), key.size(), input.data(), input.size());
+}
+
 void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte* plain, std::size_t size,
                        Byte* cipher, Byte* tag) const noexcept {
+    if (per_message_ && suite_ != CipherSuite::None) {
+        std::array<Byte, 32> key{};
+        message_key(key_, sequence, key);
+        CipherState one;
+        one.init(key, suite_, shift_, false);
+        crypto_wipe(key.data(), key.size());
+        one.seal(sequence, associated, plain, size, cipher, tag);
+        return;
+    }
     const auto nonce = make_nonce(sequence);
     if (suite_ == CipherSuite::None || suite_ == CipherSuite::AuthOnly) {
         if (cipher != plain && size > 0) std::memmove(cipher, plain, size);
@@ -145,6 +165,14 @@ void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte
 
 bool CipherState::open(std::uint64_t sequence, BufferView associated, const Byte* cipher, std::size_t size,
                        const Byte* tag, Byte* plain) const noexcept {
+    if (per_message_ && suite_ != CipherSuite::None) {
+        std::array<Byte, 32> key{};
+        message_key(key_, sequence, key);
+        CipherState one;
+        one.init(key, suite_, shift_, false);
+        crypto_wipe(key.data(), key.size());
+        return one.open(sequence, associated, cipher, size, tag, plain);
+    }
     const auto nonce = make_nonce(sequence);
     if (suite_ == CipherSuite::None || suite_ == CipherSuite::AuthOnly) {
         if (suite_ == CipherSuite::AuthOnly) {
@@ -169,9 +197,9 @@ bool CipherState::open(std::uint64_t sequence, BufferView associated, const Byte
     return authentic;
 }
 
-void SendKeys::init(const std::array<Byte, 32>& key, CipherSuite suite) {
+void SendKeys::init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy) {
     auto state = std::make_shared<CipherState>();
-    state->init(key, suite, rekey_shift());
+    state->init(key, suite, policy.shift.value_or(rekey_shift()), policy.per_message);
     next_epoch_at_ = std::uint64_t{1} << state->shift();
     current_ = std::move(state);
     previous_.reset();
@@ -195,12 +223,13 @@ void SendKeys::ratchet(std::uint64_t sequence) {
     next_epoch_at_ = (target + 1) << shift;
 }
 
-void ReceiveKeys::init(const std::array<Byte, 32>& key, CipherSuite suite) {
+void ReceiveKeys::init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy) {
     for (CipherState& slot : slots_) slot.wipe();
     epoch_ = 0;
-    shift_ = rekey_shift();
+    shift_ = policy.shift.value_or(rekey_shift());
+    per_message_ = policy.per_message;
     previous_ = false;
-    slots_[0].init(key, suite, shift_);
+    slots_[0].init(key, suite, shift_, per_message_);
     for (std::uint64_t e = 1; e <= kLookahead; ++e) slot(e).derive(slot(e - 1));
 }
 

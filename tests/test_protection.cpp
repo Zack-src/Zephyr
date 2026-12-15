@@ -297,3 +297,146 @@ ZTEST(a_pre_shared_key_can_be_given_to_one_connection_and_works_with_every_prote
         ZCHECK(pair.client.peer_stats(peer.value())->protection == protection);
     }
 }
+
+// --- Key policy: a key for every message ------------------------------------------------------------------------------
+
+ZTEST(per_message_keys_seal_each_packet_with_a_key_of_its_own) {
+    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm, CipherSuite::AuthOnly}) {
+        if (!suite_available(suite)) continue;
+        CipherState plain_state;
+        CipherState per_message;
+        plain_state.init(test_key(), suite, kRekeyShift, false);
+        per_message.init(test_key(), suite, kRekeyShift, true);
+        const auto data = sample(200);
+        const std::array<Byte, 4> header{9, 8, 7, 6};
+        std::vector<Byte> a(data.size());
+        std::vector<Byte> b(data.size());
+        std::array<Byte, kTagSize> tag_a{};
+        std::array<Byte, kTagSize> tag_b{};
+        plain_state.seal(5, header, data.data(), data.size(), a.data(), tag_a.data());
+        per_message.seal(5, header, data.data(), data.size(), b.data(), tag_b.data());
+        ZCHECK(tag_a != tag_b);  // not the epoch key
+        std::vector<Byte> out(data.size());
+        ZCHECK(per_message.open(5, header, b.data(), b.size(), tag_b.data(), out.data()));
+        ZCHECK(out == data);
+        ZCHECK(!plain_state.open(5, header, b.data(), b.size(), tag_b.data(), out.data()));  // the other mode's key fails
+        ZCHECK(!per_message.open(6, header, b.data(), b.size(), tag_b.data(), out.data()));  // and so does another sequence
+        b[10] ^= 1;
+        ZCHECK(!per_message.open(5, header, b.data(), b.size(), tag_b.data(), out.data()));
+    }
+}
+
+ZTEST(a_stream_can_renew_its_key_for_every_packet) {
+    for (const bool per_message : {false, true}) {
+        KeyPolicy policy;
+        policy.shift = 0;  // every packet is an epoch
+        policy.per_message = per_message;
+        SendKeys tx;
+        ReceiveKeys rx;
+        tx.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+        rx.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+        for (int i = 0; i < 300; ++i) {
+            const auto data = sample(10 + static_cast<std::size_t>(i));
+            const std::array<Byte, 4> header{1, 2, 3, 4};
+            const std::uint64_t sequence = tx.next_sequence(1);
+            std::vector<Byte> wire(data.size());
+            std::array<Byte, kTagSize> tag{};
+            tx.seal(sequence, header, data.data(), data.size(), wire.data(), tag.data());
+            std::vector<Byte> out(data.size());
+            ZCHECK(rx.open(sequence, header, wire.data(), wire.size(), tag.data(), out.data(), true));
+            ZCHECK(out == data);
+        }
+        ZCHECK(tx.epoch() >= 299);
+    }
+}
+
+ZTEST(a_key_policy_travels_in_the_handshake_and_cannot_be_changed_on_the_way) {
+    const Identity a;
+    const Identity b;
+    KeyPolicy policy;
+    policy.per_message = true;
+    policy.shift = 12;
+    Handshake initiator(Handshake::Role::Initiator, a, supported_suites(), nullptr, policy);
+    Handshake responder(Handshake::Role::Responder, b);
+    auto init = initiator.init();
+    const auto response = responder.respond(init);
+    ZCHECK(response);
+    ZCHECK(responder.key_policy() == policy);
+    ZCHECK(initiator.finish_initiator(response.value()));
+
+    // A different policy in the init: the two ends derive other keys and signatures, so it cannot end well.
+    Handshake initiator2(Handshake::Role::Initiator, a, supported_suites(), nullptr, policy);
+    Handshake responder2(Handshake::Role::Responder, b);
+    auto init2 = initiator2.init();
+    init2[33] = 0;  // the attacker asks for the default
+    const auto response2 = responder2.respond(init2);
+    ZCHECK(response2);
+    ZCHECK(!initiator2.finish_initiator(response2.value()));
+}
+
+ZTEST(per_message_keys_and_fast_rekeying_work_over_tcp_and_udp) {
+    struct Case {
+        Transport transport;
+        std::uint64_t rekey_after;
+        bool per_message;
+        std::uint64_t min_updates;
+    };
+    const Case cases[] = {
+        {Transport::Tcp, 1, true, 1500},     // a new epoch key for every packet, and a key per message
+        {Transport::Tcp, 0, true, 0},
+        {Transport::Udp, 512, true, 2},
+        {Transport::Udp, 512, false, 2},
+    };
+    for (const Case& c : cases) {
+        NodeConfig lossy;
+        lossy.udp_loss_simulation = c.transport == Transport::Udp ? 0.03 : 0.0;
+        lossy.network.latency = std::chrono::microseconds(200);
+        lossy.network.reorder = c.transport == Transport::Udp ? 0.03 : 0.0;
+        lossy.network.reorder_delay = std::chrono::milliseconds(1);
+        Pair pair(NodeConfig{}, lossy);
+        ZCHECK(pair.server.start() && pair.client.start());
+        ConnectOptions options;
+        options.transport = c.transport;
+        options.per_message_keys = c.per_message;
+        options.rekey_after_packets = c.rekey_after;
+        const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return pair.client.peer_identity(peer.value()).has_value() && pair.server.peers().size() == 1; }));
+        constexpr std::size_t kCount = 2000;
+        for (std::size_t i = 0; i < kCount; ++i) {
+            auto message = sample(100 + i % 700);
+            message[0] = static_cast<Byte>(i);
+            message[1] = static_cast<Byte>(i >> 8);
+            while (true) {
+                const auto r = pair.client.send_to(peer.value(), message, SendFlags::Reliable);
+                if (r) break;
+                ZCHECK_EQ(r.error(), Error::WouldBlock);
+                std::this_thread::yield();
+            }
+        }
+        ZCHECK(ztest::wait_until([&] { return pair.count() == kCount; }, std::chrono::seconds(30)));
+        {
+            std::lock_guard lock(pair.mutex);
+            for (std::size_t i = 0; i < kCount; ++i) {
+                auto expected = sample(100 + i % 700);
+                expected[0] = static_cast<Byte>(i);
+                expected[1] = static_cast<Byte>(i >> 8);
+                ZCHECK(pair.received[i] == expected);
+            }
+        }
+        ZCHECK(pair.client.stats().key_updates >= c.min_updates);
+        ZCHECK_EQ(pair.server.stats().decryption_failures, static_cast<std::uint64_t>(0));
+    }
+}
+
+ZTEST(a_datagram_session_cannot_renew_keys_faster_than_its_replay_window) {
+    Node client;
+    ZCHECK(client.start());
+    ConnectOptions options;
+    options.transport = Transport::Udp;
+    options.rekey_after_packets = 100;  // below 512
+    ZCHECK_EQ(client.connect(loopback(9), options).error(), Error::InvalidArgument);
+    options.transport = Transport::Tcp;
+    options.rekey_after_packets = 1;    // a stream may
+    ZCHECK(client.connect(loopback(9), options));
+}

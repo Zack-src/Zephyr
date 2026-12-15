@@ -253,6 +253,14 @@ struct ConnectOptions {
     Protection protection = Protection::Encrypted;
     // A key for this connection only, instead of NodeConfig::pre_shared_key.
     std::optional<std::array<Byte, 32>> pre_shared_key;
+    // Key renewal for this connection (see KeyPolicy). `per_message_keys`: every packet is sealed with a key of its own
+    // that is never reused, so breaking one message's key exposes that message only. `rekey_after_packets`: how many
+    // packets one key lives (rounded up to a power of two; 0: the default, about 4 million): the keys of past traffic
+    // are wiped at that rhythm, so a stolen device state exposes at most that many packets. UDP needs at least 512; a TCP
+    // connection may ask for 1 (a new key for every packet). The other end accepts what is asked, and the choice is
+    // signed in the handshake.
+    bool per_message_keys = false;
+    std::uint64_t rekey_after_packets = 0;
 };
 
 // Node::rendezvous (roadmap F1). The registration is sent from the node's UDP socket, so the address the server sees is

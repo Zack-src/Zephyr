@@ -406,6 +406,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
     std::optional<PublicKey> expected_key;
     Protection protection = Protection::Encrypted;
     std::optional<std::array<Byte, 32>> psk;
+    KeyPolicy key_policy;
     PublicKey identity{};
 
     Clock::time_point created = Clock::now();

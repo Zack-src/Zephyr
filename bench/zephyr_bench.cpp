@@ -1379,6 +1379,8 @@ struct StressCase {
     bool congestion = true;
     double tolerance = 0.02;
     Protection protection = Protection::Encrypted;
+    bool per_message = false;
+    std::uint64_t rekey_after = 0;
 };
 
 void run_stress_case(const StressCase& c, std::uint32_t count) {
@@ -1399,6 +1401,8 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
     }
     ConnectOptions connect_options;
     connect_options.protection = c.protection;
+    connect_options.per_message_keys = c.per_message;
+    connect_options.rekey_after_packets = c.rekey_after;
     auto link = open_link(c.transport, config, connect_options);
     if (!link) {
         fail_check("stress", c.name, "setup", 1);
@@ -1613,6 +1617,13 @@ void bench_stress() {
         {"udp-rel/authenticated", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::Authenticated},
         {"udp-rel/unprotected", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::None},
         {"udp-rel/authenticated/loss5%+rekey", Transport::Udp, true, 0.05, true, small_shift, rel, true, 0.10, Protection::Authenticated},
+        // Key policy: a key for every message, and a new epoch key for every packet (TCP).
+        {"tcp/per-message", Transport::Tcp, true, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::Encrypted, true},
+        {"tcp/per-message+rekey-every-packet", Transport::Tcp, true, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::Encrypted, true, 1},
+        {"tcp/chacha-rekey-every-packet", Transport::Tcp, false, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::Encrypted, false, 1},
+        {"udp-rel/per-message", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::Encrypted, true},
+        {"udp-rel/per-message+rekey512", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::Encrypted, true, 512},
+        {"udp-rel/per-message/loss5%+reorder", Transport::Udp, true, 0.05, true, 0, rel, true, 0.10, Protection::Encrypted, true, 512},
         // The same paths with a fixed window (no congestion control): what the window costs on a lossy path.
         {"udp-rel/aes/loss5%/tolerance10%", Transport::Udp, true, 0.05, false, 0, rel, true, 0.10},
         {"udp-rel/aes/loss5%/cc-off", Transport::Udp, true, 0.05, false, 0, rel, false},
