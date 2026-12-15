@@ -190,4 +190,95 @@ Result<void> Handshake::finish_responder(BufferView finish) {
     return {};
 }
 
+Rekey::Rekey(Handshake::Role role, const Identity& identity, const PublicKey& peer_identity, unsigned number)
+    : role_(role), identity_(&identity), peer_identity_(peer_identity), number_(number & 0xFF) {
+    random_bytes(secret_);
+    auto& own = role == Handshake::Role::Initiator ? initiator_ : responder_;
+    crypto_x25519_public_key(own.data(), secret_.data());
+}
+
+Rekey::~Rekey() {
+    crypto_wipe(secret_.data(), secret_.size());
+    crypto_wipe(&keys_, sizeof(keys_));
+}
+
+// "zephyr/" and a digit, the exchange number, both ephemeral keys (the reply's is zero in the init).
+std::array<Byte, 73> Rekey::signed_bytes(char label, bool with_reply) const noexcept {
+    std::array<Byte, 73> out{};
+    std::memcpy(out.data(), "zephyr/", 7);
+    out[7] = static_cast<Byte>(label);
+    out[8] = static_cast<Byte>(number_);
+    std::memcpy(out.data() + 9, initiator_.data(), 32);
+    if (with_reply) std::memcpy(out.data() + 41, responder_.data(), 32);
+    return out;
+}
+
+bool Rekey::derive_keys() {
+    const auto& remote = role_ == Handshake::Role::Initiator ? responder_ : initiator_;
+    std::array<Byte, 32> shared{};
+    crypto_x25519(shared.data(), secret_.data(), remote.data());
+    const std::array<Byte, 32> zero{};
+    if (crypto_verify32(shared.data(), zero.data()) == 0) return false;
+
+    std::array<Byte, sizeof("zephyr/rk") - 1 + 32 * 3 + 1> input{};
+    Byte* cursor = input.data();
+    std::memcpy(cursor, "zephyr/rk", sizeof("zephyr/rk") - 1);
+    cursor += sizeof("zephyr/rk") - 1;
+    std::memcpy(cursor, shared.data(), 32);
+    cursor += 32;
+    std::memcpy(cursor, initiator_.data(), 32);
+    cursor += 32;
+    std::memcpy(cursor, responder_.data(), 32);
+    cursor += 32;
+    *cursor = static_cast<Byte>(number_);
+
+    std::array<Byte, 64> okm{};
+    crypto_blake2b(okm.data(), okm.size(), input.data(), input.size());
+    std::memcpy(keys_.send.data(), role_ == Handshake::Role::Initiator ? okm.data() : okm.data() + 32, 32);
+    std::memcpy(keys_.receive.data(), role_ == Handshake::Role::Initiator ? okm.data() + 32 : okm.data(), 32);
+    crypto_wipe(shared.data(), shared.size());
+    crypto_wipe(okm.data(), okm.size());
+    crypto_wipe(input.data(), input.size());
+    return true;
+}
+
+std::array<Byte, Rekey::kInitSize> Rekey::init() const noexcept {
+    std::array<Byte, kInitSize> out{};
+    out[0] = static_cast<Byte>(number_);
+    std::memcpy(out.data() + 1, initiator_.data(), 32);
+    const auto signature = identity_->sign(signed_bytes('1', false));
+    std::memcpy(out.data() + 33, signature.data(), 64);
+    return out;
+}
+
+Result<std::array<Byte, Rekey::kReplySize>> Rekey::respond(BufferView init) {
+    if (role_ != Handshake::Role::Responder || init.size() != kInitSize || init.data()[0] != number_) {
+        return Error::HandshakeFailed;
+    }
+    std::memcpy(initiator_.data(), init.data() + 1, 32);
+    Signature signature{};
+    std::memcpy(signature.data(), init.data() + 33, 64);
+    if (!verify_signature(peer_identity_, signed_bytes('1', false), signature)) return Error::AuthenticationFailed;
+    if (!derive_keys()) return Error::HandshakeFailed;
+
+    std::array<Byte, kReplySize> out{};
+    out[0] = static_cast<Byte>(number_);
+    std::memcpy(out.data() + 1, responder_.data(), 32);
+    const auto own = identity_->sign(signed_bytes('2', true));
+    std::memcpy(out.data() + 33, own.data(), 64);
+    return out;
+}
+
+Result<void> Rekey::finish(BufferView reply) {
+    if (role_ != Handshake::Role::Initiator || reply.size() != kReplySize || reply.data()[0] != number_) {
+        return Error::HandshakeFailed;
+    }
+    std::memcpy(responder_.data(), reply.data() + 1, 32);
+    Signature signature{};
+    std::memcpy(signature.data(), reply.data() + 33, 64);
+    if (!verify_signature(peer_identity_, signed_bytes('2', true), signature)) return Error::AuthenticationFailed;
+    if (!derive_keys()) return Error::HandshakeFailed;
+    return {};
+}
+
 }  // namespace zephyr

@@ -384,8 +384,8 @@ ZTEST(per_message_keys_and_fast_rekeying_work_over_tcp_and_udp) {
     const Case cases[] = {
         {Transport::Tcp, 1, true, 1500},     // a new epoch key for every packet, and a key per message
         {Transport::Tcp, 0, true, 0},
-        {Transport::Udp, 512, true, 2},
-        {Transport::Udp, 512, false, 2},
+        {Transport::Udp, 512, true, 1},
+        {Transport::Udp, 512, false, 1},
     };
     for (const Case& c : cases) {
         NodeConfig lossy;
@@ -511,4 +511,234 @@ ZTEST(the_fluent_security_form_builds_the_same_options) {
     ZCHECK(Security::authenticated().protection == Protection::Authenticated);
     ZCHECK(Security::encrypted().protection == Protection::Encrypted);
     ZCHECK_EQ(Security::encrypted().rotate_every(std::chrono::seconds(2)).rekey_interval.count(), static_cast<long long>(2000));
+}
+
+// ---- Fresh key exchange inside a session ---------------------------------------------------------------------------
+
+ZTEST(keys_of_a_fresh_exchange_open_what_the_new_sender_seals_and_nothing_older) {
+    SendKeys tx;
+    ReceiveKeys rx;
+    const KeyPolicy policy{12, false};
+    tx.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+    rx.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+
+    const auto data = sample(64);
+    const std::array<Byte, 12> header{};
+    std::vector<Byte> wire(data.size()), out(data.size());
+    std::array<Byte, kTagSize> tag{};
+    for (int i = 0; i < 10; ++i) {
+        const auto sequence = tx.next_sequence();
+        tx.seal(sequence, header, data.data(), data.size(), wire.data(), tag.data());
+        ZCHECK(rx.open(sequence, header, wire.data(), wire.size(), tag.data(), out.data(), false));
+    }
+
+    // Fresh keys from a later sequence on: unrelated to the old ones, and the numbers in between are skipped.
+    auto fresh = test_key();
+    fresh[5] ^= 0x55;
+    const std::uint64_t from = tx.counter() + 5000;
+    tx.renew(fresh, from);
+    const auto sequence = tx.next_sequence();
+    ZCHECK_EQ(sequence, from);
+    tx.seal(sequence, header, data.data(), data.size(), wire.data(), tag.data());
+    ZCHECK(!rx.open(sequence, header, wire.data(), wire.size(), tag.data(), out.data(), false));  // old keys: nothing
+
+    ReceiveKeys next;
+    next.init(fresh, CipherSuite::ChaCha20Poly1305, policy, from);
+    ZCHECK(next.open(sequence, header, wire.data(), wire.size(), tag.data(), out.data(), false));
+    ZCHECK(out == data);
+    // The ratchet goes on inside the new keys, and a receiver that starts at the announced sequence follows it.
+    for (int i = 0; i < 3 * 4096; ++i) {
+        const auto s = tx.next_sequence();
+        tx.seal(s, header, data.data(), data.size(), wire.data(), tag.data());
+        ZCHECK(next.open(s, header, wire.data(), wire.size(), tag.data(), out.data(), false));
+    }
+
+    // A counter that went past the announced sequence before the switch still works: the chain starts at the announced
+    // one, and the receiver, which starts there, reaches the sender's epoch.
+    SendKeys late;
+    late.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+    for (int i = 0; i < 6000; ++i) late.next_sequence();
+    const std::uint64_t announced = 2000;
+    late.renew(fresh, announced);
+    ReceiveKeys follower;
+    follower.init(fresh, CipherSuite::ChaCha20Poly1305, policy, announced);
+    const auto behind = late.next_sequence();
+    ZCHECK_EQ(behind, 6000u);
+    late.seal(behind, header, data.data(), data.size(), wire.data(), tag.data());
+    ZCHECK(follower.open(behind, header, wire.data(), wire.size(), tag.data(), out.data(), false));
+
+    // A frame reserved before the switch and sealed after it keeps the key of its own sequence.
+    SendKeys old;
+    old.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+    const auto before = old.next_sequence();
+    old.renew(fresh, old.counter() + 10);
+    old.keys_for(before).seal(before, header, data.data(), data.size(), wire.data(), tag.data());
+    ReceiveKeys again;
+    again.init(test_key(), CipherSuite::ChaCha20Poly1305, policy);
+    ZCHECK(again.open(before, header, wire.data(), wire.size(), tag.data(), out.data(), false));
+}
+
+ZTEST(a_fresh_key_exchange_agrees_on_keys_and_only_the_right_identities_can_run_it) {
+    const Identity alice, bob, mallory;
+    Rekey initiator(Handshake::Role::Initiator, alice, bob.public_key(), 2);
+    Rekey responder(Handshake::Role::Responder, bob, alice.public_key(), 2);
+    const auto init = initiator.init();
+    const auto reply = responder.respond(init);
+    ZCHECK(reply);
+    ZCHECK(initiator.finish(*reply));
+    ZCHECK(initiator.keys().send == responder.keys().receive);
+    ZCHECK(initiator.keys().receive == responder.keys().send);
+    ZCHECK(initiator.keys().send != initiator.keys().receive);
+
+    // Another exchange gives other keys.
+    Rekey other(Handshake::Role::Initiator, alice, bob.public_key(), 2);
+    Rekey other_responder(Handshake::Role::Responder, bob, alice.public_key(), 2);
+    ZCHECK(other_responder.respond(other.init()));
+    ZCHECK(other_responder.keys().receive != responder.keys().receive);
+
+    // An init not signed by the peer's identity is refused, and so is a changed one, or a reply for another exchange.
+    Rekey stranger(Handshake::Role::Initiator, mallory, bob.public_key(), 2);
+    Rekey target(Handshake::Role::Responder, bob, alice.public_key(), 2);
+    ZCHECK(!target.respond(stranger.init()));
+    auto altered = init;
+    altered[10] ^= 1;
+    Rekey victim(Handshake::Role::Responder, bob, alice.public_key(), 2);
+    ZCHECK(!victim.respond(altered));
+    Rekey wrong_generation(Handshake::Role::Responder, bob, alice.public_key(), 3);
+    ZCHECK(!wrong_generation.respond(init));
+    Rekey fresh_initiator(Handshake::Role::Initiator, alice, bob.public_key(), 2);
+    ZCHECK(!fresh_initiator.finish(*reply));
+}
+
+namespace {
+
+struct Traffic {
+    Traffic(Pair& pair, PeerHandle peer) : pair_(pair), peer_(peer) {}
+    // Sends `count` numbered, reliable messages and returns once they are queued.
+    void send(std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i, ++sent) {
+            auto message = sample(100 + sent % 500);
+            message[0] = static_cast<Byte>(sent);
+            message[1] = static_cast<Byte>(sent >> 8);
+            while (true) {
+                const auto r = pair_.client.send_to(peer_, message, SendFlags::Reliable);
+                if (r) break;
+                std::this_thread::yield();
+            }
+        }
+    }
+    bool intact() {
+        if (!ztest::wait_until([&] { return pair_.count() == sent; }, std::chrono::seconds(30))) return false;
+        std::lock_guard lock(pair_.mutex);
+        for (std::size_t i = 0; i < sent; ++i) {
+            auto expected = sample(100 + i % 500);
+            expected[0] = static_cast<Byte>(i);
+            expected[1] = static_cast<Byte>(i >> 8);
+            if (pair_.received[i] != expected) return false;
+        }
+        return true;
+    }
+    Pair& pair_;
+    PeerHandle peer_;
+    std::size_t sent = 0;
+};
+
+}  // namespace
+
+ZTEST(a_session_runs_fresh_key_exchanges_while_traffic_flows) {
+    struct Case {
+        Transport transport;
+        bool per_message;
+        double loss;
+        std::uint64_t rekey_after;
+    };
+    const Case cases[] = {
+        {Transport::Tcp, false, 0.0, 0},
+        {Transport::Tcp, true, 0.0, 1},       // a key per packet, and fresh exchanges on top
+        {Transport::Udp, false, 0.0, 0},
+        {Transport::Udp, true, 0.03, 512},    // loss and reordering: the exchange and the switch survive them
+        {Transport::Udp, false, 0.05, 0},
+    };
+    for (const Case& c : cases) {
+        NodeConfig lossy;
+        lossy.udp_loss_simulation = c.loss;
+        lossy.network.latency = std::chrono::microseconds(300);
+        lossy.network.reorder = c.loss > 0 ? 0.03 : 0.0;
+        lossy.network.reorder_delay = std::chrono::milliseconds(1);
+        Pair pair(NodeConfig{}, lossy);
+        ZCHECK(pair.server.start() && pair.client.start());
+        ConnectOptions options;
+        options.transport = c.transport;
+        options.per_message_keys = c.per_message;
+        options.rekey_after_packets = c.rekey_after;
+        const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return pair.client.peer_identity(peer.value()).has_value() && pair.server.peers().size() == 1; }));
+        const PeerHandle server_side = pair.server.peers().front();
+
+        Traffic traffic(pair, peer.value());
+        constexpr unsigned kExchanges = 6;  // more than the four generation numbers: they wrap
+        for (unsigned round = 1; round <= kExchanges; ++round) {
+            traffic.send(150);
+            // From the connecting end on even rounds, from the other end (which asks) on odd ones.
+            ZCHECK(round % 2 == 0 ? pair.client.rekey(peer.value()) : pair.server.rekey(server_side));
+            traffic.send(150);
+            ZCHECK(ztest::wait_until([&] { return pair.client.stats().key_exchanges == round; }, std::chrono::seconds(20)));
+            ZCHECK(ztest::wait_until([&] { return pair.server.peer_stats(server_side).value().key_exchanges == round; }, std::chrono::seconds(20)));
+        }
+        traffic.send(300);
+        ZCHECK(traffic.intact());
+        ZCHECK_EQ(pair.client.peer_stats(peer.value()).value().key_exchanges, static_cast<std::uint64_t>(kExchanges));
+        ZCHECK_EQ(pair.client.stats().key_exchange_failures, static_cast<std::uint64_t>(0));
+        ZCHECK_EQ(pair.server.stats().key_exchange_failures, static_cast<std::uint64_t>(0));
+        ZCHECK_EQ(pair.server.stats().decryption_failures, static_cast<std::uint64_t>(0));
+        ZCHECK_EQ(pair.client.stats().decryption_failures, static_cast<std::uint64_t>(0));
+    }
+}
+
+ZTEST(fresh_keys_every_renews_the_keys_on_a_timer_in_both_directions) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        Pair pair(NodeConfig{}, NodeConfig{});
+        std::atomic<std::size_t> to_client{0};
+        pair.client.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++to_client; });
+        ZCHECK(pair.server.start() && pair.client.start());
+        ConnectOptions options = Security::encrypted();
+        options.transport = transport;
+        options.fresh_keys_every(std::chrono::milliseconds(80));
+        const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return pair.client.peer_identity(peer.value()).has_value() && pair.server.peers().size() == 1; }));
+        const PeerHandle server_side = pair.server.peers().front();
+        Traffic traffic(pair, peer.value());
+        std::size_t back = 0;
+        const auto stop = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+        while (std::chrono::steady_clock::now() < stop) {
+            traffic.send(10);
+            ZCHECK(pair.server.send_to(server_side, sample(80), SendFlags::Reliable));
+            ++back;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ZCHECK(pair.client.stats().key_exchanges >= 4);
+        ZCHECK(traffic.intact());
+        ZCHECK(ztest::wait_until([&] { return to_client == back; }, std::chrono::seconds(10)));
+        ZCHECK_EQ(pair.server.stats().decryption_failures, static_cast<std::uint64_t>(0));
+        ZCHECK_EQ(pair.client.stats().decryption_failures, static_cast<std::uint64_t>(0));
+    }
+}
+
+ZTEST(a_session_without_protection_has_no_keys_to_renew) {
+    Pair pair(allowing_everything(), allowing_everything());
+    const auto peer = pair.open(Transport::Udp, Protection::None);
+    ZCHECK(peer);
+    const auto result = pair.client.rekey(peer.value());
+    ZCHECK(!result);
+    ZCHECK_EQ(result.error(), Error::InvalidArgument);
+    ZCHECK(!pair.client.rekey(PeerHandle{9999}));
+
+    // Authenticated sessions renew their MAC keys the same way.
+    Pair mac(allowing_everything(), allowing_everything());
+    const auto authenticated = mac.open(Transport::Tcp, Protection::Authenticated);
+    ZCHECK(authenticated);
+    ZCHECK(mac.client.rekey(authenticated.value()));
+    ZCHECK(ztest::wait_until([&] { return mac.client.stats().key_exchanges == 1; }, std::chrono::seconds(10)));
 }

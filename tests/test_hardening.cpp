@@ -158,6 +158,38 @@ ZTEST(a_session_peer_that_seals_hostile_frames_cannot_hurt_the_node) {
     ZCHECK(client.send_to(honest.value(), hello, SendFlags::Reliable));
     ZCHECK(ztest::wait_until([&] { return got.load() == 1; }));
 }
+
+ZTEST(hostile_key_exchange_messages_cannot_hurt_a_session) {
+    Node server;
+    ZCHECK(server.start());
+    std::atomic<std::uint64_t> delivered{0};
+    server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++delivered; });
+    RawPeer peer(server.port());
+    ZCHECK(peer.handshake());
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+
+    // Every key exchange message, at any time, with any body or none: wrong sizes, bad signatures, a commit with no
+    // exchange behind it, replies nobody asked for. None of it may change the keys or crash the node.
+    std::mt19937_64 rng(77);
+    const PacketKind kinds[] = {PacketKind::RekeyRequest, PacketKind::RekeyInit, PacketKind::RekeyReply,
+                                PacketKind::RekeyCommit, PacketKind::RekeyCommitAck};
+    for (int i = 0; i < 400 && server.peers().size() == 1; ++i) {
+        std::vector<Byte> body(rng() % 3 == 0 ? 0 : rng() % 140);
+        for (Byte& b : body) b = static_cast<Byte>(rng());
+        if (rng() % 4 == 0) body.resize(rng() % 2 == 0 ? Rekey::kInitSize : 8);
+        peer.send_sealed(kinds[rng() % 5], 0, body);
+        if (i % 50 == 49) std::this_thread::sleep_for(5ms);
+    }
+    std::this_thread::sleep_for(100ms);
+    ZCHECK_EQ(server.stats().key_exchanges, static_cast<std::uint64_t>(0));
+    ZCHECK_EQ(server.stats().decryption_failures, static_cast<std::uint64_t>(0));
+
+    // The session still carries data under its keys.
+    ZCHECK(server.peers().size() == 1);
+    peer.send_sealed(PacketKind::Ping, 0, {});
+    std::this_thread::sleep_for(50ms);
+    ZCHECK(server.peers().size() == 1);
+}
 #endif
 
 // --- Backpressure -----------------------------------------------------------------------------------------------------

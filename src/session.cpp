@@ -81,9 +81,9 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             peer.identity = peer.handshake->peer_identity();
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
             peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
-            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
+            peer.rx().keys.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
             peer.keys_ready = true;
-            peer.epoch_started = now;
+            peer.epoch_started = peer.fresh.started = now;
             send_plain(peer, PacketKind::HandshakeFinish, finish->data(), finish->size());
             return;
         }
@@ -103,9 +103,9 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
             if (peer.handshake_retransmits == 0) peer.handshake_rtt = now - peer.handshake_sent_at;
             peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
-            peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
+            peer.rx().keys.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
             peer.keys_ready = true;
-            peer.epoch_started = now;
+            peer.epoch_started = peer.fresh.started = now;
             send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
             establish(peer);
             return;
@@ -119,34 +119,53 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
 // Runs on the loop thread without the lock: keys, replay window and stream counter belong to that thread.
 // The body is opened in place, or into plain when given. The key is the one of the epoch the sequence falls in
 // (see ReceiveKeys): a replayed packet is refused by the window or the stream counter before any key is tried, and
-// the previous epoch's key is wiped as soon as the window no longer accepts any of its sequences.
+// the previous epoch's key is wiped as soon as the window no longer accepts any of its sequences. After a fresh key
+// exchange a datagram from the switch sequence on is tried with the next keys first (and with the ones in use if they
+// do not open it: the peer may not have switched yet), and one that opens makes them the keys in use. A stream swaps
+// at the commit packet instead.
 Opened NodeImpl::open_sealed(Peer& peer, const PacketHeader& header, Byte* frame, Byte* plain) {
     if (!peer.keys_ready || header.length < kTagSize) return Opened::Violation;
     const bool stream = peer.transport == Transport::Tcp;
-
-    // A stream expects the next sequence, or the first one of the next epoch: the sender rotated by time and skipped the
-    // rest of its epoch. Either way the packet must open with the key of its epoch.
-    const bool next_epoch_start = stream && header.sequence > peer.rx_expected &&
-                                  header.sequence == ((peer.rx_expected >> peer.rx.shift()) + 1) << peer.rx.shift();
-    if (stream ? header.sequence != peer.rx_expected && !next_epoch_start : !peer.window.accepts(header.sequence)) {
-        return Opened::Violation;
-    }
-
     Byte* body = frame + kHeaderSize;
     const std::size_t size = header.length - kTagSize;
-    if (!peer.rx.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
-                      plain != nullptr ? plain : body, stream)) {
-        return Opened::Failed;
-    }
 
-    if (stream) {
-        peer.rx_expected = header.sequence + sequence_units(header.length);
-        peer.rx.retire(peer.rx_expected);
-    } else {
-        peer.window.commit(header.sequence);
-        peer.rx.retire(peer.window.lowest_acceptable());
+    const auto attempt = [&](Peer::RxSet& set) {
+        // A stream expects the next sequence, or the first one of the next epoch: the sender rotated by time and
+        // skipped the rest of its epoch. Either way the packet must open with the key of its epoch.
+        const bool next_epoch_start = stream && header.sequence > set.expected &&
+                                      header.sequence == ((set.expected >> set.keys.shift()) + 1) << set.keys.shift();
+        if (stream ? header.sequence != set.expected && !next_epoch_start : !set.window.accepts(header.sequence)) {
+            return Opened::Violation;
+        }
+        if (!set.keys.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
+                           plain != nullptr ? plain : body, stream)) {
+            return Opened::Failed;
+        }
+        if (stream) {
+            set.expected = header.sequence + sequence_units(header.length);
+            set.keys.retire(set.expected);
+        } else {
+            set.window.commit(header.sequence);
+            set.keys.retire(set.window.lowest_acceptable());
+        }
+        return Opened::Ok;
+    };
+
+    if (!stream && peer.alt != Peer::Alt::None) {
+        Peer::RxSet& other = peer.other_rx();
+        if (peer.alt == Peer::Alt::Next && header.sequence >= other.start) {
+            if (attempt(other) == Opened::Ok) {
+                peer.rx_index ^= 1U;
+                peer.alt = Peer::Alt::Old;
+                peer.alt_since = Clock::now();
+                peer.promoted = true;
+                return Opened::Ok;
+            }
+        } else if (peer.alt == Peer::Alt::Old && header.sequence < peer.rx().start) {
+            return attempt(other);
+        }
     }
-    return Opened::Ok;
+    return attempt(peer.rx());
 }
 
 void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, Byte* body, PooledBuffer* owned) {
@@ -159,7 +178,7 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
         // a frame, so TCP closes at once.
         bump(stats_.decryption_failures);
         ++peer.failed_opens;
-        if (stream || peer.failed_opens > integrity_limit(peer.rx.suite())) close_peer(peer, Error::DecryptionFailed);
+        if (stream || peer.failed_opens > integrity_limit(peer.rx().keys.suite())) close_peer(peer, Error::DecryptionFailed);
         return;
     }
 
@@ -167,6 +186,17 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
     peer.last_rx = now_;
     if (peer.phase == Peer::Phase::Handshaking && peer.initiator) establish(peer);
     if (peer.phase != Peer::Phase::Established) return;
+    // The peer sends under the new keys, so it holds ours as well: the exchange is over for the receiving side, and the
+    // responder, which was waiting for this proof, now sends under the new keys too.
+    if (peer.promoted) {
+        peer.promoted = false;
+        if (peer.fresh.phase == Peer::FreshKeys::Phase::Acked) {
+            switch_sending_keys(peer, peer.fresh.send_from);
+            finish_fresh_keys(peer);
+        } else if (peer.fresh.phase == Peer::FreshKeys::Phase::Switched) {
+            finish_fresh_keys(peer);
+        }
+    }
 
     switch (header.kind) {
         case PacketKind::Data:
@@ -202,6 +232,22 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
             if (stream) return violation(peer);
             record_received(peer, header.sequence);
             return on_mtu_reply(peer, body, size);
+        case PacketKind::RekeyRequest:
+            if (!stream) record_received(peer, header.sequence);
+            return on_rekey_request(peer);
+        case PacketKind::RekeyInit:
+            if (!stream) record_received(peer, header.sequence);
+            return on_rekey_init(peer, body, size);
+        case PacketKind::RekeyReply:
+            if (!stream) record_received(peer, header.sequence);
+            return on_rekey_reply(peer, body, size);
+        case PacketKind::RekeyCommit:
+            if (!stream) record_received(peer, header.sequence);
+            return on_rekey_commit(peer, body, size);
+        case PacketKind::RekeyCommitAck:
+            if (stream) return violation(peer);
+            record_received(peer, header.sequence);
+            return on_rekey_commit_ack(peer, body, size);
         case PacketKind::Ping:
         case PacketKind::HandshakeDone:
             // Every packet number goes into the acks, so the ranges stay whole between ack-eliciting packets.
@@ -210,6 +256,269 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
         default:
             violation(peer);
             return;
+    }
+}
+
+// ---- Fresh key exchange ------------------------------------------------------------------------------------------
+// The two ends first agree on keys (RekeyInit, RekeyReply: signed ephemeral keys, sealed with the keys in use), then on
+// where each direction switches to them, so a receiver knows which keys a packet needs from its sequence number alone.
+//  - Stream: the initiator sends RekeyCommit, the last packet under its old keys, and seals the rest with the new ones;
+//    the responder does the same when it reads the commit. A stream cannot reorder, so that says it all.
+//  - Datagrams: the initiator announces the sequence it will switch at (RekeyCommit), the responder acknowledges and
+//    announces its own (RekeyCommitAck), and both retransmit while the old keys are in use. The initiator switches when
+//    the acknowledgment arrives (the responder then holds the new keys), the responder when a packet from the
+//    initiator opens with them (the initiator then holds its own announced sequence). Nothing is sealed under new keys
+//    before the other end can open it, and an announcement the counter has already passed is dropped and made again
+//    with more room.
+
+namespace {
+
+constexpr auto kFreshRetry = std::chrono::milliseconds(400);
+constexpr unsigned kFreshAttempts = 7;
+constexpr auto kFreshPatience = std::chrono::seconds(10);  // how long a responder waits for the other end
+constexpr auto kRekeyGrace = std::chrono::seconds(3);      // old receive keys outlive the switch (late datagrams)
+constexpr std::uint64_t kMaxAhead = std::uint64_t{1} << 28;
+
+using Phase = Peer::FreshKeys::Phase;
+
+}  // namespace
+
+// The keys of the generation before the one in use, kept for late datagrams: a new exchange does not wait for them.
+void NodeImpl::retire_old_keys(Peer& peer) {
+    if (peer.alt != Peer::Alt::Old) return;
+    peer.other_rx().keys.wipe();
+    peer.alt = Peer::Alt::None;
+}
+
+void NodeImpl::send_fresh(Peer& peer, PacketKind kind, const Byte* body, std::size_t size) {
+    peer.fresh.packet.assign(body, body + size);
+    peer.fresh.packet_kind = kind;
+    peer.fresh.sent = now_;
+    send_sealed(peer, kind, 0, body, size);
+}
+
+void NodeImpl::finish_fresh_keys(Peer& peer) {
+    auto& fresh = peer.fresh;
+    fresh.rekey.reset();
+    fresh.packet.clear();
+    fresh.phase = Phase::Idle;
+    if (!peer.initiator) fresh.wanted = false;
+    fresh.started = now_;
+}
+
+// Gives up on an exchange before the sending keys changed (or after, for a responder that never heard back).
+void NodeImpl::abandon_fresh_keys(Peer& peer, bool failed) {
+    if (peer.alt == Peer::Alt::Next) {
+        peer.other_rx().keys.wipe();
+        peer.alt = Peer::Alt::None;
+    }
+    peer.fresh.rekey.reset();
+    peer.fresh.packet.clear();
+    peer.fresh.phase = Phase::Idle;
+    peer.fresh.started = now_;  // try again after another interval, not at once
+    if (failed) bump(stats_.key_exchange_failures);
+}
+
+bool NodeImpl::start_fresh_keys(Peer& peer) {
+    if (peer.phase != Peer::Phase::Established || !peer.keys_ready || peer.tx.suite() == CipherSuite::None) return false;
+    if (!peer.initiator) {
+        // Only the connecting side starts it: ask, and ask again until it happens (see fresh_keys_tick).
+        peer.fresh.wanted = true;
+        peer.fresh.attempts = 0;
+        peer.fresh.asked = now_;
+        send_sealed(peer, PacketKind::RekeyRequest, 0, nullptr, 0);
+        return true;
+    }
+    if (peer.fresh.phase != Phase::Idle) {
+        // One under way is as good as the one asked for, unless it is over for the sending side already: then the
+        // peer has not yet sent under its new keys, and the next one waits for that.
+        if (peer.fresh.phase == Phase::Switched) peer.fresh.wanted = true;
+        return true;
+    }
+    retire_old_keys(peer);
+    peer.fresh.wanted = false;
+    peer.fresh.rekey.emplace(Handshake::Role::Initiator, identity_, peer.identity,
+                             static_cast<unsigned>(peer.fresh.count + 1));
+    const auto init = peer.fresh.rekey->init();
+    peer.fresh.phase = Phase::Offered;
+    peer.fresh.attempts = 1;
+    send_fresh(peer, PacketKind::RekeyInit, init.data(), init.size());
+    return true;
+}
+
+void NodeImpl::on_rekey_request(Peer& peer) {
+    if (!peer.initiator) return violation(peer);
+    start_fresh_keys(peer);
+}
+
+// The receiving keys of the new generation, from the sequence the peer switches at. Kept beside the ones in use.
+void NodeImpl::prepare_next_keys(Peer& peer, std::uint64_t from) {
+    Peer::RxSet& next = peer.other_rx();
+    next.keys.init(peer.fresh.rekey->keys().receive, peer.tx.suite(), peer.tx.policy(), from);
+    next.window = ReplayWindow{};
+    next.expected = from;
+    next.start = from;
+    peer.alt = Peer::Alt::Next;
+    peer.alt_since = now_;
+}
+
+void NodeImpl::switch_sending_keys(Peer& peer, std::uint64_t from) {
+    peer.tx.renew(peer.fresh.rekey->keys().send, from);
+    peer.epoch_started = now_;
+    ++peer.fresh.count;
+    bump(stats_.key_exchanges);
+}
+
+void NodeImpl::on_rekey_init(Peer& peer, const Byte* body, std::size_t size) {
+    if (peer.initiator || size != Rekey::kInitSize) return violation(peer);
+    auto& fresh = peer.fresh;
+    if (fresh.rekey && (fresh.phase == Phase::Prepared || fresh.phase == Phase::Acked) &&
+        std::memcmp(body + 1, fresh.rekey->initiator_ephemeral().data(), 32) == 0) {
+        // The reply was lost: the same one again.
+        if (fresh.phase == Phase::Prepared) send_sealed(peer, PacketKind::RekeyReply, 0, fresh.packet.data(), fresh.packet.size());
+        return;
+    }
+    if (peer.tx.suite() == CipherSuite::None) return;
+    // A new exchange replaces one that went nowhere.
+    if (fresh.phase == Phase::Prepared || fresh.phase == Phase::Acked) abandon_fresh_keys(peer, false);
+    if (fresh.phase != Phase::Idle) return;
+    retire_old_keys(peer);
+    fresh.rekey.emplace(Handshake::Role::Responder, identity_, peer.identity, body[0]);
+    const auto reply = fresh.rekey->respond(BufferView(body, size));
+    if (!reply) {
+        fresh.rekey.reset();
+        bump(stats_.key_exchange_failures);
+        if (peer.transport == Transport::Tcp) close_peer(peer, Error::AuthenticationFailed);
+        return;
+    }
+    fresh.phase = Phase::Prepared;
+    send_fresh(peer, PacketKind::RekeyReply, reply->data(), reply->size());
+}
+
+void NodeImpl::on_rekey_reply(Peer& peer, const Byte* body, std::size_t size) {
+    auto& fresh = peer.fresh;
+    if (!peer.initiator || size != Rekey::kReplySize) return violation(peer);
+    if (fresh.phase != Phase::Offered || !fresh.rekey) return;  // a repeated reply
+    if (!fresh.rekey->finish(BufferView(body, size))) {
+        bump(stats_.key_exchange_failures);
+        if (peer.transport == Transport::Tcp) close_peer(peer, Error::AuthenticationFailed);
+        return;
+    }
+    if (peer.transport == Transport::Tcp) {
+        // The commit is the last packet under the old keys; everything after it is sealed with the new ones.
+        send_sealed(peer, PacketKind::RekeyCommit, 0, nullptr, 0);
+        switch_sending_keys(peer, peer.tx.counter());
+        fresh.phase = Phase::Switched;
+        return;
+    }
+    fresh.send_from = peer.tx.counter() + fresh.ahead;
+    fresh.phase = Phase::Committing;
+    fresh.attempts = 1;
+    std::array<Byte, 8> announce{};
+    store_le64(announce.data(), fresh.send_from);
+    send_fresh(peer, PacketKind::RekeyCommit, announce.data(), announce.size());
+}
+
+// Stream: the peer's last packet under its old keys; its next packet is the first under the new ones. Datagrams: the
+// sequence the peer switches at, to be acknowledged with ours.
+void NodeImpl::on_rekey_commit(Peer& peer, const Byte* body, std::size_t size) {
+    auto& fresh = peer.fresh;
+    if (!fresh.rekey) return peer.transport == Transport::Tcp ? violation(peer) : void();
+    if (peer.transport == Transport::Tcp) {
+        if (size != 0 || (fresh.phase != Phase::Prepared && fresh.phase != Phase::Switched)) return violation(peer);
+        const std::uint64_t from = peer.rx().expected;
+        Peer::RxSet& next = peer.other_rx();
+        next.keys.init(fresh.rekey->keys().receive, peer.tx.suite(), peer.tx.policy(), from);
+        next.window = ReplayWindow{};
+        next.expected = from;
+        next.start = from;
+        peer.rx_index ^= 1U;
+        peer.other_rx().keys.wipe();
+        if (fresh.phase == Phase::Prepared) {
+            send_sealed(peer, PacketKind::RekeyCommit, 0, nullptr, 0);
+            switch_sending_keys(peer, peer.tx.counter());
+        }
+        finish_fresh_keys(peer);
+        return;
+    }
+    if (size != 8 || peer.initiator) return;
+    const std::uint64_t from = load_le64(body);
+    if (fresh.phase == Phase::Acked && from == fresh.receive_from) {
+        send_sealed(peer, PacketKind::RekeyCommitAck, 0, fresh.packet.data(), fresh.packet.size());  // lost: again
+        return;
+    }
+    if (fresh.phase != Phase::Prepared) return;
+    fresh.receive_from = from;
+    fresh.send_from = peer.tx.counter() + fresh.ahead;
+    prepare_next_keys(peer, from);
+    fresh.phase = Phase::Acked;
+    std::array<Byte, 8> announce{};
+    store_le64(announce.data(), fresh.send_from);
+    send_fresh(peer, PacketKind::RekeyCommitAck, announce.data(), announce.size());
+}
+
+void NodeImpl::on_rekey_commit_ack(Peer& peer, const Byte* body, std::size_t size) {
+    auto& fresh = peer.fresh;
+    if (!peer.initiator || size != 8) return;
+    if (fresh.phase != Phase::Committing || !fresh.rekey) return;  // a repeated acknowledgment
+    if (peer.tx.counter() > fresh.send_from) {
+        // The announced sequence went by before the answer came: announce a later one.
+        fresh.ahead = std::min(fresh.ahead * 4, kMaxAhead);
+        abandon_fresh_keys(peer, false);
+        fresh.wanted = true;
+        return;
+    }
+    fresh.receive_from = load_le64(body);
+    prepare_next_keys(peer, fresh.receive_from);
+    switch_sending_keys(peer, fresh.send_from);
+    fresh.phase = Phase::Switched;
+    // The first packet under the new keys, so the responder switches without waiting for traffic.
+    send_sealed(peer, PacketKind::Ping, 0, nullptr, 0);
+}
+
+void NodeImpl::fresh_keys_tick(Peer& peer, Clock::time_point now) {
+    auto& fresh = peer.fresh;
+    if (peer.alt == Peer::Alt::Old && now - peer.alt_since >= kRekeyGrace) retire_old_keys(peer);
+    switch (fresh.phase) {
+        case Phase::Idle:
+            if (peer.initiator && (fresh.wanted || (peer.fresh_every.count() > 0 && now - fresh.started >= peer.fresh_every))) {
+                start_fresh_keys(peer);
+            } else if (!peer.initiator && fresh.wanted && now - fresh.asked >= std::chrono::seconds(1)) {
+                // The request may have been lost; give up after a few tries.
+                if (++fresh.attempts > 5) {
+                    fresh.wanted = false;
+                    fresh.attempts = 0;
+                } else {
+                    fresh.asked = now;
+                    send_sealed(peer, PacketKind::RekeyRequest, 0, nullptr, 0);
+                }
+            }
+            break;
+        case Phase::Offered:
+        case Phase::Committing:
+            if (peer.transport == Transport::Udp && now - fresh.sent >= kFreshRetry * fresh.attempts) {
+                if (fresh.attempts >= kFreshAttempts) {
+                    abandon_fresh_keys(peer, true);
+                } else if (fresh.phase == Phase::Committing && peer.tx.counter() > fresh.send_from) {
+                    fresh.ahead = std::min(fresh.ahead * 4, kMaxAhead);
+                    abandon_fresh_keys(peer, false);
+                    fresh.wanted = true;
+                } else {
+                    ++fresh.attempts;
+                    fresh.sent = now;
+                    send_sealed(peer, fresh.packet_kind, 0, fresh.packet.data(), fresh.packet.size());
+                }
+            }
+            break;
+        case Phase::Prepared:
+        case Phase::Acked:
+            if (peer.transport == Transport::Udp && now - fresh.sent >= kFreshPatience) {
+                // The initiator never went on: forget the new keys.
+                abandon_fresh_keys(peer, true);
+            }
+            break;
+        case Phase::Switched:
+            break;
     }
 }
 

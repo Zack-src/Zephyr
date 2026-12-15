@@ -139,9 +139,9 @@ Tests à écrire :
 
 ## Sécurité : prochaines étapes (objectif de la bibliothèque : liberté maximale)
 
-Fait : niveaux de protection, clé partagée (PSK), clé par message et rotation par nombre de paquets, voir plus bas. À
-faire : nouvel échange DH en cours de session (récupération après compromission : aujourd'hui
-une clé d'époque volée donne les clés suivantes) . L, Opus.
+Fait : niveaux de protection, clé partagée (PSK), clé par message, rotation par nombre de paquets et par durée,
+nouvel échange DH signé en cours de session (`Node::rekey`, `fresh_keys_every`, protocole 8 ; récupération après
+compromission), voir `docs/PROTOCOL.md` section 6. Vérifié : 281 tests (Linux), TSan propre sur la suite complète.
 
 ## Fait (résumé)
 

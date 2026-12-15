@@ -99,6 +99,7 @@ Result<PeerHandle> Node::connect_via_relay(const Endpoint& relay, const PublicKe
 bool Node::is_relayed(PeerHandle peer) const { return impl_->is_relayed(peer); }
 Result<Endpoint> Node::remote_endpoint(PeerHandle peer) const { return impl_->remote_endpoint(peer); }
 Result<void> Node::probe_path(PeerHandle peer, const Endpoint& candidate) { return impl_->probe_path(peer, candidate); }
+Result<void> Node::rekey(PeerHandle peer) { return impl_->rekey(peer); }
 Result<PublicKey> Node::peer_identity(PeerHandle peer) const { return impl_->peer_identity(peer); }
 Result<PeerStats> Node::peer_stats(PeerHandle peer) const { return impl_->peer_stats(peer); }
 Result<void> Node::set_lane(std::uint8_t channel, Lane lane) { return impl_->set_lane(channel, lane); }
@@ -144,6 +145,8 @@ NodeStats AtomicStats::load() const noexcept {
     out.messages_delivered = get(messages_delivered);
     out.decryption_failures = get(decryption_failures);
     out.key_updates = get(key_updates);
+    out.key_exchanges = get(key_exchanges);
+    out.key_exchange_failures = get(key_exchange_failures);
     out.nat_keepalives = get(nat_keepalives);
     out.migrations = get(migrations);
     out.mtu_probes = get(mtu_probes);
@@ -718,6 +721,7 @@ Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool in
     Peer& peer = *owned;
     peer.reliability.cc = Congestion(config_.congestion_control, config_.pacing, config_.congestion_loss_tolerance);
     peer.rekey_every = config_.rekey_interval;
+    peer.fresh_every = config_.fresh_keys_interval;
     if (config_.lanes && transport == Transport::Udp) {
         peer.reliability.lanes = std::make_unique<LaneScheduler>(config_.lane_starvation_limit);
     }
@@ -888,6 +892,8 @@ void NodeImpl::housekeeping(Clock::time_point now) {
             peer->next_clock_sync = now + (peer->clock.count() < 4 ? quick : Clock::duration(config_.clock_sync_interval));
         }
         if (now - peer->last_tx > config_.keepalive_interval) send_sealed(*peer, PacketKind::Ping, 0, nullptr, 0);
+        fresh_keys_tick(*peer, now);
+        if (peer->phase == Peer::Phase::Closing) continue;
         if (peer->transport != Transport::Udp) continue;
 
         reliability_timers(*peer, now);
@@ -962,6 +968,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                 peer.psk = options.pre_shared_key;
                 peer.key_policy = key_policy_of(options);
                 if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
+                if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
                 peer.group = group;
                 start_handshake(peer);
                 if (!first) first = PeerHandle{peer.id};
@@ -993,6 +1000,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
     peer.psk = options.pre_shared_key;
     peer.key_policy = key_policy_of(options);
     if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
+    if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
     peer.group = group;
     peer.socket = std::move(socket);
     if (state.value() == net::ConnectState::Connected) {
@@ -1027,6 +1035,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     existing->psk = options.pre_shared_key;
                     existing->key_policy = key_policy_of(options);
                     if (options.rekey_interval.count() > 0) existing->rekey_every = options.rekey_interval;
+                    if (options.fresh_keys_interval.count() > 0) existing->fresh_every = options.fresh_keys_interval;
                     return PeerHandle{existing->id};
                 }
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
@@ -1036,6 +1045,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                 peer.psk = options.pre_shared_key;
                 peer.key_policy = key_policy_of(options);
                 if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
+                if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
                 start_handshake(peer);
                 wake();
                 return PeerHandle{peer.id};
@@ -1378,6 +1388,26 @@ Result<PublicKey> NodeImpl::peer_identity(PeerHandle handle) const {
     });
 }
 
+Result<void> NodeImpl::rekey(PeerHandle handle) {
+    Outbox& box = local_outbox();
+    Result<void> result = Error::NotRunning;
+    {
+        std::lock_guard lock(mutex_);
+        Scope scope(*this, box);
+        result = [&]() -> Result<void> {
+            if (!running_) return Error::NotRunning;
+            Peer* peer = find_peer(handle.id);
+            if (peer == nullptr) return Error::PeerNotFound;
+            if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
+            now_ = Clock::now();
+            if (!start_fresh_keys(*peer) && peer->fresh.phase == Peer::FreshKeys::Phase::Idle) return Error::InvalidArgument;
+            return {};
+        }();
+    }
+    execute(box);
+    return result;
+}
+
 // The reliability state belongs to mutex_, so this waits for the network thread like an inline send does.
 Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     std::shared_ptr<Peer> peer;
@@ -1390,8 +1420,9 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
     std::lock_guard lock(mutex_);
     PeerStats out;
-    if (peer->rx.ready()) {
-        const CipherSuite suite = peer->rx.suite();
+    out.key_exchanges = peer->fresh.count;
+    if (peer->tx.ready()) {
+        const CipherSuite suite = peer->tx.suite();
         out.protection = suite == CipherSuite::None ? Protection::None
                          : suite == CipherSuite::AuthOnly ? Protection::Authenticated : Protection::Encrypted;
     }

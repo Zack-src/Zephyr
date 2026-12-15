@@ -90,6 +90,11 @@ struct NodeConfig {
     // each end may use its own interval. Works with a packet count (ConnectOptions::rekey_after_packets): whichever
     // comes first. 0: off. ConnectOptions::rekey_interval overrides it for one connection.
     std::chrono::milliseconds rekey_interval{0};
+    // Fresh key exchange: connections this node opened run a new signed key exchange inside the session every so often,
+    // so keys stolen from the session (even all of them, at one moment) say nothing about what comes after, nor about
+    // what came before: the new keys depend on secrets that were never sent. Needs both ends to run this version. 0: off.
+    // Node::rekey does it on demand, from either end. ConnectOptions::fresh_keys_interval overrides it per connection.
+    std::chrono::milliseconds fresh_keys_interval{0};
 
     std::string bind_address = ZEPHYR_DEFAULT_BIND_ADDRESS;
     // Dual-stack IPv6 (roadmap F3): the node's TCP and UDP sockets accept and reach both IPv6 and IPv4 peers. The default
@@ -220,6 +225,8 @@ struct NodeStats {
     // cipher suite; a TCP session at the first one.
     std::uint64_t decryption_failures = 0;
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
+    std::uint64_t key_exchanges = 0;          // fresh key exchanges completed (the sending keys switched)
+    std::uint64_t key_exchange_failures = 0;  // fresh key exchanges that failed or timed out
     std::uint64_t migrations = 0;        // sessions that moved to a new address (connection migration), once validated
     std::uint64_t mtu_probes = 0;        // path MTU probes sent
     std::uint64_t path_challenges = 0;   // challenges sent to a new address
@@ -236,6 +243,7 @@ struct NodeStats {
 // to the connection. All zero for a TCP peer, whose RTT and windows belong to the kernel. Values are 0 until measured.
 struct PeerStats {
     Protection protection = Protection::Encrypted;  // what the session agreed on (valid for TCP and UDP)
+    std::uint64_t key_exchanges = 0;                 // fresh key exchanges completed on this session
     std::chrono::microseconds rtt{};            // smoothed round trip
     std::chrono::microseconds rtt_variation{};
     std::chrono::microseconds latest_rtt{};
@@ -268,6 +276,8 @@ struct ConnectOptions {
     std::uint64_t rekey_after_packets = 0;
     // New sending key after this much time (see NodeConfig::rekey_interval); 0: the node's setting.
     std::chrono::milliseconds rekey_interval{0};
+    // A fresh key exchange inside the session this often (see NodeConfig::fresh_keys_interval); 0: the node's setting.
+    std::chrono::milliseconds fresh_keys_interval{0};
 
     // --- Fluent form: `node.connect(addr, Security::shared_key(key).key_per_message().rotate_every(10min))` ---
     ConnectOptions& udp() { transport = Transport::Udp; return *this; }
@@ -285,6 +295,13 @@ struct ConnectOptions {
     template <class Rep, class Period>
     ConnectOptions& rotate_every(std::chrono::duration<Rep, Period> time) {
         rekey_interval = std::chrono::duration_cast<std::chrono::milliseconds>(time);
+        return *this;
+    }
+    // A fresh key exchange (new ephemeral keys, signed) inside the session this often: what was sent before cannot be
+    // read with keys stolen later, and what comes after cannot be read with keys stolen before.
+    template <class Rep, class Period>
+    ConnectOptions& fresh_keys_every(std::chrono::duration<Rep, Period> time) {
+        fresh_keys_interval = std::chrono::duration_cast<std::chrono::milliseconds>(time);
         return *this;
     }
 };
@@ -440,6 +457,11 @@ public:
     // the same for ours. The session keeps using the old address until then. UDP sessions only; Error::PeerNotFound,
     // Error::PeerNotReady, Error::InvalidArgument (a TCP session, migration off, or the address it is already at).
     Result<void> probe_path(PeerHandle peer, const Endpoint& candidate);
+    // Starts a fresh key exchange with the peer now (see NodeConfig::fresh_keys_interval), from either end: the end that
+    // did not connect asks the other to start it. Returns when it is started; it completes a round trip later
+    // (NodeStats::key_exchanges, PeerStats::key_exchanges). Error::PeerNotFound, Error::PeerNotReady, Error::InvalidArgument
+    // (a session without protection has no keys).
+    Result<void> rekey(PeerHandle peer);
     Result<PublicKey> peer_identity(PeerHandle peer) const;
     Result<PeerStats> peer_stats(PeerHandle peer) const;
 

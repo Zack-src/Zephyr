@@ -89,8 +89,10 @@ public:
 
     // Expands the key once; every seal and open of the epoch reuses it. A suite that is not available leaves the
     // state not ready. The state belongs to epoch 0 of a schedule with epochs of 2^shift sequence units.
+    // first_sequence: where the key starts. 0, or the start of an epoch, for a key of the ratchet; any sequence for the
+    // first key after a fresh key exchange (its epoch is the one that sequence falls in).
     void init(const std::array<Byte, 32>& key, CipherSuite suite = CipherSuite::ChaCha20Poly1305,
-              unsigned shift = kRekeyShift, bool per_message = false) noexcept;
+              unsigned shift = kRekeyShift, bool per_message = false, std::uint64_t first_sequence = 0) noexcept;
     // The key of the epoch after previous's.
     void derive(const CipherState& previous) noexcept;
     void wipe() noexcept;
@@ -99,7 +101,8 @@ public:
     CipherSuite suite() const noexcept { return suite_; }
     std::uint64_t epoch() const noexcept { return epoch_; }
     unsigned shift() const noexcept { return shift_; }
-    std::uint64_t first_sequence() const noexcept { return epoch_ << shift_; }
+    bool per_message() const noexcept { return per_message_; }
+    std::uint64_t first_sequence() const noexcept { return start_; }
 
     void seal(std::uint64_t sequence, BufferView associated, const Byte* plain, std::size_t size, Byte* cipher,
               Byte* tag) const noexcept;
@@ -111,6 +114,7 @@ private:
     alignas(16) std::array<Byte, 304> aes_{};
     CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
     std::uint64_t epoch_ = 0;
+    std::uint64_t start_ = 0;
     unsigned shift_ = kRekeyShift;
     bool per_message_ = false;
     bool ready_ = false;
@@ -140,6 +144,14 @@ public:
     CipherSuite suite() const noexcept { return current_->suite(); }
     std::uint64_t epoch() const noexcept { return current_ ? current_->epoch() : 0; }
     bool exhausted() const noexcept { return counter_ >= kSequenceLimit; }
+    std::uint64_t counter() const noexcept { return counter_; }
+    KeyPolicy policy() const noexcept { return {current_->shift(), current_->per_message()}; }
+
+    // A fresh key exchange: the frames from sequence `from` on are sealed with the new key (the numbers in between, if
+    // the counter is below it, are skipped), and the epochs go on from there by the same ratchet. The key in use becomes
+    // the previous one, for the frames reserved before the switch and not sealed yet. A counter already past `from`
+    // keeps going: the ratchet then moves to its epoch, as the receiver's does.
+    void renew(const std::array<Byte, 32>& key, std::uint64_t from);
 
     // Rotation by time: the next sequence reserved starts the next epoch (the numbers in between are skipped, which the
     // receiver accepts: it follows the sequence, not a count). false when nothing was sent with the current key.
@@ -187,7 +199,10 @@ class ReceiveKeys {
 public:
     static constexpr unsigned kLookahead = 3;
 
-    void init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy = {});
+    // first_sequence: where the schedule starts (0, or the switch point of a fresh key exchange).
+    void init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy = {},
+              std::uint64_t first_sequence = 0);
+    void wipe() noexcept;
     bool ready() const noexcept { return current().ready(); }
     CipherSuite suite() const noexcept { return current().suite(); }
     std::uint64_t epoch() const noexcept { return epoch_; }

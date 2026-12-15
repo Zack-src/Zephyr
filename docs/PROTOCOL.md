@@ -1,7 +1,7 @@
 # Zephyr protocol and design reference
 
 This document describes how Zephyr works on the wire and why. It is a reference, not a plan: the open work is in
-[ROADMAP.md](ROADMAP.md). Protocol version: **6**.
+[ROADMAP.md](ROADMAP.md). Protocol version: **8**.
 
 Every session is encrypted and mutually authenticated with Ed25519 identities. Keys are pinned by the application
 (`expected_key`, `trusted_peers`) or by a rendezvous server.
@@ -202,6 +202,27 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   would need 12.6 M datagrams lost in a row inside `idle_timeout` (30 s), over 400 K datagrams/s with none arriving:
   the session then ends by its idle timeout, as any dead path does. Before, losing one whole epoch had that effect.
   Cost: two more key states per UDP peer (about 740 bytes).
+
+- **Fresh key exchange (protocol 8).** `Node::rekey(peer)` or `fresh_keys_every(duration)` runs a new X25519 exchange
+  inside the session, so a key stolen from it (an epoch key, or every message key) opens nothing sent under the next
+  keys, and nothing sent before can be read by the keys that follow: they depend on ephemeral secrets that were never on the
+  wire. Messages, all sealed with the keys in use:
+  `RekeyInit` (exchange number, ephemeral key, Ed25519 signature) and `RekeyReply` (the same, the signature covering
+  both ephemeral keys), giving a key per direction, `BLAKE2b("zephyr/rk" || DH || both ephemeral keys || number)`;
+  signatures stop anyone holding only session keys from standing in the middle. Only the connecting side starts an
+  exchange (`RekeyRequest` asks it to, from the other end). A receiver must know from a packet's sequence number which
+  keys it needs, so both ends agree on where each direction switches (`RekeyCommit`, `RekeyCommitAck`):
+  a stream has the commit as its last packet under the old keys; datagrams announce the sequence they switch at
+  (counter plus 65536, more if that went by before the answer came), acknowledge, retransmit while the old keys are in
+  use, and switch when the acknowledgment arrives (initiator) or when a packet from the initiator opens with the new keys
+  (responder). The sequence continues across the switch, so packet numbers, loss detection and acknowledgments are
+  unaffected; the chain of epochs restarts from the new key at the announced sequence. A datagram from that sequence
+  on is tried with the next keys first and the current ones second; the old keys stay for late datagrams for 3 seconds.
+  Frames the sending side reserved before the switch keep the key of their own sequence. Not available without
+  encryption keys (`Protection::None`); an authenticated-only session renews its MAC keys the same way.
+  Limit: a datagram sender that goes more than three epochs past the announced sequence before the acknowledgment
+  arrives (epochs shorter than the traffic of one round trip) cannot be followed; the default epoch (2^22) makes that
+  unreachable.
 
 Test hooks: `zephyr::testing::set_rekey_shift()` and `set_integrity_limit()` (`zephyr/crypto/cipher.hpp`), process-wide,
 for tests only.

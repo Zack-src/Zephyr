@@ -94,14 +94,16 @@ node.connect("hote:7000", Security::shared_key(cle).tcp());             // clé 
 node.connect("hote:7000", Security::encrypted()
                               .key_per_message()                        // une clé par message : en casser une n'expose que ce message
                               .rotate_every(1000)                       // nouvelle clé toutes les 1000 paquets (UDP : 512 minimum)
-                              .rotate_every(10min));                    // ou toutes les 10 minutes, au premier qui arrive
+                              .rotate_every(10min)                      // ou toutes les 10 minutes, au premier qui arrive
+                              .fresh_keys_every(1h));                   // nouvel échange Diffie-Hellman toutes les heures
 ```
 
 - `NodeConfig::allow_authenticated_only` et `allow_unprotected` (désactivés par défaut) autorisent ce nœud à demander ou à accepter ces niveaux ; `SecurityLevel::Strict` les refuse toujours. Un pair qui exige un niveau que l'autre refuse est rejeté (`Error::HandshakeFailed`), jamais rabattu sur le chiffrement : l'offre est signée dans la poignée de main. Les identités sont authentifiées dans les trois niveaux, et `peer_stats(peer).protection` donne le niveau obtenu.
 - `NodeConfig::pre_shared_key` (ou `shared_key(...)` par connexion) : les deux côtés doivent en avoir une, ou aucun. Elle entre dans la dérivation des clés et dans les signatures de la poignée de main : une clé différente échoue avant tout établissement.
 - `key_per_message()` : le paquet de séquence *n* est scellé avec `MK(n) = BLAKE2b(clé d'époque, "zephyr/mk" ‖ n)`. Marche en TCP et en UDP, avec pertes et désordre. Surcoût mesuré : environ 15 % de débit TCP.
 - `rotate_every(paquets)` fixe la durée de vie d'une clé d'époque (arrondie à une puissance de 2 ; en TCP jusqu'à 1 : une nouvelle clé à chaque paquet, l'ancienne est effacée) ; `rotate_every(durée)` / `NodeConfig::rekey_interval` change la clé d'envoi après ce délai. L'autre côté suit sans réglage.
-- Mesure du coût par niveau, détails et limites : `docs/PROTOCOL.md` section 6. Non fait : un nouvel échange Diffie-Hellman en cours de session (une clé d'époque volée donne encore les clés suivantes de la même session).
+- `node.rekey(peer)` (depuis l'un ou l'autre bout) ou `fresh_keys_every(10min)` : nouvel échange Diffie-Hellman signé **en cours de session**, sans coupure ni perte de message. Une clé volée (même toutes les clés de la session, à un instant donné) n'ouvre rien de ce qui est envoyé ensuite, et rien d'envoyé avant ne se lit avec les clés d'après : les nouvelles clés dépendent de secrets éphémères qui n'ont jamais circulé. Marche en TCP et en UDP (pertes, désordre), avec ou sans clé par message. `NodeStats::key_exchanges`, `peer_stats(peer).key_exchanges`.
+- Mesure du coût par niveau, détails et limites : `docs/PROTOCOL.md` section 6.
 
 Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decryption_failures`). Une session TCP est fermée au premier (`Error::DecryptionFailed`) ; une session UDP l'est au-delà de la limite d'intégrité de sa suite (RFC 9001 : 2^52 pour AES-GCM, 2^36 pour ChaCha20-Poly1305), pas avant, pour qu'un tiers qui usurpe l'adresse du pair ne puisse pas couper la session avec quelques paquets forgés. Une session qui atteindrait 2^62 unités de séquence est fermée plutôt que de reboucler.
 
@@ -112,7 +114,7 @@ Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decry
 
 ### Format de trame
 
-Version 7 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames, la version 6 la découverte du MTU, la version 7 les niveaux de protection, la clé partagée et la politique de clés dans la poignée de main). L'en-tête ne change pas de forme.
+Version 8 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames, la version 6 la découverte du MTU, la version 7 les niveaux de protection, la clé partagée et la politique de clés dans la poignée de main). L'en-tête ne change pas de forme.
 
 `magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag AEAD (16).
 

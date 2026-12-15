@@ -9,7 +9,7 @@
 namespace zephyr {
 
 inline constexpr std::uint16_t kMagic = 0x5A50;
-inline constexpr std::uint8_t kProtocolVersion = 7;
+inline constexpr std::uint8_t kProtocolVersion = 8;
 inline constexpr std::size_t kHeaderSize = 18;
 
 enum class PacketKind : std::uint8_t {
@@ -28,6 +28,12 @@ enum class PacketKind : std::uint8_t {
     PathResponse,   // body: the same 8 bytes, sent back from the address the challenge went to; not ack-eliciting
     MtuProbe,       // body: id (4 bytes) then zeros: a packet of the size being tried (path MTU discovery); not ack-eliciting
     MtuReply,       // body: id (4), size of the datagram received (2, little endian); not ack-eliciting
+    RekeyRequest,    // empty: the responder asks the initiator for a fresh key exchange
+    RekeyInit,       // body: Rekey::kInitSize bytes (exchange number, ephemeral key, signature), initiator to responder
+    RekeyReply,      // body: Rekey::kReplySize bytes, responder to initiator
+    RekeyCommit,     // UDP: the first sequence sent under the new keys (8 bytes, little endian); TCP: empty, the last
+                     // packet sent under the old keys
+    RekeyCommitAck,  // UDP only: the same for the other direction, and the commit is acknowledged
 };
 
 // Header flags. On TCP a Data frame is one message and only kCompressed is used. On UDP a Data or Ack packet is a list

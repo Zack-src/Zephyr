@@ -555,11 +555,12 @@ Peer* NodeImpl::find_migrating_peer(const Endpoint& from, const PacketHeader& he
     for (const auto& entry : peers_) {
         Peer* candidate = entry.second.get();
         if (candidate->transport != Transport::Udp || candidate->phase != Peer::Phase::Established ||
-            !candidate->keys_ready || !candidate->window.accepts(header.sequence)) {
+            !candidate->keys_ready || header.sequence < candidate->rx().start ||
+            !candidate->rx().window.accepts(header.sequence)) {
             continue;
         }
         Byte* body = frame + kHeaderSize;
-        if (candidate->rx.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
+        if (candidate->rx().keys.open(header.sequence, BufferView(frame, kHeaderSize), body, size, body + size,
                                migration_scratch_.data(), false)) {
             return candidate;
         }

@@ -261,8 +261,12 @@ inline void session_frames(const std::uint8_t* data, std::size_t size) {
         if (!live.peer->handshake()) return;
         for (int i = 0; i < 200 && live.server.peers().size() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    const PacketKind kind = (data[0] & 3) == 0 ? PacketKind::Ack : (data[0] & 3) == 1 ? PacketKind::Ping : PacketKind::Data;
-    const std::uint8_t flags = static_cast<std::uint8_t>((data[0] >> 2) & 7);
+    // The fresh key exchange messages as well: a peer may send them at any time, in any state, with any body.
+    constexpr PacketKind kinds[] = {PacketKind::Ack,         PacketKind::Ping,      PacketKind::Data,        PacketKind::Data,
+                                    PacketKind::RekeyRequest, PacketKind::RekeyInit, PacketKind::RekeyReply, PacketKind::RekeyCommit,
+                                    PacketKind::RekeyCommitAck};
+    const PacketKind kind = kinds[(data[0] & 0x0F) % (sizeof(kinds) / sizeof(kinds[0]))];
+    const std::uint8_t flags = static_cast<std::uint8_t>((data[0] >> 4) & 7);
     live.peer->send_sealed(kind, flags, std::vector<Byte>(data + 1, data + size));
     if (++live.sent % 64 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));  // let the loop keep up
     check(live.server.stats().decryption_failures == 0, "an authentic packet was counted as forged");

@@ -71,4 +71,42 @@ private:
     SessionKeys keys_{};
 };
 
+// A fresh key exchange inside an established session: new ephemeral X25519 keys, signed by both identities, give new keys
+// for both directions that nothing sent before can reveal. A key stolen from the session (an epoch key, or every
+// message key it derives) opens nothing sent under the new keys, and the signatures stop anyone who holds only session
+// keys from standing in the middle. The two messages travel sealed with the keys in use. `number` (one byte) tells
+// the exchanges apart; it is signed.
+class Rekey {
+public:
+    static constexpr std::size_t kInitSize = 1 + 32 + 64;   // exchange number, ephemeral key, signature
+    static constexpr std::size_t kReplySize = 1 + 32 + 64;
+
+    Rekey(Handshake::Role role, const Identity& identity, const PublicKey& peer_identity, unsigned number);
+    Rekey(const Rekey&) = delete;
+    Rekey& operator=(const Rekey&) = delete;
+    ~Rekey();
+
+    unsigned number() const noexcept { return number_; }
+    const SessionKeys& keys() const noexcept { return keys_; }
+    // The initiator's ephemeral key: identifies the exchange, so a repeated init is answered with the same reply.
+    const std::array<Byte, 32>& initiator_ephemeral() const noexcept { return initiator_; }
+
+    std::array<Byte, kInitSize> init() const noexcept;
+    Result<std::array<Byte, kReplySize>> respond(BufferView init);
+    Result<void> finish(BufferView reply);
+
+private:
+    std::array<Byte, 73> signed_bytes(char label, bool with_reply) const noexcept;
+    bool derive_keys();
+
+    Handshake::Role role_;
+    const Identity* identity_;
+    PublicKey peer_identity_;
+    unsigned number_;
+    std::array<Byte, 32> secret_{};
+    std::array<Byte, 32> initiator_{};
+    std::array<Byte, 32> responder_{};
+    SessionKeys keys_{};
+};
+
 }  // namespace zephyr

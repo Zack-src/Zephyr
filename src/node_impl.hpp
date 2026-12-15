@@ -422,9 +422,45 @@ struct Peer : std::enable_shared_from_this<Peer> {
     std::optional<Handshake> handshake;
     std::vector<Byte> handshake_packet;
     SendKeys tx;
-    ReceiveKeys rx;
-    ReplayWindow window;
-    std::uint64_t rx_expected = 0;
+    // Receiving side, one set of keys per key generation (a fresh key exchange starts a new one at a sequence number).
+    // rx_sets[rx_index] is the one in use. During an exchange the other holds the next keys (alt == Next: sequences from
+    // its start on belong to them, once the peer's first packet under them opens) and, afterwards, the old ones (alt ==
+    // Old, for late datagrams, until kRekeyGrace has passed). A stream swaps at the commit packet instead.
+    struct RxSet {
+        ReceiveKeys keys;
+        ReplayWindow window;
+        std::uint64_t expected = 0;  // stream: the next sequence
+        std::uint64_t start = 0;     // first sequence these keys protect
+    };
+    enum class Alt : std::uint8_t { None, Next, Old };
+    RxSet rx_sets[2];
+    unsigned rx_index = 0;
+    Alt alt = Alt::None;
+    Clock::time_point alt_since{};
+    bool promoted = false;  // the peer's first packet under the new keys was just opened (loop thread)
+    RxSet& rx() noexcept { return rx_sets[rx_index]; }
+    RxSet& other_rx() noexcept { return rx_sets[rx_index ^ 1U]; }
+
+    // Fresh key exchange (Rekey). The initiator starts it (the responder asks); one at a time.
+    struct FreshKeys {
+        // Initiator: Offered (init sent) -> Committing (UDP: reply read, commit being sent) -> Switched (sending under
+        // the new keys, waiting for the peer's first packet under its own) -> Idle. Responder: Prepared (replied) ->
+        // Acked (UDP: commit read and acknowledged, waiting for the first packet under the new keys) -> Idle.
+        enum class Phase : std::uint8_t { Idle, Offered, Committing, Switched, Prepared, Acked } phase = Phase::Idle;
+        std::optional<Rekey> rekey;
+        std::vector<Byte> packet;       // the last message sent, sent again when lost
+        PacketKind packet_kind = PacketKind::RekeyInit;
+        Clock::time_point sent{};
+        unsigned attempts = 0;
+        std::uint64_t send_from = 0;    // first sequence this end sends under the new keys (UDP)
+        std::uint64_t receive_from = 0; // first sequence the peer sends under them
+        std::uint64_t ahead = 65536;    // sequences between the announcement and the switch; grows if it was too short
+        std::uint64_t count = 0;        // exchanges completed
+        bool wanted = false;            // asked for while one was under way / responder: asked of the initiator
+        Clock::time_point asked{};
+        Clock::time_point started{};    // when the keys in use began (automatic renewal)
+    } fresh;
+    Clock::duration fresh_every{};  // automatic renewal by time (0: off)
     std::uint64_t failed_opens = 0;  // packets that failed authentication, over the session (integrity limit)
 
     net::Socket socket;
@@ -501,6 +537,8 @@ std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> messages_delivered{0};
     std::atomic<std::uint64_t> decryption_failures{0};
     std::atomic<std::uint64_t> key_updates{0};
+    std::atomic<std::uint64_t> key_exchanges{0};
+    std::atomic<std::uint64_t> key_exchange_failures{0};
     std::atomic<std::uint64_t> nat_keepalives{0};
     std::atomic<std::uint64_t> migrations{0};
     std::atomic<std::uint64_t> mtu_probes{0};
@@ -616,6 +654,7 @@ public:
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;
     Result<void> probe_path(PeerHandle handle, const Endpoint& candidate);
+Result<void> rekey(PeerHandle handle);
     Result<PublicKey> peer_identity(PeerHandle handle) const;
     Result<PeerStats> peer_stats(PeerHandle handle) const;
     Result<void> set_lane(std::uint8_t channel, Lane lane);
@@ -718,6 +757,20 @@ private:
     void account(OutBatch& batch);
 
     void start_handshake(Peer& peer);
+    // Fresh key exchange inside a session (see Rekey). The initiator starts it; the responder asks.
+    bool start_fresh_keys(Peer& peer);
+    void retire_old_keys(Peer& peer);
+    void on_rekey_request(Peer& peer);
+    void on_rekey_init(Peer& peer, const Byte* body, std::size_t size);
+    void on_rekey_reply(Peer& peer, const Byte* body, std::size_t size);
+    void on_rekey_commit(Peer& peer, const Byte* body, std::size_t size);
+    void on_rekey_commit_ack(Peer& peer, const Byte* body, std::size_t size);
+    void prepare_next_keys(Peer& peer, std::uint64_t from);
+    void switch_sending_keys(Peer& peer, std::uint64_t from);
+    void finish_fresh_keys(Peer& peer);
+    void abandon_fresh_keys(Peer& peer, bool failed);
+    void send_fresh(Peer& peer, PacketKind kind, const Byte* body, std::size_t size);
+    void fresh_keys_tick(Peer& peer, Clock::time_point now);
     // Suites this node accepts as the responder, and may offer for a protection as the initiator.
     std::uint8_t accepted_suites() const noexcept;
     const std::array<Byte, 32>* node_psk() const noexcept { return config_.pre_shared_key ? &*config_.pre_shared_key : nullptr; }

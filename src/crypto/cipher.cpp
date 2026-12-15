@@ -84,13 +84,15 @@ void CipherState::wipe() noexcept {
     ready_ = false;
 }
 
-void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite, unsigned shift, bool per_message) noexcept {
+void CipherState::init(const std::array<Byte, 32>& key, CipherSuite suite, unsigned shift, bool per_message,
+                       std::uint64_t first_sequence) noexcept {
     ready_ = false;
     if (!suite_available(suite)) return;
     key_ = key;
     suite_ = suite;
     if (suite == CipherSuite::Aes256Gcm) aes_gcm::init(aes_.data(), key_.data());
-    epoch_ = 0;
+    epoch_ = first_sequence >> shift;
+    start_ = first_sequence;
     shift_ = shift;
     per_message_ = per_message;
     ready_ = true;
@@ -106,6 +108,7 @@ void CipherState::derive(const CipherState& previous) noexcept {
                          input.size());
     init(key, previous.suite_, previous.shift_, previous.per_message_);
     epoch_ = previous.epoch_ + 1;
+    start_ = epoch_ << shift_;
     ready_ = ready_ && previous.ready_;
     crypto_wipe(key.data(), key.size());
 }
@@ -206,6 +209,16 @@ void SendKeys::init(const std::array<Byte, 32>& key, CipherSuite suite, const Ke
     counter_ = 0;
 }
 
+void SendKeys::renew(const std::array<Byte, 32>& key, std::uint64_t from) {
+    const CipherState& old = *current_;
+    auto state = std::make_shared<CipherState>();
+    state->init(key, old.suite(), old.shift(), old.per_message(), from);
+    previous_ = std::move(current_);
+    current_ = std::move(state);
+    counter_ = std::max(counter_, from);
+    next_epoch_at_ = (current_->epoch() + 1) << current_->shift();
+}
+
 // Moves to the epoch of sequence, which may be several epochs ahead after a large stream frame. The key of the epoch
 // the last reserved frame used becomes the previous one; older keys are dropped here, and wiped by the last holder.
 void SendKeys::ratchet(std::uint64_t sequence) {
@@ -223,14 +236,19 @@ void SendKeys::ratchet(std::uint64_t sequence) {
     next_epoch_at_ = (target + 1) << shift;
 }
 
-void ReceiveKeys::init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy) {
-    for (CipherState& slot : slots_) slot.wipe();
-    epoch_ = 0;
+void ReceiveKeys::wipe() noexcept {
+    for (CipherState& state : slots_) state.wipe();
+    previous_ = false;
+}
+
+void ReceiveKeys::init(const std::array<Byte, 32>& key, CipherSuite suite, const KeyPolicy& policy,
+                       std::uint64_t first_sequence) {
+    wipe();
     shift_ = policy.shift.value_or(rekey_shift());
     per_message_ = policy.per_message;
-    previous_ = false;
-    slots_[0].init(key, suite, shift_, per_message_);
-    for (std::uint64_t e = 1; e <= kLookahead; ++e) slot(e).derive(slot(e - 1));
+    epoch_ = first_sequence >> shift_;
+    slot(epoch_).init(key, suite, shift_, per_message_, first_sequence);
+    for (std::uint64_t e = 1; e <= kLookahead; ++e) slot(epoch_ + e).derive(slot(epoch_ + e - 1));
 }
 
 // The next epoch becomes the current one, the current one the previous one, and the slot of the epoch two back takes
