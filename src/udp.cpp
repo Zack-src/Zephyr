@@ -137,7 +137,7 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                 if (peer == nullptr) {
                     if (pending_handshakes() >= config_.max_pending_handshakes) return nullptr;
                     Peer& created = create_peer(Transport::Udp, from, false);
-                    created.handshake.emplace(Handshake::Role::Responder, identity_, supported_suites(config_.enable_aes_gcm));
+                    created.handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites());
                     return &created;
                 }
                 if (peer->phase == Peer::Phase::Established) return nullptr;
@@ -146,7 +146,7 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                     const auto& ours = peer->handshake->ephemeral_public();
                     if (std::memcmp(ours.data(), data + kHeaderSize, ours.size()) <= 0) return nullptr;
                     peer->initiator = false;
-                    peer->handshake.emplace(Handshake::Role::Responder, identity_, supported_suites(config_.enable_aes_gcm));
+                    peer->handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites());
                     peer->handshake_packet.clear();
                 }
                 return peer;

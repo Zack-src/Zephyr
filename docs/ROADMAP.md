@@ -137,6 +137,12 @@ Tests à écrire :
   versionner ou abandonner `COMPARISON.md`. S, Haiku. (La règle `.gitignore` que la note évoquait n'existe plus.)
 - **Mesures de référence** à refaire sur machine calme avec le code actuel (voir « Critères de succès »).
 
+## Sécurité : prochaines étapes (objectif de la bibliothèque : liberté maximale)
+
+Fait : niveaux de protection (voir plus bas). À faire, dans l'ordre : clé unique partagée (PSK) ; ratchet par message
+(TCP d'abord, puis UDP avec une fenêtre bornée de clés sautées) ; rotation configurable par durée ou par nombre de
+messages avec nouvel échange DH ; API `Security::...` (une seule expression par connexion). L, Opus.
+
 ## Fait (résumé)
 
 Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dans les tests cités ici.
@@ -156,6 +162,7 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | A8 : rattrapage d'époque (clés de trois époques d'avance, dérivées quand le cliquet avance) | `src/crypto/cipher.cpp`, `tests/test_rekey.cpp` |
 | Réordonnancement : un paquet déclaré perdu puis acquitté est une fausse perte ; la réduction de fenêtre est annulée et les seuils s'adaptent (RFC 9002 6.1). Réordonnancement 3 % : 12 → 210 kmsg/s. `congestion_loss_tolerance` réglable | `src/udp.cpp` (`spurious_losses`), `src/congestion.hpp`, `tests/test_congestion.cpp`, `tests/test_features.cpp` |
 | Bench `stress` : intégrité (contenu, ordre, rotation de clés forcée, pertes, réordonnancement), churn, RPC, transfert | `zephyr_bench --filter stress` |
+| Niveaux de protection par connexion : chiffré, authentifié seul (MAC), sans protection ; négocié et signé, sans repli | `include/zephyr/core/types.hpp` (`Protection`), `tests/test_protection.cpp` |
 | Découverte du MTU (protocole 6) | `src/mtu.cpp`, `tests/test_mtu.cpp` |
 | Contrôle de congestion CUBIC, HyStart, `peer_stats` | `src/congestion.hpp`, `tests/test_congestion.cpp` |
 | Rendez-vous UDP et serveur `zephyr_rendezvous` (abus, cookies, signatures, port de sonde) | `src/rendezvous*.cpp`, `tests/test_rendezvous.cpp` |

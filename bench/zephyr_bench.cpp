@@ -194,7 +194,7 @@ struct Link {
     PeerHandle to_client() const { return PeerHandle{PeerId{to_client_id.load()}}; }
 };
 
-std::unique_ptr<Link> open_link(Transport transport, NodeConfig config = {}) {
+std::unique_ptr<Link> open_link(Transport transport, NodeConfig config = {}, ConnectOptions options = {}) {
     auto link = std::make_unique<Link>(config);
 
     std::atomic<bool> client_ready{false};
@@ -209,7 +209,6 @@ std::unique_ptr<Link> open_link(Transport transport, NodeConfig config = {}) {
     if (const auto r = link->server.start(); !r) return fail("server start", r.error());
     if (const auto r = link->client.start(); !r) return fail("client start", r.error());
 
-    ConnectOptions options;
     options.transport = transport;
     const auto handle = link->client.connect(loopback(link->server.port()), options);
     if (!handle) return fail("connect", handle.error());
@@ -248,7 +247,7 @@ void bench_micro() {
     std::array<Byte, kHeaderSize> header{};
     std::array<Byte, kTagSize> tag{};
 
-    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm}) {
+    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm, CipherSuite::AuthOnly, CipherSuite::None}) {
     if (!suite_available(suite)) continue;
     CipherState cipher;
     cipher.init(key, suite);
@@ -268,7 +267,8 @@ void bench_micro() {
         if (!authentic) std::cout << "  aead open failed, measurement invalid\n";
         const double mib = static_cast<double>(size) / (1024.0 * 1024.0) / (seal_ns / 1e9);
         const std::string name =
-            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : "aead/") + std::to_string(size);
+            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : suite == CipherSuite::AuthOnly ? "mac-only/"
+                        : suite == CipherSuite::None ? "plain/" : "aead/") + std::to_string(size);
         record("micro", name, "seal", seal_ns, "ns");
         record("micro", name, "open", open_ns, "ns");
         record("micro", name, "seal_throughput", mib, "MiB/s");
@@ -1378,6 +1378,7 @@ struct StressCase {
     SendFlags flags;
     bool congestion = true;
     double tolerance = 0.02;
+    Protection protection = Protection::Encrypted;
 };
 
 void run_stress_case(const StressCase& c, std::uint32_t count) {
@@ -1387,6 +1388,8 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
     config.udp_loss_simulation = c.loss;
     config.congestion_control = c.congestion;
     config.congestion_loss_tolerance = c.tolerance;
+    config.allow_authenticated_only = true;
+    config.allow_unprotected = true;
     if (c.conditioned) {
         config.network.latency = 300us;
         config.network.jitter = 200us;
@@ -1394,7 +1397,9 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
         config.network.reorder_delay = 2ms;
         config.network.duplicate = 0.02;
     }
-    auto link = open_link(c.transport, config);
+    ConnectOptions connect_options;
+    connect_options.protection = c.protection;
+    auto link = open_link(c.transport, config, connect_options);
     if (!link) {
         fail_check("stress", c.name, "setup", 1);
         testing::set_rekey_shift(0);
@@ -1602,6 +1607,12 @@ void bench_stress() {
         {"udp-rel/aes/reorder+dup", Transport::Udp, true, 0.0, true, 0, rel},
         {"udp-rel/aes/all+rekey", Transport::Udp, true, 0.05, true, small_shift, rel},
         {"udp-unrel/reorder+dup+rekey", Transport::Udp, true, 0.0, true, small_shift, SendFlags::None},
+        // Protection levels: what skipping encryption, or only the MAC, saves.
+        {"tcp/authenticated", Transport::Tcp, true, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::Authenticated},
+        {"tcp/unprotected", Transport::Tcp, true, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::None},
+        {"udp-rel/authenticated", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::Authenticated},
+        {"udp-rel/unprotected", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::None},
+        {"udp-rel/authenticated/loss5%+rekey", Transport::Udp, true, 0.05, true, small_shift, rel, true, 0.10, Protection::Authenticated},
         // The same paths with a fixed window (no congestion control): what the window costs on a lossy path.
         {"udp-rel/aes/loss5%/tolerance10%", Transport::Udp, true, 0.05, false, 0, rel, true, 0.10},
         {"udp-rel/aes/loss5%/cc-off", Transport::Udp, true, 0.05, false, 0, rel, false},

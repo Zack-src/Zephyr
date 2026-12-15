@@ -89,11 +89,18 @@ Result<std::array<Byte, Handshake::kResponseSize>> Handshake::respond(BufferView
     offered_ = init.data()[32];
     has_remote_ = true;
 
-    // The initiator's offer must include the mandatory suite; the strongest common suite wins.
+    // An offer that includes an encrypting suite must include the mandatory one. The strongest common suite wins; the
+    // suites without encryption are in an offer only when the initiator asked for exactly that, and in `own_suites_`
+    // only when this node allows them, so neither side can be pushed down to them.
+    const std::uint8_t encrypting = suite_bit(CipherSuite::ChaCha20Poly1305) | suite_bit(CipherSuite::Aes256Gcm);
     const std::uint8_t common = offered_ & own_suites_;
-    if ((offered_ & suite_bit(CipherSuite::ChaCha20Poly1305)) == 0 || common == 0) return Error::HandshakeFailed;
-    suite_ = (common & suite_bit(CipherSuite::Aes256Gcm)) != 0 ? CipherSuite::Aes256Gcm
-                                                              : CipherSuite::ChaCha20Poly1305;
+    if (common == 0 || ((offered_ & encrypting) != 0 && (offered_ & suite_bit(CipherSuite::ChaCha20Poly1305)) == 0)) {
+        return Error::HandshakeFailed;
+    }
+    if ((common & suite_bit(CipherSuite::Aes256Gcm)) != 0) suite_ = CipherSuite::Aes256Gcm;
+    else if ((common & suite_bit(CipherSuite::ChaCha20Poly1305)) != 0) suite_ = CipherSuite::ChaCha20Poly1305;
+    else if ((common & suite_bit(CipherSuite::AuthOnly)) != 0) suite_ = CipherSuite::AuthOnly;
+    else suite_ = CipherSuite::None;
     if (!derive_keys()) return Error::HandshakeFailed;
 
     const auto signature = identity_->sign(transcript(kResponderLabel));
@@ -110,7 +117,7 @@ Result<std::array<Byte, Handshake::kFinishSize>> Handshake::finish_initiator(Buf
     std::memcpy(remote_ephemeral_.data(), response.data(), 32);
     has_remote_ = true;
     const Byte chosen = response.data()[32];
-    if (chosen != static_cast<Byte>(CipherSuite::ChaCha20Poly1305) && chosen != static_cast<Byte>(CipherSuite::Aes256Gcm)) {
+    if (chosen < static_cast<Byte>(CipherSuite::ChaCha20Poly1305) || chosen > static_cast<Byte>(CipherSuite::None)) {
         return Error::HandshakeFailed;
     }
     suite_ = static_cast<CipherSuite>(chosen);

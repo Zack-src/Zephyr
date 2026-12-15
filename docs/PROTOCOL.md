@@ -138,6 +138,17 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
 
 ## 6. Keys, rekeying and integrity
 
+- **Protection levels.** A connection chooses what the session does to its data (`ConnectOptions::protection`): `Encrypted`
+  (AES-256-GCM or ChaCha20-Poly1305, the default), `Authenticated` (suite 3, `AuthOnly`: data readable, 16-byte keyed
+  BLAKE2b tag over nonce, header and data) or `None` (suite 4: data as is, zero tag, nothing checked). The initiator
+  offers exactly the suites of its level; the responder accepts the suites `NodeConfig` allows
+  (`allow_authenticated_only`, `allow_unprotected`, never under `SecurityLevel::Strict`). The offer and the choice are
+  signed and mixed into the keys as before, so neither side can be talked down, and a refused level ends the handshake
+  (`HandshakeFailed`) instead of falling back to encryption. The handshake authenticates both identities in all three
+  levels. The packet format is the same in every level (the tag field stays 16 bytes). Measured on one core:
+  ChaCha20-Poly1305 650 MiB/s, `AuthOnly` 1,400 MiB/s, hardware AES-GCM 4,900 MiB/s, `None` a copy. On a CPU with AES,
+  `Encrypted` is faster than `Authenticated`; `Authenticated` only wins without AES hardware.
+
 - **Nonce.** 4 zero bytes followed by the 64-bit sequence. One key per direction. A retransmission gets a new sequence,
   so a nonce is never reused.
 - **Epochs.** Each direction's sequence space is cut into epochs of 2^22 units. Epoch *e* is sealed with K(e), and

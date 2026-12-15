@@ -30,6 +30,15 @@ enum class Transport : std::uint8_t { Tcp, Udp };
 
 enum class SecurityLevel : std::uint8_t { Standard, Strict };
 
+// What a session does to its data (chosen per connection, agreed in the handshake, never downgraded: the offer is
+// signed and mixed into the keys). The handshake authenticates both identities in every mode.
+//  - Encrypted:     confidential and authenticated (AES-256-GCM or ChaCha20-Poly1305). The default.
+//  - Authenticated: readable on the wire, but a keyed MAC detects any change, replay or forgery.
+//  - None:          sent as is, with no confidentiality and no integrity. For a path you already trust (a VPN, a
+//                   loopback, a benchmark) or data that is public anyway.
+// A node only offers or accepts the two weaker modes when NodeConfig allows them, and never under SecurityLevel::Strict.
+enum class Protection : std::uint8_t { Encrypted, Authenticated, None };
+
 enum class SendFlags : std::uint8_t {
     None = 0,
     Compress = 1 << 0,

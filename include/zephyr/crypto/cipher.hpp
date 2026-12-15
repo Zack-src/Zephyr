@@ -15,6 +15,10 @@ inline constexpr std::size_t kTagSize = 16;
 enum class CipherSuite : std::uint8_t {
     ChaCha20Poly1305 = 1,
     Aes256Gcm = 2,
+    // No encryption. AuthOnly seals with a keyed BLAKE2b MAC (the 16-byte tag), the data stays readable. None sends the
+    // data as is and a zero tag, and accepts any tag: nothing protects it. Chosen only by an explicit Protection.
+    AuthOnly = 3,
+    None = 4,
 };
 
 inline constexpr std::uint8_t suite_bit(CipherSuite suite) noexcept {
@@ -23,8 +27,11 @@ inline constexpr std::uint8_t suite_bit(CipherSuite suite) noexcept {
 
 bool suite_available(CipherSuite suite) noexcept;
 
-// Mask of the suites this machine can run; with allow_aes_gcm false, ChaCha20-Poly1305 only.
+// Mask of the suites this machine can run; with allow_aes_gcm false, ChaCha20-Poly1305 only. The two suites without
+// encryption are never in it: add them with plaintext_suites.
 std::uint8_t supported_suites(bool allow_aes_gcm = true) noexcept;
+// The suite bits of a protection level, offered by a connection that asks for it.
+std::uint8_t suites_for(Protection protection, bool allow_aes_gcm = true) noexcept;
 
 // Key update (A8). Each direction's sequence space is cut into epochs of 2^kRekeyShift sequence units, and epoch e is
 // sealed with its own key: K(e + 1) = BLAKE2b(key = K(e), "zephyr/ku" || e + 1 || suite), a one-way ratchet, so the

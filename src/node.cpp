@@ -903,6 +903,7 @@ void NodeImpl::seed_rtt(Peer& peer, Clock::duration sample) {
 }
 
 Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given, const ConnectOptions& options) {
+    if (!protection_allowed(options.protection)) return Error::InvalidArgument;
     if (given.empty()) return Error::InvalidArgument;
     std::vector<Endpoint> candidates;  // IPv6 addresses only count when this node has IPv6
     for (const Endpoint& endpoint : given) {
@@ -934,6 +935,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
                 peer.punch = options.hole_punch;
                 peer.expected_key = options.expected_key;
+                peer.protection = options.protection;
                 peer.group = group;
                 start_handshake(peer);
                 if (!first) first = PeerHandle{peer.id};
@@ -961,6 +963,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
 
     Peer& peer = create_peer(Transport::Tcp, endpoint, true);
     peer.expected_key = options.expected_key;
+    peer.protection = options.protection;
     peer.group = group;
     peer.socket = std::move(socket);
     if (state.value() == net::ConnectState::Connected) {
@@ -974,6 +977,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
 }
 
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {
+    if (!protection_allowed(options.protection)) return Error::InvalidArgument;
     if (endpoint.v6 && !config_.enable_ipv6) return Error::InvalidArgument;  // this node cannot reach IPv6
     Outbox& box = local_outbox();
     Result<PeerHandle> result = Error::NotRunning;
@@ -990,11 +994,13 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     }
                     existing->punch = options.hole_punch;
                     existing->expected_key = options.expected_key;
+                    existing->protection = options.protection;
                     return PeerHandle{existing->id};
                 }
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
                 peer.punch = options.hole_punch;
                 peer.expected_key = options.expected_key;
+                peer.protection = options.protection;
                 start_handshake(peer);
                 wake();
                 return PeerHandle{peer.id};
@@ -1349,6 +1355,11 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
     std::lock_guard lock(mutex_);
     PeerStats out;
+    if (peer->rx.ready()) {
+        const CipherSuite suite = peer->rx.suite();
+        out.protection = suite == CipherSuite::None ? Protection::None
+                         : suite == CipherSuite::AuthOnly ? Protection::Authenticated : Protection::Encrypted;
+    }
     if (peer->transport != Transport::Udp) return out;  // TCP leaves RTT, loss and windows to the kernel
     const Reliability& rel = peer->reliability;
     if (rel.has_rtt) {

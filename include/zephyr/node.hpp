@@ -73,6 +73,12 @@ struct NodeConfig {
     // ChaCha20-Poly1305.
     bool enable_aes_gcm = true;
     SecurityLevel security_level = SecurityLevel::Standard;
+    // Protection other than full encryption (see Protection). A node accepts an incoming session without encryption
+    // only when it allows it here, and can ask for one in ConnectOptions::protection only when it allows it too. A peer
+    // that insists on a protection this node does not allow is refused (Error::HandshakeFailed), never talked down.
+    // Ignored under SecurityLevel::Strict.
+    bool allow_authenticated_only = false;
+    bool allow_unprotected = false;
 
     std::string bind_address = ZEPHYR_DEFAULT_BIND_ADDRESS;
     // Dual-stack IPv6 (roadmap F3): the node's TCP and UDP sockets accept and reach both IPv6 and IPv4 peers. The default
@@ -218,6 +224,7 @@ struct NodeStats {
 // What a peer's reliable UDP path looks like right now (roadmap F3). Meant for adapting quality (frame rate, bitrate)
 // to the connection. All zero for a TCP peer, whose RTT and windows belong to the kernel. Values are 0 until measured.
 struct PeerStats {
+    Protection protection = Protection::Encrypted;  // what the session agreed on (valid for TCP and UDP)
     std::chrono::microseconds rtt{};            // smoothed round trip
     std::chrono::microseconds rtt_variation{};
     std::chrono::microseconds latest_rtt{};
@@ -235,6 +242,9 @@ struct ConnectOptions {
     Transport transport = Transport::Tcp;
     bool hole_punch = false;
     std::optional<PublicKey> expected_key;
+    // What the session does to its data. Anything but Encrypted needs the matching NodeConfig flag, or connect fails
+    // with Error::InvalidArgument. The other end must allow it as well.
+    Protection protection = Protection::Encrypted;
 };
 
 // Node::rendezvous (roadmap F1). The registration is sent from the node's UDP socket, so the address the server sees is

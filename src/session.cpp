@@ -7,8 +7,25 @@
 
 namespace zephyr::detail {
 
+std::uint8_t NodeImpl::accepted_suites() const noexcept {
+    std::uint8_t mask = supported_suites(config_.enable_aes_gcm);
+    if (config_.security_level == SecurityLevel::Strict) return mask;
+    if (config_.allow_authenticated_only) mask |= suite_bit(CipherSuite::AuthOnly);
+    if (config_.allow_unprotected) mask |= suite_bit(CipherSuite::None);
+    return mask;
+}
+
+bool NodeImpl::protection_allowed(Protection protection) const noexcept {
+    switch (protection) {
+        case Protection::Encrypted: return true;
+        case Protection::Authenticated: return config_.security_level != SecurityLevel::Strict && config_.allow_authenticated_only;
+        case Protection::None: return config_.security_level != SecurityLevel::Strict && config_.allow_unprotected;
+    }
+    return false;
+}
+
 void NodeImpl::start_handshake(Peer& peer) {
-    peer.handshake.emplace(Handshake::Role::Initiator, identity_, supported_suites(config_.enable_aes_gcm));
+    peer.handshake.emplace(Handshake::Role::Initiator, identity_, suites_for(peer.protection, config_.enable_aes_gcm));
     const auto init = peer.handshake->init();
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
 }

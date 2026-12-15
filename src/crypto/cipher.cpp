@@ -31,8 +31,20 @@ bool suite_available(CipherSuite suite) noexcept {
             return true;
         case CipherSuite::Aes256Gcm:
             return aes_gcm::available();
+        case CipherSuite::AuthOnly:
+        case CipherSuite::None:
+            return true;
     }
     return false;
+}
+
+std::uint8_t suites_for(Protection protection, bool allow_aes_gcm) noexcept {
+    switch (protection) {
+        case Protection::Encrypted: return supported_suites(allow_aes_gcm);
+        case Protection::Authenticated: return suite_bit(CipherSuite::AuthOnly);
+        case Protection::None: return suite_bit(CipherSuite::None);
+    }
+    return 0;
 }
 
 std::uint8_t supported_suites(bool allow_aes_gcm) noexcept {
@@ -43,6 +55,7 @@ std::uint8_t supported_suites(bool allow_aes_gcm) noexcept {
 
 std::uint64_t integrity_limit(CipherSuite suite) noexcept {
     if (const std::uint64_t forced = g_integrity_limit.load(std::memory_order_relaxed); forced != 0) return forced;
+    if (suite == CipherSuite::None) return ~std::uint64_t{0};  // nothing to forge: any tag is accepted
     return suite == CipherSuite::Aes256Gcm ? std::uint64_t{1} << 52 : std::uint64_t{1} << 36;
 }
 
@@ -95,9 +108,31 @@ void CipherState::derive(const CipherState& previous) noexcept {
     crypto_wipe(key.data(), key.size());
 }
 
+// The tag of CipherSuite::AuthOnly: BLAKE2b keyed with the session key over nonce, associated data and data, 16 bytes.
+// The associated data is the packet header, so the header is covered as well.
+static void mac_tag(const std::array<Byte, 32>& key, const std::array<Byte, 12>& nonce, BufferView associated,
+                    const Byte* data, std::size_t size, Byte* tag) noexcept {
+    crypto_blake2b_ctx context;
+    crypto_blake2b_keyed_init(&context, kTagSize, key.data(), key.size());
+    crypto_blake2b_update(&context, nonce.data(), nonce.size());
+    crypto_blake2b_update(&context, associated.data(), associated.size());
+    crypto_blake2b_update(&context, data, size);
+    crypto_blake2b_final(&context, tag);
+    crypto_wipe(&context, sizeof(context));
+}
+
 void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte* plain, std::size_t size,
                        Byte* cipher, Byte* tag) const noexcept {
     const auto nonce = make_nonce(sequence);
+    if (suite_ == CipherSuite::None || suite_ == CipherSuite::AuthOnly) {
+        if (cipher != plain && size > 0) std::memmove(cipher, plain, size);
+        if (suite_ == CipherSuite::None) {
+            std::memset(tag, 0, kTagSize);
+        } else {
+            mac_tag(key_, nonce, associated, cipher, size, tag);
+        }
+        return;
+    }
     if (suite_ == CipherSuite::Aes256Gcm) {
         aes_gcm::seal(aes_.data(), nonce.data(), associated.data(), associated.size(), plain, size, cipher, tag);
         return;
@@ -111,6 +146,17 @@ void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte
 bool CipherState::open(std::uint64_t sequence, BufferView associated, const Byte* cipher, std::size_t size,
                        const Byte* tag, Byte* plain) const noexcept {
     const auto nonce = make_nonce(sequence);
+    if (suite_ == CipherSuite::None || suite_ == CipherSuite::AuthOnly) {
+        if (suite_ == CipherSuite::AuthOnly) {
+            Byte expected[kTagSize];
+            mac_tag(key_, nonce, associated, cipher, size, expected);
+            const bool authentic = crypto_verify16(expected, tag) == 0;
+            crypto_wipe(expected, sizeof(expected));
+            if (!authentic) return false;
+        }
+        if (plain != cipher && size > 0) std::memmove(plain, cipher, size);
+        return true;
+    }
     if (suite_ == CipherSuite::Aes256Gcm) {
         return aes_gcm::open(aes_.data(), nonce.data(), associated.data(), associated.size(), cipher, size, tag,
                              plain);
