@@ -13,9 +13,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "raw_peer.hpp"
 #include "rendezvous_wire.hpp"
 #include "relay_wire.hpp"
 #include "zephyr/crypto/handshake.hpp"
@@ -27,6 +30,7 @@
 #include "zephyr/rendezvous.hpp"
 #include "zephyr/stun_server.hpp"
 #include "zephyr/transport/endpoint.hpp"
+#include "zephyr/zephyr.hpp"
 
 namespace zephyr::fuzz {
 
@@ -237,6 +241,33 @@ inline void endpoint_text(const std::uint8_t* data, std::size_t size) {
         check(again.has_value() && *again == *parsed, "an endpoint changed through to_string/parse");
     }
 }
+
+#ifndef _WIN32
+// What a node does with an authenticated packet: a live node (one per process) and a session opened by a raw peer.
+// The input is sealed with the session keys and sent as is: byte 0 picks the packet kind and flags, the rest is the
+// body (frames). The decryption always succeeds, so the node's frame reader, acknowledgements, fragment assembly and
+// ordering see whatever the fuzzer builds. libFuzzer only: it needs a socket and a thread, so it is not in `targets()`.
+inline void session_frames(const std::uint8_t* data, std::size_t size) {
+    if (size < 1 || size > 1400) return;
+    struct Live {
+        Live() { check(static_cast<bool>(server.start()), "the fuzz node did not start"); }
+        Node server;
+        std::unique_ptr<RawPeer> peer;
+        std::uint64_t sent = 0;
+    };
+    static Live live;
+    if (!live.peer || live.server.peers().size() != 1) {
+        live.peer = std::make_unique<RawPeer>(live.server.port());
+        if (!live.peer->handshake()) return;
+        for (int i = 0; i < 200 && live.server.peers().size() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const PacketKind kind = (data[0] & 3) == 0 ? PacketKind::Ack : (data[0] & 3) == 1 ? PacketKind::Ping : PacketKind::Data;
+    const std::uint8_t flags = static_cast<std::uint8_t>((data[0] >> 2) & 7);
+    live.peer->send_sealed(kind, flags, std::vector<Byte>(data + 1, data + size));
+    if (++live.sent % 64 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));  // let the loop keep up
+    check(live.server.stats().decryption_failures == 0, "an authentic packet was counted as forged");
+}
+#endif
 
 // All targets, for the smoke test.
 struct Target {

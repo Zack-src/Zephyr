@@ -135,9 +135,6 @@ Tests à écrire :
 
 ### Outillage
 
-- **Fuzzing après déchiffrement** : la ligne « fait » de la liste précédente est partielle. Le test
-  `a_session_peer_that_seals_hostile_frames_cannot_hurt_the_node` couvre une partie. Une cible libFuzzer qui passe par un
-  hook dans le nœud reste à écrire. M, Sonnet.
 - **Comparaison avec les autres piles** : `zephyr_compare` n'est pas dans le dépôt (`bench/compare/` n'existe pas). Le
   versionner ou abandonner `COMPARISON.md`. S, Haiku. (La règle `.gitignore` que la note évoquait n'existe plus.)
 - **Mesures de référence** à refaire sur machine calme avec le code actuel (voir « Critères de succès »).
@@ -151,7 +148,7 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | CI Linux : Makefile et CMake, g++ et clang, ASan, UBSan, TSan (non bloquant), libFuzzer, bindings, Windows, macOS | `.github/workflows/ci.yml` |
 | Premier passage de la CI sur GitHub (PR #2) : courses de données dans deux tests, faux positif g++ 13, cible de fuzz qui interrogeait le DNS, portage macOS (`poll`, `IPV6_DONTFRAG`, `SO_REUSEPORT`) | PR #2 |
 | Blocage fiable : une sonde qui trouve tout acquitté vidait la fenêtre sans relancer l'envoi ; la session restait figée avec sa réserve jusqu'au délai d'inactivité (≈ 1 passage sur 170 de `small_reliable_messages_…`, 0 sur 400 après ; `udp_rekey_under_loss_…`, l'autre test qui dépassait ses 60 s, 0 sur 250) | `src/udp.cpp` (`probe`) |
-| Fuzzing des analyseurs (en-tête, trames, poignée de main, rendez-vous, relais, STUN, invitations, adresses) | `fuzz/`, `tests/test_fuzz.cpp`, [FUZZING.md](FUZZING.md) |
+| Fuzzing des analyseurs (en-tête, trames, poignée de main, rendez-vous, relais, STUN, invitations, adresses) et des trames après déchiffrement (`session_frames`, libFuzzer, POSIX) | `fuzz/`, `tests/test_fuzz.cpp`, [FUZZING.md](FUZZING.md) |
 | Compteurs 16 et 32 bits qui bouclent | `tests/test_core.cpp`, `WrapLess` |
 | Contre-pression : `send_refused`, `on_error(WouldBlock)`, simulation de refus | `tests/test_hardening.cpp` |
 | `sendmmsg` pour les paquets hors segmentation | `net::send_many`, `plan_calls` (`src/udp.cpp`) |

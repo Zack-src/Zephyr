@@ -133,7 +133,7 @@ jobs:
         run: cmake --build build/fuzz -j"$(nproc)"
       - name: Run each target for a minute
         run: |
-          for target in header frames_body handshake rendezvous relay stun invitation endpoint_text; do
+          for target in header frames_body handshake rendezvous relay stun invitation endpoint_text session_frames; do
             mkdir -p "corpus/$target"
             "build/fuzz/fuzz/zephyr_fuzz_$target" "corpus/$target" -max_total_time=60 -timeout=10
           done
