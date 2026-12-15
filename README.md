@@ -82,6 +82,27 @@ Chaque nœud a une identité Ed25519 (`NodeConfig::identity`, sinon générée �
 
 Rekeying : l'espace des numéros de séquence de chaque sens est découpé en époques de 2^22 unités (une trame compte `1 + longueur / 64 Kio` unités), et chaque époque a sa propre clé, dérivée de la précédente par un cliquet à sens unique (`K(e+1) = BLAKE2b(clé = K(e), "zephyr/ku" ‖ e+1 ‖ suite)`). L'époque d'un paquet se déduit de son numéro de séquence, déjà authentifié : aucun message de mise à jour n'existe, donc rien à perdre, à rejouer ou à falsifier. Une clé protège au plus ~2^22 paquets et ~2^38 octets, sous les limites d'AES-GCM (RFC 9001). Le récepteur UDP garde la clé de l'époque précédente tant que la fenêtre anti-rejeu peut encore accepter un de ses paquets (paquets en retard), puis l'efface ; il ne passe à l'époque suivante que sur un paquet authentifié. `NodeStats::key_updates` compte les changements de clé d'envoi.
 
+#### Choisir la protection, connexion par connexion
+
+Par défaut tout est chiffré et authentifié. Chaque connexion peut demander moins, ou plus de contrôle, avec la forme `Security::...` (elle produit des `ConnectOptions`) :
+
+```cpp
+node.connect("hote:7000");                                              // chiffré, par défaut
+node.connect("hote:7000", Security::unprotected());                     // octets en clair, rien n'est vérifié
+node.connect("hote:7000", Security::authenticated().udp());             // lisible, mais toute modification est détectée (MAC)
+node.connect("hote:7000", Security::shared_key(cle).tcp());             // clé partagée 32 octets, mêlée aux clés de session
+node.connect("hote:7000", Security::encrypted()
+                              .key_per_message()                        // une clé par message : en casser une n'expose que ce message
+                              .rotate_every(1000)                       // nouvelle clé toutes les 1000 paquets (UDP : 512 minimum)
+                              .rotate_every(10min));                    // ou toutes les 10 minutes, au premier qui arrive
+```
+
+- `NodeConfig::allow_authenticated_only` et `allow_unprotected` (désactivés par défaut) autorisent ce nœud à demander ou à accepter ces niveaux ; `SecurityLevel::Strict` les refuse toujours. Un pair qui exige un niveau que l'autre refuse est rejeté (`Error::HandshakeFailed`), jamais rabattu sur le chiffrement : l'offre est signée dans la poignée de main. Les identités sont authentifiées dans les trois niveaux, et `peer_stats(peer).protection` donne le niveau obtenu.
+- `NodeConfig::pre_shared_key` (ou `shared_key(...)` par connexion) : les deux côtés doivent en avoir une, ou aucun. Elle entre dans la dérivation des clés et dans les signatures de la poignée de main : une clé différente échoue avant tout établissement.
+- `key_per_message()` : le paquet de séquence *n* est scellé avec `MK(n) = BLAKE2b(clé d'époque, "zephyr/mk" ‖ n)`. Marche en TCP et en UDP, avec pertes et désordre. Surcoût mesuré : environ 15 % de débit TCP.
+- `rotate_every(paquets)` fixe la durée de vie d'une clé d'époque (arrondie à une puissance de 2 ; en TCP jusqu'à 1 : une nouvelle clé à chaque paquet, l'ancienne est effacée) ; `rotate_every(durée)` / `NodeConfig::rekey_interval` change la clé d'envoi après ce délai. L'autre côté suit sans réglage.
+- Mesure du coût par niveau, détails et limites : `docs/PROTOCOL.md` section 6. Non fait : un nouvel échange Diffie-Hellman en cours de session (une clé d'époque volée donne encore les clés suivantes de la même session).
+
 Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decryption_failures`). Une session TCP est fermée au premier (`Error::DecryptionFailed`) ; une session UDP l'est au-delà de la limite d'intégrité de sa suite (RFC 9001 : 2^52 pour AES-GCM, 2^36 pour ChaCha20-Poly1305), pas avant, pour qu'un tiers qui usurpe l'adresse du pair ne puisse pas couper la session avec quelques paquets forgés. Une session qui atteindrait 2^62 unités de séquence est fermée plutôt que de reboucler.
 
 - `SecurityLevel::Standard` : accepte tout pair authentifié cryptographiquement.
@@ -91,7 +112,7 @@ Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decry
 
 ### Format de trame
 
-Version 5 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames). L'en-tête ne change pas de forme.
+Version 7 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames, la version 6 la découverte du MTU, la version 7 les niveaux de protection, la clé partagée et la politique de clés dans la poignée de main). L'en-tête ne change pas de forme.
 
 `magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag AEAD (16).
 

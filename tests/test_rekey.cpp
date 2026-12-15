@@ -559,13 +559,14 @@ ZTEST(integrity_limit_follows_the_suite_and_old_protocol_versions_are_refused) {
 
     // A peer of protocol 3 (no key update) is refused instead of failing at the first epoch boundary, one of
     // protocol 4 (one message per datagram, no frames) instead of misreading the packets, and one of protocol 5
-    // (no path MTU probes: it would close the session on the first one).
+    // (no path MTU probes: it would close the session on the first one), and one of protocol 6 (a handshake without
+    // protection levels, pre-shared key or key policy: its init message has another size).
     std::array<Byte, kHeaderSize> header{};
     PacketHeader fields;
     encode_header(fields, header.data());
     ZCHECK(decode_header(header).has_value());
-    ZCHECK_EQ(header[2], 6);
-    for (const Byte old : {Byte{3}, Byte{4}, Byte{5}}) {
+    ZCHECK_EQ(header[2], 7);
+    for (const Byte old : {Byte{3}, Byte{4}, Byte{5}, Byte{6}}) {
         header[2] = old;
         ZCHECK(!decode_header(header).has_value());
     }
