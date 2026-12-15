@@ -4,6 +4,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -21,6 +23,8 @@
 #include "zephyr/core/endian.hpp"
 #include "zephyr/crypto/cipher.hpp"
 #include "zephyr/crypto/handshake.hpp"
+#include "zephyr/extras/rpc.hpp"
+#include "zephyr/extras/transfer.hpp"
 #include "zephyr/pipeline/header.hpp"
 #include "zephyr/relay.hpp"
 #include "zephyr/zephyr.hpp"
@@ -1329,6 +1333,270 @@ void bench_peers() {
     }
 }
 
+
+// --- stress: integrity and stability --------------------------------------------------------------------------------
+//
+// Every message carries its own index, a length and a body derived from both, so the receiver checks content and order
+// without keeping the data. A mismatch, a missing or reordered message, or a decryption failure counts as an error and
+// makes the program exit with 1.
+
+int g_failures = 0;
+
+void fail_check(const std::string& section, const std::string& name, const std::string& what, double count) {
+    if (count <= 0) return;
+    ++g_failures;
+    record(section, name, what, count, "count");
+    std::cout << "  !! " << name << ": " << what << " = " << fixed(count, 0) << "\n";
+}
+
+std::size_t stress_size(std::uint32_t i) { return 16 + (i * 2654435761u >> 8) % 1200; }
+
+void fill_stress(std::vector<Byte>& out, std::uint32_t i) {
+    out.resize(stress_size(i));
+    store_le32(out.data(), i);
+    std::uint32_t x = i * 747796405u + 2891336453u;
+    for (std::size_t k = 4; k < out.size(); ++k) {
+        x = x * 1664525u + 1013904223u;
+        out[k] = static_cast<Byte>(x >> 24);
+    }
+}
+
+struct StressCase {
+    std::string name;
+    Transport transport;
+    bool aes;
+    double loss;
+    bool conditioned;  // reorder + duplication + jitter
+    unsigned rekey_shift;  // 0 = protocol default
+    SendFlags flags;
+};
+
+void run_stress_case(const StressCase& c, std::uint32_t count) {
+    testing::set_rekey_shift(c.rekey_shift);
+    NodeConfig config;
+    config.enable_aes_gcm = c.aes;
+    config.udp_loss_simulation = c.loss;
+    if (c.conditioned) {
+        config.network.latency = 300us;
+        config.network.jitter = 200us;
+        config.network.reorder = 0.03;
+        config.network.reorder_delay = 2ms;
+        config.network.duplicate = 0.02;
+    }
+    auto link = open_link(c.transport, config);
+    if (!link) {
+        fail_check("stress", c.name, "setup", 1);
+        testing::set_rekey_shift(0);
+        return;
+    }
+    struct State {
+        std::atomic<std::uint32_t> next{0};
+        std::atomic<std::uint64_t> bad_content{0};
+        std::atomic<std::uint64_t> out_of_order{0};
+        std::atomic<std::uint64_t> bytes{0};
+    } state;
+    const bool ordered = has_flag(c.flags, SendFlags::Reliable) || c.transport == Transport::Tcp;
+    link->server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        if (data.size() < 4) {
+            ++state.bad_content;
+            return;
+        }
+        const std::uint32_t index = load_le32(data.data());
+        thread_local std::vector<Byte> expected;
+        fill_stress(expected, index);
+        if (data.size() != expected.size() || !std::equal(data.begin(), data.end(), expected.begin())) ++state.bad_content;
+        if (ordered && index != state.next.load()) ++state.out_of_order;
+        state.next = index + 1;
+        state.bytes += data.size();
+    });
+
+    std::vector<Byte> message;
+    const auto started = Clock::now();
+    std::uint32_t sent = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        fill_stress(message, i);
+        const auto r = link->client.send_to(link->to_server, message, c.flags);
+        if (!r) {
+            if (r.error() != Error::WouldBlock) break;
+            --i;
+            std::this_thread::sleep_for(200us);
+            continue;
+        }
+        ++sent;
+        if (i % 64 == 63) std::this_thread::sleep_for(100us);  // keep inside the socket buffers when nothing is reliable
+    }
+    const auto sent_at = Clock::now();
+    // Reliable and TCP must deliver everything; plain UDP may lose some, so wait for the stream to go quiet.
+    const bool all_required = ordered;
+    auto last_change = Clock::now();
+    std::uint64_t last_bytes = 0;
+    const auto deadline = Clock::now() + 60s;
+    while (Clock::now() < deadline) {
+        const std::uint64_t now_bytes = state.bytes.load();
+        if (now_bytes != last_bytes) {
+            last_bytes = now_bytes;
+            last_change = Clock::now();
+        }
+        if (all_required ? state.next.load() >= sent : Clock::now() - last_change > 1s) break;
+        std::this_thread::sleep_for(5ms);
+    }
+    const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
+    link->server.on_message(nullptr);
+
+    const NodeStats cs = link->client.stats();
+    const NodeStats ss = link->server.stats();
+    const double delivered_pct = sent ? 100.0 * static_cast<double>(state.next.load()) / static_cast<double>(sent) : 0.0;
+    record("stress", c.name, "msg_per_s", static_cast<double>(sent) / seconds, "msg/s");
+    record("stress", c.name, "mib_per_s", static_cast<double>(state.bytes.load()) / 1048576.0 / seconds, "MiB/s");
+    record("stress", c.name, "key_updates", static_cast<double>(cs.key_updates), "count");
+    std::cout << "  " << pad(c.name, 34) << pad(fixed(static_cast<double>(sent) / seconds / 1000.0) + " kmsg/s", 14)
+              << pad(fixed(static_cast<double>(state.bytes.load()) / 1048576.0 / seconds) + " MiB/s", 14) << "rekeys "
+              << pad(std::to_string(cs.key_updates), 7) << "delivered " << fixed(delivered_pct) << "%\n";
+    (void)sent_at;
+    fail_check("stress", c.name, "bad_content", static_cast<double>(state.bad_content.load()));
+    fail_check("stress", c.name, "out_of_order", static_cast<double>(state.out_of_order.load()));
+    fail_check("stress", c.name, "decryption_failures", static_cast<double>(cs.decryption_failures + ss.decryption_failures));
+    if (all_required) fail_check("stress", c.name, "undelivered", static_cast<double>(sent) - static_cast<double>(state.next.load()));
+    testing::set_rekey_shift(0);
+}
+
+// Connections that come and go: the server must end with no peer, and keep working.
+void run_churn(Transport transport, int rounds) {
+    const std::string name = std::string("churn/") + (transport == Transport::Tcp ? "tcp" : "udp");
+    Node server;
+    Node client;
+    std::atomic<int> messages{0};
+    server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++messages; });
+    if (!server.start() || !client.start()) {
+        fail_check("stress", name, "setup", 1);
+        return;
+    }
+    const std::vector<Byte> hello(100, 7);
+    const auto started = Clock::now();
+    int connected = 0;
+    for (int i = 0; i < rounds; ++i) {
+        ConnectOptions options;
+        options.transport = transport;
+        const auto handle = client.connect(loopback(server.port()), options);
+        if (!handle) continue;
+        const auto limit = Clock::now() + 5s;
+        while (!client.peer_identity(handle.value()) && Clock::now() < limit) std::this_thread::sleep_for(200us);
+        if (client.peer_identity(handle.value()) && client.send_to(handle.value(), hello, SendFlags::Reliable)) ++connected;
+        client.disconnect(handle.value());
+    }
+    const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
+    const auto limit = Clock::now() + 10s;
+    while ((!server.peers().empty() || !client.peers().empty()) && Clock::now() < limit) std::this_thread::sleep_for(5ms);
+    record("stress", name, "cycles_per_s", connected / seconds, "1/s");
+    std::cout << "  " << pad(name, 34) << pad(fixed(connected / seconds) + " connect+close/s", 24) << "left on server "
+              << server.peers().size() << ", on client " << client.peers().size() << "\n";
+    fail_check("stress", name, "connections_failed", rounds - connected);
+    fail_check("stress", name, "peers_left_on_server", static_cast<double>(server.peers().size()));
+    fail_check("stress", name, "peers_left_on_client", static_cast<double>(client.peers().size()));
+}
+
+// RPC latency and a file transfer, each end to end.
+void run_services(Transport transport) {
+    const std::string tag = transport == Transport::Tcp ? "tcp" : "udp";
+    auto link = open_link(transport);
+    if (!link) {
+        fail_check("stress", "services/" + tag, "setup", 1);
+        return;
+    }
+    extras::Rpc server_rpc(link->server);
+    extras::Rpc client_rpc(link->client);
+    server_rpc.add_method(1, [](PeerHandle, BufferView in) -> extras::Rpc::Response { return std::vector<Byte>(in.begin(), in.end()); });
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("zephyr_bench_" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir / "in");
+    extras::FileTransfer server_files(link->server);
+    extras::FileTransfer client_files(link->client);
+    std::atomic<int> received_error{-1};
+    server_files.on_offer([&](PeerHandle, const std::string& name, std::uint64_t) -> std::optional<fs::path> { return dir / "in" / fs::path(name).filename(); });
+    server_files.on_received([&](PeerHandle, std::uint32_t, const fs::path&, Result<void> r) { received_error = static_cast<int>(r.error()); });
+    link->server.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { (void)(server_rpc.handle(p, d, i) || server_files.handle(p, d, i)); });
+    link->client.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { (void)(client_rpc.handle(p, d, i) || client_files.handle(p, d, i)); });
+
+    // RPC round trip, blocking caller.
+    const int calls = g_options.quick ? 300 : 2000;
+    std::vector<double> latencies;
+    const std::vector<Byte> payload(64, 3);
+    int rpc_wrong = 0;
+    for (int i = 0; i < calls; ++i) {
+        const auto t0 = Clock::now();
+        const auto reply = client_rpc.call_blocking(link->to_server, 1, payload, 5s);
+        latencies.push_back(micros(Clock::now() - t0));
+        if (!reply || reply.value() != payload) ++rpc_wrong;
+    }
+    const Stats rpc = summarize(latencies);
+    record_stats("stress", "rpc/" + tag, rpc, "us");
+    std::cout << "  " << pad("rpc/" + tag, 34) << "p50 " << pad(fixed(rpc.p50) + " us", 12) << "p99 "
+              << pad(fixed(rpc.p99) + " us", 12) << "max " << fixed(rpc.max) << " us\n";
+    fail_check("stress", "rpc/" + tag, "wrong_or_failed_calls", rpc_wrong);
+
+    // File transfer with the end-to-end hash.
+    const std::size_t size = (g_options.quick ? 16u : 64u) * 1024 * 1024;
+    {
+        std::mt19937 rng(5);
+        std::vector<char> block(1 << 20);
+        std::ofstream out(dir / "payload.bin", std::ios::binary);
+        for (std::size_t written = 0; written < size; written += block.size()) {
+            for (char& b : block) b = static_cast<char>(rng());
+            out.write(block.data(), static_cast<std::streamsize>(block.size()));
+        }
+    }
+    std::atomic<int> done{0};
+    std::atomic<int> sender_error{-1};
+    const auto t0 = Clock::now();
+    const auto id = client_files.send(link->to_server, dir / "payload.bin", [&](std::uint32_t, Result<void> r) {
+        sender_error = static_cast<int>(r.error());
+        ++done;
+    });
+    const auto limit = Clock::now() + 120s;
+    while (id && done == 0 && Clock::now() < limit) std::this_thread::sleep_for(2ms);
+    const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+    const double mib = static_cast<double>(size) / 1048576.0 / seconds;
+    record("stress", "transfer/" + tag, "mib_per_s", mib, "MiB/s");
+    std::cout << "  " << pad("transfer/" + tag + " (" + std::to_string(size >> 20) + " MiB)", 34) << pad(fixed(mib) + " MiB/s", 14) << "\n";
+    fail_check("stress", "transfer/" + tag, "not_completed", done == 1 ? 0 : 1);
+    fail_check("stress", "transfer/" + tag, "sender_error", sender_error.load() > 0 ? sender_error.load() : 0);
+    fail_check("stress", "transfer/" + tag, "receiver_error", received_error.load() > 0 ? received_error.load() : 0);
+    std::error_code ec;
+    if (done == 1 && !fs::exists(dir / "in" / "payload.bin", ec)) fail_check("stress", "transfer/" + tag, "missing_file", 1);
+    else if (done == 1) fail_check("stress", "transfer/" + tag, "size_mismatch", fs::file_size(dir / "in" / "payload.bin") == size ? 0 : 1);
+    link->server.on_message(nullptr);
+    link->client.on_message(nullptr);
+    fs::remove_all(dir, ec);
+}
+
+void bench_stress() {
+    if (!selected("stress")) return;
+    const std::uint32_t count = g_options.quick ? 20000 : 200000;
+    std::cout << "\n== stress: integrity and stability (" << count << " messages per case, content and order checked) ==\n";
+    std::cout << "  small rekey shift = a key change every few hundred datagrams\n";
+    const unsigned small_shift = 9;
+    const SendFlags rel = SendFlags::Reliable;
+    const std::vector<StressCase> cases = {
+        {"tcp/aes", Transport::Tcp, true, 0.0, false, 0, SendFlags::None},
+        {"tcp/chacha", Transport::Tcp, false, 0.0, false, 0, SendFlags::None},
+        {"tcp/chacha/rekey", Transport::Tcp, false, 0.0, false, small_shift, SendFlags::None},
+        {"udp/aes", Transport::Udp, true, 0.0, false, 0, SendFlags::None},
+        {"udp-rel/aes", Transport::Udp, true, 0.0, false, 0, rel},
+        {"udp-rel/chacha", Transport::Udp, false, 0.0, false, 0, rel},
+        {"udp-rel/aes/rekey", Transport::Udp, true, 0.0, false, small_shift, rel},
+        {"udp-rel/chacha/rekey", Transport::Udp, false, 0.0, false, small_shift, rel},
+        {"udp-rel/aes/loss5%", Transport::Udp, true, 0.05, false, 0, rel},
+        {"udp-rel/aes/loss5%+rekey", Transport::Udp, true, 0.05, false, small_shift, rel},
+        {"udp-rel/chacha/loss20%", Transport::Udp, false, 0.20, false, 0, rel},
+        {"udp-rel/aes/reorder+dup", Transport::Udp, true, 0.0, true, 0, rel},
+        {"udp-rel/aes/all+rekey", Transport::Udp, true, 0.05, true, small_shift, rel},
+        {"udp-unrel/reorder+dup+rekey", Transport::Udp, true, 0.0, true, small_shift, SendFlags::None},
+    };
+    for (const StressCase& c : cases) run_stress_case(c, c.loss >= 0.2 ? count / 4 : count);
+    for (const Transport t : {Transport::Tcp, Transport::Udp}) run_churn(t, g_options.quick ? 100 : 500);
+    for (const Transport t : {Transport::Tcp, Transport::Udp}) run_services(t);
+}
+
 void write_csv(const std::string& path) {
     std::ofstream out(path);
     out << "section,case,metric,value,unit\n";
@@ -1372,12 +1640,13 @@ int compare(const std::string& before_path, const std::string& after_path) {
         std::cout << pad(key, 64) << pad(fixed(old_value, 2), 14) << pad(fixed(new_value, 2), 14)
                   << (change >= 0 ? "+" : "") << fixed(change, 1) << "% " << value.second << "\n";
     }
-    return 0;
+    if (g_failures > 0) std::cout << "\n" << g_failures << " integrity or stability check(s) FAILED\n";
+    return g_failures > 0 ? 1 : 0;
 }
 
 void usage() {
     std::cout << "usage: zephyr_bench [--quick] [--repeat N] [--csv FILE] [--ccd N|none]\n"
-                 "         [--filter micro|connect|rtt|throughput|relay|recv|repair|peers|scene|scene-loss|scene-duplex]\n"
+                 "         [--filter micro|connect|rtt|throughput|relay|recv|repair|peers|scene|scene-loss|scene-duplex|stress]\n"
                  "       --ccd pins every thread to one CCD (L3 domain), CCD 0 by default\n"
                  "       zephyr_bench --compare BEFORE.csv AFTER.csv\n";
 }
@@ -1429,6 +1698,7 @@ int main(int argc, char** argv) {
         bench_repair();
         bench_peers();
         bench_scene();
+        bench_stress();
         for (const Row& row : g_rows) {
             const std::string key = row.section + "," + row.name + "," + row.metric;
             auto [it, inserted] = runs.try_emplace(key, row, std::vector<double>{});
@@ -1449,5 +1719,6 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif
-    return 0;
+    if (g_failures > 0) std::cout << "\n" << g_failures << " integrity or stability check(s) FAILED\n";
+    return g_failures > 0 ? 1 : 0;
 }

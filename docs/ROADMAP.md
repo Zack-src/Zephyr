@@ -117,7 +117,6 @@ Tests à écrire :
 
 | Fonctionnalité | Remarque | Difficulté | Modèle |
 |---|---|---|---|
-| Flux et transfert de fichiers avec reprise et contrôle de flux | Il n'existe que l'exemple `file_transfer.cpp`. À découper en étapes. | L | Sonnet |
 | Passerelle WebRTC / WebTransport | Pour atteindre les navigateurs. | L | Opus |
 | Delta-compression des positions (envoyer ce qui a changé, avec un instantané périodique) | Réduit les octets, pas la latence. | M | Sonnet |
 
@@ -171,6 +170,7 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | F9 : TOFU, épinglage au premier contact (`KnownPeers`, fichier « nom clé ») | `include/zephyr/known_peers.hpp`, `tests/test_node.cpp` |
 | Migration de connexion, `probe_path`, avis de déplacement via le relais | `tests/test_migration.cpp`, `tests/test_path_probe.cpp` |
 | Découverte LAN par diffusion | `include/zephyr/lan_discovery.hpp`, `tests/test_lan_discovery.cpp` |
+| `zephyr/extras` : transfert de fichiers (reprise, contrôle de flux, hachage de bout en bout) ; reste : flux sans fichier, plusieurs fichiers sous un budget de bande passante | `include/zephyr/extras/transfer.hpp`, `tests/test_extras.cpp` |
 | `zephyr/extras` : delta, interpolation, RPC, coroutines | `include/zephyr/extras/`, `tests/test_extras.cpp` |
 | `zephyr/extras` : quantification (scalaires, positions, quaternions « smallest three »), empaquetage bit à bit | `include/zephyr/extras/quantize.hpp`, `tests/test_extras.cpp` |
 | Hole punching manuel, perforation avec adresse locale, NAT keepalive | `probe/punch.hpp`, `tests/test_node.cpp` |

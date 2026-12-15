@@ -1,6 +1,8 @@
 // zephyr/extras: delta compression, snapshot interpolation, RPC, coroutine adapters.
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -13,6 +15,7 @@
 #include "zephyr/extras/interpolation.hpp"
 #include "zephyr/extras/quantize.hpp"
 #include "zephyr/extras/rpc.hpp"
+#include "zephyr/extras/transfer.hpp"
 #include "zephyr/zephyr.hpp"
 
 using namespace zephyr;
@@ -463,4 +466,178 @@ ZTEST(coroutine_inbox_wakes_waiters_when_destroyed) {
         ZCHECK(!waiting.done());
     }
     ZCHECK(waiting.get());
+}
+
+// --- File transfer --------------------------------------------------------------------------------------------------
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TransferPair {
+    TransferPair() : receiver_files(server), sender_files(client, small_window()) {
+        dir = fs::temp_directory_path() / ("zephyr_transfer_" + std::to_string(std::random_device{}()));
+        fs::create_directories(dir);
+        server.on_peer_connected([this](PeerHandle) { server_connected = true; });
+        server.on_message([this](PeerHandle p, std::span<const Byte> d, MessageInfo i) { receiver_files.handle(p, d, i); });
+        client.on_message([this](PeerHandle p, std::span<const Byte> d, MessageInfo i) { sender_files.handle(p, d, i); });
+        receiver_files.on_offer([this](PeerHandle, const std::string& name, std::uint64_t) -> std::optional<fs::path> {
+            return dir / "in" / fs::path(name).filename();
+        });
+        receiver_files.on_received([this](PeerHandle, std::uint32_t, const fs::path&, Result<void> r) {
+            received_error = static_cast<int>(r.error());
+            ++received;
+        });
+        fs::create_directories(dir / "in");
+    }
+    ~TransferPair() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+    static FileTransfer::Config small_window() {
+        FileTransfer::Config config;
+        config.chunk = 4096;
+        config.window = 64 * 1024;  // many round trips on a 3 MiB file: flow control is exercised
+        return config;
+    }
+    bool open() {
+        if (!server.start() || !client.start()) return false;
+        const auto peer = client.connect(loopback(server.port()));
+        if (!peer) return false;
+        to_server = peer.value();
+        return ztest::wait_until([&] { return server_connected.load() && client.peer_identity(to_server); });
+    }
+    fs::path make_file(const char* name, std::size_t size, unsigned seed) const {
+        std::mt19937 rng(seed);
+        std::vector<char> bytes(size);
+        for (char& b : bytes) b = static_cast<char>(rng());
+        const fs::path path = dir / name;
+        std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return path;
+    }
+    Node server;
+    Node client;
+    FileTransfer receiver_files;
+    FileTransfer sender_files;
+    PeerHandle to_server;
+    fs::path dir;
+    std::atomic<bool> server_connected{false};
+    std::atomic<int> received{0};
+    std::atomic<int> received_error{-1};
+};
+
+bool same_file(const fs::path& a, const fs::path& b) {
+    const auto ha = FileTransfer::hash_file(a);
+    const auto hb = FileTransfer::hash_file(b);
+    return ha && hb && *ha == *hb && fs::file_size(a) == fs::file_size(b);
+}
+
+}  // namespace
+
+ZTEST(a_file_arrives_intact_through_a_small_window) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    const fs::path source = pair.make_file("big.bin", 3 * 1024 * 1024 + 123, 1);
+    std::atomic<int> done{0};
+    std::atomic<int> error{-1};
+    const auto id = pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) {
+        error = static_cast<int>(r.error());
+        ++done;
+    });
+    ZCHECK(id);
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1 && pair.received.load() == 1; }, 20s));
+    ZCHECK_EQ(error.load(), static_cast<int>(Error::None));
+    ZCHECK_EQ(pair.received_error.load(), static_cast<int>(Error::None));
+    ZCHECK(same_file(source, pair.dir / "in" / "big.bin"));
+    ZCHECK_EQ(pair.sender_files.active(), static_cast<std::size_t>(0));
+    ZCHECK_EQ(pair.receiver_files.active(), static_cast<std::size_t>(0));
+}
+
+ZTEST(an_empty_file_transfers) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    const fs::path source = pair.make_file("empty.bin", 0, 1);
+    std::atomic<int> done{0};
+    ZCHECK(pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) { if (r) ++done; }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 10s));
+    ZCHECK_EQ(fs::file_size(pair.dir / "in" / "empty.bin"), static_cast<std::uintmax_t>(0));
+}
+
+ZTEST(a_cut_transfer_resumes_from_the_partial_file) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    const fs::path source = pair.make_file("resume.bin", 1024 * 1024, 2);
+    // The receiver kept the first 300 KB of an earlier attempt.
+    {
+        std::ifstream in(source, std::ios::binary);
+        std::vector<char> head(300 * 1000);
+        in.read(head.data(), static_cast<std::streamsize>(head.size()));
+        std::ofstream(pair.dir / "in" / "resume.bin", std::ios::binary).write(head.data(), static_cast<std::streamsize>(head.size()));
+    }
+    std::atomic<std::uint64_t> first_progress{~0ull};
+    pair.receiver_files.on_progress([&](std::uint32_t, std::uint64_t done, std::uint64_t, bool incoming) {
+        std::uint64_t expected = ~0ull;
+        if (incoming) first_progress.compare_exchange_strong(expected, done);
+    });
+    std::atomic<int> done{0};
+    ZCHECK(pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) { if (r) ++done; }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 10s));
+    ZCHECK_EQ(first_progress.load(), static_cast<std::uint64_t>(300 * 1000));  // it started from the partial size
+    ZCHECK(same_file(source, pair.dir / "in" / "resume.bin"));
+}
+
+ZTEST(a_damaged_partial_file_is_caught_by_the_final_check) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    const fs::path source = pair.make_file("bad.bin", 256 * 1024, 3);
+    {
+        std::ofstream out(pair.dir / "in" / "bad.bin", std::ios::binary);
+        const std::vector<char> junk(100 * 1024, 'x');  // not a prefix of the source
+        out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+    }
+    std::atomic<int> done{0};
+    std::atomic<int> error{-1};
+    ZCHECK(pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) {
+        error = static_cast<int>(r.error());
+        ++done;
+    }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 10s));
+    ZCHECK_EQ(error.load(), static_cast<int>(Error::ProtocolViolation));
+    ZCHECK_EQ(pair.received_error.load(), static_cast<int>(Error::ProtocolViolation));
+}
+
+ZTEST(an_offer_without_a_handler_or_a_file_is_refused) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    ZCHECK_EQ(pair.sender_files.send(pair.to_server, pair.dir / "missing.bin").error(), Error::InvalidArgument);
+
+    pair.receiver_files.on_offer({});
+    const fs::path source = pair.make_file("no.bin", 1000, 4);
+    std::atomic<int> done{0};
+    std::atomic<int> error{-1};
+    ZCHECK(pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) {
+        error = static_cast<int>(r.error());
+        ++done;
+    }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 10s));
+    ZCHECK_EQ(error.load(), static_cast<int>(Error::PeerNotAllowed));
+    ZCHECK(!fs::exists(pair.dir / "in" / "no.bin"));
+}
+
+ZTEST(hostile_transfer_messages_do_not_hurt_the_receiver) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    std::mt19937 rng(9);
+    for (int i = 0; i < 2000; ++i) {
+        std::vector<Byte> m(1 + rng() % 40);
+        for (Byte& b : m) b = static_cast<Byte>(rng());
+        m[0] = 0xF7;
+        if (m.size() > 1) m[1] = static_cast<Byte>(rng() % 9);
+        ZCHECK(pair.client.send_to(pair.to_server, m, SendFlags::Reliable));
+    }
+    const fs::path source = pair.make_file("after.bin", 50000, 5);
+    std::atomic<int> done{0};
+    ZCHECK(pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) { if (r) ++done; }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 15s));
+    ZCHECK(same_file(source, pair.dir / "in" / "after.bin"));
 }
