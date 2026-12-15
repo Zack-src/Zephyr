@@ -440,3 +440,75 @@ ZTEST(a_datagram_session_cannot_renew_keys_faster_than_its_replay_window) {
     options.rekey_after_packets = 1;    // a stream may
     ZCHECK(client.connect(loopback(9), options));
 }
+
+// --- Rotation by time, and the fluent form --------------------------------------------------------------------------
+
+ZTEST(the_sending_key_rotates_by_time_and_the_other_end_follows) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        for (const bool per_message : {false, true}) {
+            Pair pair(NodeConfig{}, NodeConfig{});
+            ZCHECK(pair.server.start() && pair.client.start());
+            ConnectOptions options = Security::encrypted();
+            options.transport = transport;
+            options.rotate_every(std::chrono::milliseconds(40));
+            if (per_message) options.key_per_message();
+            const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+            ZCHECK(peer);
+            ZCHECK(ztest::wait_until([&] { return pair.client.peer_identity(peer.value()).has_value() && pair.server.peers().size() == 1; }));
+            constexpr std::size_t kRounds = 8;
+            for (std::size_t round = 0; round < kRounds; ++round) {
+                for (std::size_t i = 0; i < 20; ++i) {
+                    auto message = sample(200 + i);
+                    message[0] = static_cast<Byte>(round);
+                    message[1] = static_cast<Byte>(i);
+                    ZCHECK(pair.client.send_to(peer.value(), message, SendFlags::Reliable));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));  // past the interval: the next burst has a new key
+            }
+            ZCHECK(ztest::wait_until([&] { return pair.count() == kRounds * 20; }, std::chrono::seconds(10)));
+            std::lock_guard lock(pair.mutex);
+            for (std::size_t n = 0; n < pair.received.size(); ++n) {
+                auto expected = sample(200 + n % 20);
+                expected[0] = static_cast<Byte>(n / 20);
+                expected[1] = static_cast<Byte>(n % 20);
+                ZCHECK(pair.received[n] == expected);
+            }
+            ZCHECK(pair.client.stats().key_updates >= kRounds - 1);
+            ZCHECK_EQ(pair.server.stats().decryption_failures, static_cast<std::uint64_t>(0));
+        }
+    }
+}
+
+ZTEST(a_node_wide_rotation_interval_applies_to_what_it_sends) {
+    NodeConfig server;
+    server.rekey_interval = std::chrono::milliseconds(30);
+    Pair pair(server, NodeConfig{});
+    ZCHECK(pair.server.start() && pair.client.start());
+    std::atomic<int> got{0};
+    pair.client.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++got; });
+    ConnectOptions options;
+    options.transport = Transport::Udp;
+    const auto peer = pair.client.connect(loopback(pair.server.port()), options);
+    ZCHECK(peer);
+    ZCHECK(ztest::wait_until([&] { return pair.server.peers().size() == 1; }));
+    const PeerHandle back = pair.server.peers()[0];
+    for (int round = 0; round < 5; ++round) {
+        ZCHECK(pair.server.send_to(back, sample(100), SendFlags::Reliable));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ZCHECK(ztest::wait_until([&] { return got.load() == 5; }));
+    ZCHECK(pair.server.stats().key_updates >= 4);
+}
+
+ZTEST(the_fluent_security_form_builds_the_same_options) {
+    const auto key = key_of(1);
+    const ConnectOptions options = Security::shared_key(key).key_per_message().rotate_every(1024).udp();
+    ZCHECK(options.transport == Transport::Udp);
+    ZCHECK(options.pre_shared_key == key);
+    ZCHECK(options.per_message_keys);
+    ZCHECK_EQ(options.rekey_after_packets, static_cast<std::uint64_t>(1024));
+    ZCHECK(Security::unprotected().protection == Protection::None);
+    ZCHECK(Security::authenticated().protection == Protection::Authenticated);
+    ZCHECK(Security::encrypted().protection == Protection::Encrypted);
+    ZCHECK_EQ(Security::encrypted().rotate_every(std::chrono::seconds(2)).rekey_interval.count(), static_cast<long long>(2000));
+}

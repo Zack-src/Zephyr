@@ -717,6 +717,7 @@ Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool in
     auto owned = std::make_shared<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
     Peer& peer = *owned;
     peer.reliability.cc = Congestion(config_.congestion_control, config_.pacing, config_.congestion_loss_tolerance);
+    peer.rekey_every = config_.rekey_interval;
     if (config_.lanes && transport == Transport::Udp) {
         peer.reliability.lanes = std::make_unique<LaneScheduler>(config_.lane_starvation_limit);
     }
@@ -960,6 +961,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                 peer.protection = options.protection;
                 peer.psk = options.pre_shared_key;
                 peer.key_policy = key_policy_of(options);
+                if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
                 peer.group = group;
                 start_handshake(peer);
                 if (!first) first = PeerHandle{peer.id};
@@ -990,6 +992,7 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
     peer.protection = options.protection;
     peer.psk = options.pre_shared_key;
     peer.key_policy = key_policy_of(options);
+    if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
     peer.group = group;
     peer.socket = std::move(socket);
     if (state.value() == net::ConnectState::Connected) {
@@ -1023,6 +1026,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     existing->protection = options.protection;
                     existing->psk = options.pre_shared_key;
                     existing->key_policy = key_policy_of(options);
+                    if (options.rekey_interval.count() > 0) existing->rekey_every = options.rekey_interval;
                     return PeerHandle{existing->id};
                 }
                 Peer& peer = create_peer(Transport::Udp, endpoint, true);
@@ -1031,6 +1035,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                 peer.protection = options.protection;
                 peer.psk = options.pre_shared_key;
                 peer.key_policy = key_policy_of(options);
+                if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
                 start_handshake(peer);
                 wake();
                 return PeerHandle{peer.id};

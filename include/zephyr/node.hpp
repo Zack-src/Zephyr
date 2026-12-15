@@ -85,6 +85,11 @@ struct NodeConfig {
     // must have one, or neither: a mismatch fails the handshake. Applies to every connection this node accepts or opens,
     // unless ConnectOptions::pre_shared_key says otherwise for one connection.
     std::optional<std::array<Byte, 32>> pre_shared_key;
+    // Rotation by time: this node starts a new sending key at the first packet after this much time with the current
+    // one (the old key is wiped). It only concerns what this node sends: the other end follows without any setting, and
+    // each end may use its own interval. Works with a packet count (ConnectOptions::rekey_after_packets): whichever
+    // comes first. 0: off. ConnectOptions::rekey_interval overrides it for one connection.
+    std::chrono::milliseconds rekey_interval{0};
 
     std::string bind_address = ZEPHYR_DEFAULT_BIND_ADDRESS;
     // Dual-stack IPv6 (roadmap F3): the node's TCP and UDP sockets accept and reach both IPv6 and IPv4 peers. The default
@@ -261,6 +266,41 @@ struct ConnectOptions {
     // signed in the handshake.
     bool per_message_keys = false;
     std::uint64_t rekey_after_packets = 0;
+    // New sending key after this much time (see NodeConfig::rekey_interval); 0: the node's setting.
+    std::chrono::milliseconds rekey_interval{0};
+
+    // --- Fluent form: `node.connect(addr, Security::shared_key(key).key_per_message().rotate_every(10min))` ---
+    ConnectOptions& udp() { transport = Transport::Udp; return *this; }
+    ConnectOptions& tcp() { transport = Transport::Tcp; return *this; }
+    // A key both ends hold beforehand (see NodeConfig::pre_shared_key).
+    ConnectOptions& shared_key(const std::array<Byte, 32>& key) { pre_shared_key = key; return *this; }
+    // The peer's public key, known beforehand: any other key is refused.
+    ConnectOptions& expect(const PublicKey& key) { expected_key = key; return *this; }
+    ConnectOptions& punch() { hole_punch = true; return *this; }
+    // A key of its own for every message.
+    ConnectOptions& key_per_message() { per_message_keys = true; return *this; }
+    // A new key every `packets` packets (UDP: at least 512) ...
+    ConnectOptions& rotate_every(std::uint64_t packets) { rekey_after_packets = packets; return *this; }
+    // ... or after this much time, whichever comes first.
+    template <class Rep, class Period>
+    ConnectOptions& rotate_every(std::chrono::duration<Rep, Period> time) {
+        rekey_interval = std::chrono::duration_cast<std::chrono::milliseconds>(time);
+        return *this;
+    }
+};
+
+// The ways to start a connection, by what the session does to the data. Each returns ConnectOptions to refine:
+//     node.connect("host:7000");                                       encrypted, the default
+//     node.connect("host:7000", Security::unprotected());              plain bytes, nothing checked
+//     node.connect("host:7000", Security::authenticated().udp());      readable, but any change is detected
+//     node.connect("host:7000", Security::shared_key(key).key_per_message().rotate_every(1000));
+// Anything but encrypted needs the matching NodeConfig flag on this node (allow_authenticated_only, allow_unprotected).
+struct Security {
+    static ConnectOptions encrypted() { return {}; }
+    static ConnectOptions authenticated() { ConnectOptions o; o.protection = Protection::Authenticated; return o; }
+    static ConnectOptions unprotected() { ConnectOptions o; o.protection = Protection::None; return o; }
+    static ConnectOptions shared_key(const std::array<Byte, 32>& key) { return ConnectOptions{}.shared_key(key); }
+    static ConnectOptions key_per_message() { return ConnectOptions{}.key_per_message(); }
 };
 
 // Node::rendezvous (roadmap F1). The registration is sent from the node's UDP socket, so the address the server sees is

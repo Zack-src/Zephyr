@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -140,6 +141,14 @@ public:
     std::uint64_t epoch() const noexcept { return current_ ? current_->epoch() : 0; }
     bool exhausted() const noexcept { return counter_ >= kSequenceLimit; }
 
+    // Rotation by time: the next sequence reserved starts the next epoch (the numbers in between are skipped, which the
+    // receiver accepts: it follows the sequence, not a count). false when nothing was sent with the current key.
+    bool rotate() noexcept {
+        if (!current_ || counter_ <= current_->first_sequence()) return false;
+        counter_ = std::max(counter_, next_epoch_at_);
+        return true;
+    }
+
     // Reserves the sequence of a frame of the given units. Never reused: a retransmission takes a new one.
     std::uint64_t next_sequence(std::uint64_t units = 1) {
         const std::uint64_t sequence = counter_;
@@ -182,6 +191,7 @@ public:
     bool ready() const noexcept { return current().ready(); }
     CipherSuite suite() const noexcept { return current().suite(); }
     std::uint64_t epoch() const noexcept { return epoch_; }
+    unsigned shift() const noexcept { return shift_; }
     bool has_previous() const noexcept { return previous_; }
 
     // Checks the tag before any plaintext is written. On a stream (in order, sequence already checked against the

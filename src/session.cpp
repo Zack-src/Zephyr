@@ -83,6 +83,7 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
             peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
             peer.keys_ready = true;
+            peer.epoch_started = now;
             send_plain(peer, PacketKind::HandshakeFinish, finish->data(), finish->size());
             return;
         }
@@ -104,6 +105,7 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
             peer.rx.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
             peer.keys_ready = true;
+            peer.epoch_started = now;
             send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
             establish(peer);
             return;
@@ -122,7 +124,11 @@ Opened NodeImpl::open_sealed(Peer& peer, const PacketHeader& header, Byte* frame
     if (!peer.keys_ready || header.length < kTagSize) return Opened::Violation;
     const bool stream = peer.transport == Transport::Tcp;
 
-    if (stream ? header.sequence != peer.rx_expected : !peer.window.accepts(header.sequence)) {
+    // A stream expects the next sequence, or the first one of the next epoch: the sender rotated by time and skipped the
+    // rest of its epoch. Either way the packet must open with the key of its epoch.
+    const bool next_epoch_start = stream && header.sequence > peer.rx_expected &&
+                                  header.sequence == ((peer.rx_expected >> peer.rx.shift()) + 1) << peer.rx.shift();
+    if (stream ? header.sequence != peer.rx_expected && !next_epoch_start : !peer.window.accepts(header.sequence)) {
         return Opened::Violation;
     }
 
@@ -134,7 +140,7 @@ Opened NodeImpl::open_sealed(Peer& peer, const PacketHeader& header, Byte* frame
     }
 
     if (stream) {
-        peer.rx_expected += sequence_units(header.length);
+        peer.rx_expected = header.sequence + sequence_units(header.length);
         peer.rx.retire(peer.rx_expected);
     } else {
         peer.window.commit(header.sequence);
@@ -498,8 +504,13 @@ std::uint64_t NodeImpl::encode_sealed(Peer& peer, PacketKind kind, std::uint8_t 
     header.channel = channel;
     header.length = static_cast<std::uint32_t>(body_size + kTagSize);
     const std::uint64_t epoch = peer.tx.epoch();
+    // Rotation by time: after the interval, the first packet starts a new epoch (the old key is wiped at once).
+    if (peer.rekey_every.count() > 0 && now_ - peer.epoch_started >= peer.rekey_every) [[unlikely]] peer.tx.rotate();
     header.sequence = peer.tx.next_sequence(sequence_units(header.length));
-    if (peer.tx.epoch() != epoch) [[unlikely]] bump(stats_.key_updates, peer.tx.epoch() - epoch);
+    if (peer.tx.epoch() != epoch) [[unlikely]] {
+        bump(stats_.key_updates, peer.tx.epoch() - epoch);
+        peer.epoch_started = now_;
+    }
     encode_header(header, frame);
     peer.last_tx = now_;
     return header.sequence;

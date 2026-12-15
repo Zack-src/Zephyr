@@ -407,6 +407,8 @@ struct Peer : std::enable_shared_from_this<Peer> {
     Protection protection = Protection::Encrypted;
     std::optional<std::array<Byte, 32>> psk;
     KeyPolicy key_policy;
+    Clock::duration rekey_every{};      // rotation by time of the sending key (0: off)
+    Clock::time_point epoch_started{};  // when the sending key in use started
     PublicKey identity{};
 
     Clock::time_point created = Clock::now();

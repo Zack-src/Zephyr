@@ -148,6 +148,12 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   current epoch only. The responder takes what is asked, except an epoch shorter than the window on UDP
   (`HandshakeFailed`). Measured (loopback, 20,000 messages of 16 to 1,200 bytes): per-message keys cost about 15 % of
   TCP throughput, and a new epoch key for every packet about 15 % more.
+- **Rotation by time.** `NodeConfig::rekey_interval` or `ConnectOptions::rotate_every(duration)`: after that long with the
+  current key, the sender's next packet starts the next epoch (`SendKeys::rotate`: the counter jumps to the epoch
+  boundary and the old key is wiped as soon as no frame in flight uses it). Nothing is negotiated and no message
+  announces it: the receiver derives the key from the sequence, as for any epoch, and a stream accepts the first
+  sequence of the next epoch where it expected the next one (the packet must still authenticate under that epoch's
+  key). Each end rotates what it sends on its own schedule.
 - **Pre-shared key.** `NodeConfig::pre_shared_key` (or `ConnectOptions::pre_shared_key` for one connection) is 32 bytes both
   ends hold beforehand. It keys the BLAKE2b that derives the session keys, so the key exchange alone is not enough to
   read or join a session, and the signed handshake transcript carries a MAC of itself under the key, so a different key
