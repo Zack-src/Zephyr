@@ -6,9 +6,8 @@ protocole, voir [PROTOCOL.md](PROTOCOL.md). Pour les tests manuels sur de vrais 
 ## État de vérification
 
 - Les suites automatiques (`zephyr_tests`) passent sur Linux (g++ 11 à 13, ASan, UBSan, TSan) et sur Windows (MSVC
-  Release, 238/238 sur trois passes, le 2026-12-01). Linux n'a pas été relancé depuis l'ajout de `quantize.hpp`,
-  `known_peers.hpp`, A8 et du correctif des envois `Queued` (TSan surtout : ce correctif touche au partage entre
-  threads).
+  Release, 238/238 sur trois passes, le 2026-12-01). TSan a été relancé le 2026-12-15 (Docker, Ubuntu 24.04, g++,
+  250/250, aucune alerte), après `quantize.hpp`, `known_peers.hpp`, A8 et le correctif des envois `Queued`.
 - Le workflow `.github/workflows/ci.yml` a tourné sur GitHub pour la première fois le 2026-12-01 (PR #2). macOS
   (`macos-15`) y compile et passe la suite depuis ce jour ; le job reste non bloquant tant qu'il n'a pas fait ses
   preuves.
