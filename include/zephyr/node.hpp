@@ -146,6 +146,11 @@ struct NodeConfig {
     // congestion_control; inactive below 1 ms of round trip). Off by default: it helps a path with a shallow queue and
     // costs throughput on long paths, see docs/PROTOCOL.md (section 5).
     bool pacing = false;
+    // Share of recent packets (0 to 1) lost before every loss counts as congestion, whatever the round trip does. Below
+    // it, an isolated loss on a clear path is repaired by retransmission and the window is left alone. Raise it for a
+    // path that loses packets at random (Wi-Fi, mobile: 0.1 keeps the window up to 10 % loss); lower it, or set 0,
+    // to treat every loss as congestion like a classic CUBIC.
+    double congestion_loss_tolerance = 0.02;
 
     // Channel priorities and weights for the reliable UDP pieces that wait for room in the congestion window (F6). Off:
     // pieces leave in the order of the sends, exactly as before. On: each channel is a lane (Node::set_lane), so voice
@@ -188,6 +193,9 @@ struct NodeStats {
     // UDP packets whose reliable frames were sent again in new packets: as probes, because no ack came in time...
     std::uint64_t retransmissions = 0;
     std::uint64_t fast_retransmissions = 0;  // ...or because they were declared lost (packets sent after them acked)
+    // Packets declared lost that were acknowledged afterwards (late, not lost): reordering on the path. Each one took
+    // back the window cut it caused and widened the loss thresholds.
+    std::uint64_t spurious_losses = 0;
     std::uint64_t tail_probes = 0;           // the first, early probe after a silent tail (also in retransmissions)
     std::uint64_t messages_delivered = 0;
     // Packets of established sessions that failed authentication (forged, corrupted, or for a key the session no

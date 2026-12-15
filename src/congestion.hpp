@@ -40,8 +40,8 @@ public:
     // Loss rate (over about the last 256 packets) above which every loss counts, whatever the delay does.
     static constexpr double kLossTolerance = 0.02;
 
-    explicit Congestion(bool enabled = true, bool pacing = false)
-        : enabled_(enabled), pacing_(enabled && pacing), window_(enabled ? kInitialWindow : kFixedWindow) {}
+    explicit Congestion(bool enabled = true, bool pacing = false, double loss_tolerance = kLossTolerance)
+        : loss_tolerance_(loss_tolerance), enabled_(enabled), pacing_(enabled && pacing), window_(enabled ? kInitialWindow : kFixedWindow) {}
 
     bool enabled() const noexcept { return enabled_; }
     std::uint32_t window() const noexcept { return static_cast<std::uint32_t>(window_); }
@@ -173,15 +173,32 @@ public:
         // Clear path and light loss: not congestion.
         const bool queue_building = min_rtt_ != Clock::duration::max() &&
                                     srtt > min_rtt_ + std::max<Clock::duration>(std::chrono::milliseconds(2), min_rtt_ / 8);
-        if (!queue_building && loss_rate_ < kLossTolerance) return false;
+        if (!queue_building && loss_rate_ < loss_tolerance_) return false;
         recovery_end_ = next_index;
         ++events_;
+        undo_ = {window_, w_max_, ssthresh_, lost_index, true};
         // Fast convergence: when the previous peak was not reached again, give room to newer flows.
         w_max_ = window_ < w_max_ ? window_ * (1.0 + kBeta) / 2.0 : window_;
         window_ = std::max(window_ * kBeta, kMinWindow);
         ssthresh_ = window_;
         epoch_ = false;
         return true;
+    }
+
+    // The packet that caused the last reduction (or any other) turned out to be late, not lost: forget it counted. The
+    // loss rate gives back what the loss added, and when this packet is the one that cut the window, the window
+    // and thresholds come back to what they were (RFC 9438 section 4.9, spurious congestion event).
+    void on_spurious_loss(std::uint64_t lost_index) noexcept {
+        if (!enabled_) return;
+        loss_rate_ = std::max(0.0, loss_rate_ - 1.0 / kLossMemory);
+        if (undo_.valid && undo_.trigger == lost_index) {
+            window_ = std::max(window_, undo_.window);
+            w_max_ = undo_.w_max;
+            ssthresh_ = std::max(ssthresh_, undo_.ssthresh);
+            epoch_ = false;
+            undo_.valid = false;
+            if (events_ > 0) --events_;
+        }
     }
 
     // Packets sent at or after this index count for growth.
@@ -205,6 +222,7 @@ private:
 
     static constexpr double kLossMemory = 256.0;
 
+    double loss_tolerance_;
     bool enabled_;
     bool pacing_;
     double window_;
@@ -219,6 +237,13 @@ private:
     Clock::time_point paced_until_{};
     std::uint64_t events_ = 0;
     std::uint64_t recovery_end_ = 0;
+    struct Undo {
+        double window = 0.0;
+        double w_max = 0.0;
+        double ssthresh = 0.0;
+        std::uint64_t trigger = 0;
+        bool valid = false;
+    } undo_;
 
     // CUBIC state.
     bool epoch_ = false;

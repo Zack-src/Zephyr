@@ -154,6 +154,8 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | Choix de suite à la poignée de main, protégé contre la rétrogradation | `tests/test_core.cpp` |
 | Rotation des clés (époques de 2^22), limites d'intégrité, rejet des rejeux | `tests/test_rekey.cpp` (12 tests) |
 | A8 : rattrapage d'époque (clés de trois époques d'avance, dérivées quand le cliquet avance) | `src/crypto/cipher.cpp`, `tests/test_rekey.cpp` |
+| Réordonnancement : un paquet déclaré perdu puis acquitté est une fausse perte ; la réduction de fenêtre est annulée et les seuils s'adaptent (RFC 9002 6.1). Réordonnancement 3 % : 12 → 210 kmsg/s. `congestion_loss_tolerance` réglable | `src/udp.cpp` (`spurious_losses`), `src/congestion.hpp`, `tests/test_congestion.cpp`, `tests/test_features.cpp` |
+| Bench `stress` : intégrité (contenu, ordre, rotation de clés forcée, pertes, réordonnancement), churn, RPC, transfert | `zephyr_bench --filter stress` |
 | Découverte du MTU (protocole 6) | `src/mtu.cpp`, `tests/test_mtu.cpp` |
 | Contrôle de congestion CUBIC, HyStart, `peer_stats` | `src/congestion.hpp`, `tests/test_congestion.cpp` |
 | Rendez-vous UDP et serveur `zephyr_rendezvous` (abus, cookies, signatures, port de sonde) | `src/rendezvous*.cpp`, `tests/test_rendezvous.cpp` |

@@ -163,3 +163,38 @@ ZTEST(pacing_is_off_unless_asked_for) {
     Congestion cc;
     for (int i = 0; i < 1000; ++i) ZCHECK(cc.pace(kNow, 50ms));
 }
+
+ZTEST(congestion_a_spurious_loss_gives_back_the_window_it_cost) {
+    Congestion cc;
+    cc.on_rtt(10ms, kNow, 0, 10);
+    cc.mark_limited();
+    cc.on_acked(32, 32, kNow, 10ms);
+    cc.on_acked(64, 64, kNow, 10ms);
+    const auto before = cc.window();
+    // Sustained loss until one of them cuts the window.
+    std::uint64_t cutter = 0;
+    bool cut = false;
+    for (std::uint64_t i = 0; i < 40 && !cut; ++i) {
+        cut = cc.on_loss(i, 1000, 10ms);
+        cutter = i;
+    }
+    ZCHECK(cut);
+    ZCHECK(cc.window() < before);
+    // That packet is acknowledged after all: the cut is taken back, and the loss rate gives back what it added.
+    const double rate = cc.loss_rate();
+    cc.on_spurious_loss(cutter);
+    ZCHECK(cc.loss_rate() < rate);
+    ZCHECK(cc.window() >= before);
+}
+
+ZTEST(congestion_loss_tolerance_is_configurable) {
+    Congestion strict(true, false, 0.0);
+    Congestion tolerant(true, false, 0.5);
+    for (Congestion* cc : {&strict, &tolerant}) {
+        cc->on_rtt(10ms, kNow, 0, 10);
+        cc->mark_limited();
+        cc->on_acked(32, 32, kNow, 10ms);
+    }
+    ZCHECK(strict.on_loss(10, 100, 10ms));    // a clear path, a single loss: tolerance 0 counts it
+    ZCHECK(!tolerant.on_loss(10, 100, 10ms)); // tolerance 50 %: left alone
+}

@@ -1319,6 +1319,8 @@ void NodeImpl::lose(Peer& peer, SentPacket& packet) {
         requeue(rel, id, false);
         any = true;
     }
+    rel.lost.push_back({packet.number, packet.index, packet.sent_at});
+    if (rel.lost.size() > kLostRecords) rel.lost.pop_front();
     rel.sent.release(packet);
     if (any) bump(stats_.fast_retransmissions);
 }
@@ -1448,6 +1450,34 @@ Clock::time_point NodeImpl::reliability_deadline(const Peer& peer) const {
     return next;
 }
 
+// A packet declared lost that the peer then acknowledges was not lost, only late. Its pieces were framed again for
+// nothing and, worse, the loss was counted as a sign of congestion: on a path that reorders, CUBIC would keep cutting
+// the window for packets that arrive. So the loss is taken back (the window it cost is restored), and the thresholds
+// grow to cover the lateness seen (RFC 9002 6.1.1, 6.1.2): by how many packets it was overtaken, and for how long.
+void NodeImpl::spurious_losses(Peer& peer, const frames::Ack& ack, Clock::time_point now) {
+    Reliability& rel = peer.reliability;
+    for (auto it = rel.lost.begin(); it != rel.lost.end();) {
+        bool acknowledged = false;
+        for (std::size_t r = 0; r < ack.count && !acknowledged; ++r) {
+            acknowledged = it->number >= ack.ranges[r].low && it->number <= ack.ranges[r].high;
+        }
+        if (!acknowledged) {
+            ++it;
+            continue;
+        }
+        const std::uint64_t overtaken = rel.largest_acked > it->index ? rel.largest_acked - it->index : 0;
+        rel.reorder_threshold = static_cast<unsigned>(std::min<std::uint64_t>(
+            std::max<std::uint64_t>(rel.reorder_threshold, overtaken + 1), kMaxReorderThreshold));
+        const Clock::duration lateness = now - it->sent_at;
+        const Clock::duration base = rel.has_rtt ? std::max(rel.srtt, rel.latest_rtt) : Clock::duration::zero();
+        if (lateness > base) rel.reorder_extra = std::min<Clock::duration>(std::max(rel.reorder_extra, lateness - base), kMaxReorderExtra);
+        rel.reorder_seen_at = now;
+        rel.cc.on_spurious_loss(it->index);
+        bump(stats_.spurious_losses);
+        it = rel.lost.erase(it);
+    }
+}
+
 // Every packet number is used once, so an ack names the transmission that arrived and the round trip sample is
 // never ambiguous. Only the packets in the ranges are visited: the ring is searched for the first one of each range.
 void NodeImpl::on_ack(Peer& peer, const frames::Ack& ack) {
@@ -1486,6 +1516,7 @@ void NodeImpl::on_ack(Peer& peer, const frames::Ack& ack) {
             progress = true;
         }
     }
+    if (!rel.lost.empty()) spurious_losses(peer, ack, now);
     if (progress) {
         rel.any_acked = true;
         rel.largest_acked = largest;
@@ -1507,10 +1538,17 @@ void NodeImpl::detect_losses(Peer& peer, Clock::time_point now) {
     Reliability& rel = peer.reliability;
     rel.loss_armed = false;
     if (!rel.any_acked) return;
-    const Clock::duration loss_delay = rel.has_rtt ? std::max(rel.srtt, rel.latest_rtt) * 9 / 8 + 50us : 10ms;
+    // Reordering seen long ago is forgotten, so a path that stopped reordering gets its fast recovery back.
+    if (rel.reorder_seen_at != Clock::time_point{} && now - rel.reorder_seen_at > kReorderMemory) {
+        rel.reorder_threshold = kFastRetransmitThreshold;
+        rel.reorder_extra = Clock::duration::zero();
+        rel.reorder_seen_at = Clock::time_point{};
+    }
+    const Clock::duration loss_delay =
+        (rel.has_rtt ? std::max(rel.srtt, rel.latest_rtt) * 9 / 8 + 50us : 10ms) + rel.reorder_extra;
     while (SentPacket* packet = rel.sent.oldest_live()) {
         if (packet->index >= rel.largest_acked) break;
-        const bool by_count = rel.largest_acked - packet->index >= kFastRetransmitThreshold;
+        const bool by_count = rel.largest_acked - packet->index >= rel.reorder_threshold;
         if (!by_count && now - packet->sent_at < loss_delay) {
             rel.loss_armed = true;
             rel.loss_time = packet->sent_at + loss_delay;

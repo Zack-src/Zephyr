@@ -139,6 +139,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.acks_received = get(acks_received);
     out.retransmissions = get(retransmissions);
     out.fast_retransmissions = get(fast_retransmissions);
+    out.spurious_losses = get(spurious_losses);
     out.tail_probes = get(tail_probes);
     out.messages_delivered = get(messages_delivered);
     out.decryption_failures = get(decryption_failures);
@@ -715,7 +716,7 @@ void NodeImpl::execute(Outbox& box) {
 Peer& NodeImpl::create_peer(Transport transport, const Endpoint& remote, bool initiator) {
     auto owned = std::make_shared<Peer>(PeerId{next_peer_id_++}, transport, remote, initiator);
     Peer& peer = *owned;
-    peer.reliability.cc = Congestion(config_.congestion_control, config_.pacing);
+    peer.reliability.cc = Congestion(config_.congestion_control, config_.pacing, config_.congestion_loss_tolerance);
     if (config_.lanes && transport == Transport::Udp) {
         peer.reliability.lanes = std::make_unique<LaneScheduler>(config_.lane_starvation_limit);
     }

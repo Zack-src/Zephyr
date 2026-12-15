@@ -71,6 +71,12 @@ inline constexpr std::uint32_t kMaxReceiveAhead = 2 * kMaxChunks;
 inline constexpr std::uint64_t kAckHistory = 4096;
 inline constexpr std::size_t kMaxAssemblies = 32;
 inline constexpr unsigned kFastRetransmitThreshold = 3;
+// Reordering tolerance: how far the packet threshold may grow, how much time may be added to the loss delay, how long
+// reordering stays remembered, and how many recent losses are kept to recognise a late acknowledgment.
+inline constexpr unsigned kMaxReorderThreshold = 64;
+inline constexpr auto kMaxReorderExtra = 20ms;
+inline constexpr auto kReorderMemory = 2000ms;
+inline constexpr std::size_t kLostRecords = 64;
 inline constexpr unsigned kAckEvery = 16;
 inline constexpr std::size_t kMinCompressSize = 128;
 inline constexpr std::size_t kFrameOverhead = 64;
@@ -262,6 +268,17 @@ struct Reliability {
     unsigned probes = 0;
     Clock::time_point last_eliciting{};  // when the newest ack-eliciting packet was sent
     Congestion cc;
+    // Reordering seen on this path (RFC 9002 6.1.1): a packet declared lost that is acknowledged afterwards was only
+    // late. The count and time thresholds then grow to cover it, and fall back after a quiet while.
+    struct LostRecord {
+        std::uint64_t number;
+        std::uint64_t index;
+        Clock::time_point sent_at;
+    };
+    std::deque<LostRecord> lost;  // the newest packets declared lost, a few dozen at most
+    unsigned reorder_threshold = kFastRetransmitThreshold;
+    Clock::duration reorder_extra{};
+    Clock::time_point reorder_seen_at{};
     std::unique_ptr<LaneScheduler> lanes;  // NodeConfig::lanes: orders the pieces that never went out
     // Delivery rate: bytes of pieces newly acknowledged, measured over spans of at least one round trip (F3).
     std::uint64_t rate_bytes = 0;
@@ -474,6 +491,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> acks_received{0};
     std::atomic<std::uint64_t> retransmissions{0};
     std::atomic<std::uint64_t> fast_retransmissions{0};
+std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> tail_probes{0};
     std::atomic<std::uint64_t> messages_delivered{0};
     std::atomic<std::uint64_t> decryption_failures{0};
@@ -755,6 +773,7 @@ private:
     void send_unreliable(Peer& peer, const MessageSource& source, std::uint8_t flags, std::uint8_t channel);
     void send_ack(Peer& peer);
     void schedule_ack(Peer& peer, bool immediate);
+    void spurious_losses(Peer& peer, const frames::Ack& ack, Clock::time_point now);
     // Records a received packet number for acks; true when it is the next one expected.
     bool record_received(Peer& peer, std::uint64_t number);
     void flush_acks();

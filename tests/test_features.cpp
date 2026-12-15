@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1638,3 +1640,49 @@ ZTEST(udp_pieces_lost_at_the_end_of_an_epoch_are_resent_under_the_next_key) {
     ZCHECK(log.by_channel[6] == expected);
 }
 #endif
+
+// --- Reordering on the path is not loss ------------------------------------------------------------------------------
+
+ZTEST(reliable_udp_through_a_reordering_path_recognises_late_packets_and_delivers_everything) {
+    NodeConfig config;
+    config.network.latency = std::chrono::microseconds(300);
+    config.network.reorder = 0.05;
+    config.network.reorder_delay = std::chrono::milliseconds(3);
+    Node server;
+    Node client(config);
+    std::atomic<std::uint32_t> received{0};
+    std::atomic<std::uint32_t> out_of_order{0};
+    server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        std::uint32_t index = 0;
+        if (data.size() >= 4) std::memcpy(&index, data.data(), 4);
+        if (index != received.load()) ++out_of_order;
+        ++received;
+    });
+    ZCHECK(server.start());
+    ZCHECK(client.start());
+    Endpoint to;
+    to.address = {127, 0, 0, 1};
+    to.port = server.port();
+    ConnectOptions options;
+    options.transport = Transport::Udp;
+    const auto peer = client.connect(to, options);
+    ZCHECK(peer);
+    ZCHECK(ztest::wait_until([&] { return client.peer_identity(peer.value()).has_value() && server.peers().size() == 1; }));
+    constexpr std::uint32_t kCount = 4000;
+    std::vector<Byte> message(800);
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        std::memcpy(message.data(), &i, 4);
+        while (true) {
+            const auto r = client.send_to(peer.value(), message, SendFlags::Reliable);
+            if (r) break;
+            ZCHECK_EQ(r.error(), Error::WouldBlock);
+            std::this_thread::yield();
+        }
+    }
+    ZCHECK(ztest::wait_until([&] { return received.load() == kCount; }, std::chrono::seconds(30)));
+    ZCHECK_EQ(out_of_order.load(), 0u);
+    const auto stats = client.stats();
+    ZCHECK(stats.spurious_losses > 0);  // late packets were recognised
+    ZCHECK(stats.spurious_losses * 2 > stats.fast_retransmissions);  // most declared losses were only late
+    ZCHECK(stats.congestion_events * 5 < stats.fast_retransmissions);  // and few of them kept their window cut
+}

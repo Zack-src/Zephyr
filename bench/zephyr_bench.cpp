@@ -71,6 +71,9 @@ bool selected(const std::string& section) {
     return g_options.filter.empty() || section.find(g_options.filter) != std::string::npos;
 }
 
+int g_failures = 0;
+void fail_check(const std::string& section, const std::string& name, const std::string& what, double count);
+
 struct Stats {
     double p50 = 0, p90 = 0, p99 = 0, max = 0, mean = 0;
     std::size_t count = 0;
@@ -679,9 +682,12 @@ void bench_throughput() {
                     }
                 }
 
+                // A reliable flow (TCP, or Reliable on UDP) must deliver everything, and its backlog can take seconds to
+                // drain: wait for it, or the leftovers would be counted in the next case.
+                const bool reliable = transport == Transport::Tcp || has_flag(config.flags, SendFlags::Reliable);
                 std::uint64_t seen = received.load();
                 auto quiet_since = Clock::now();
-                while (Clock::now() - quiet_since < 300ms && received.load() < sent) {
+                while (Clock::now() - quiet_since < (reliable ? 5000ms : 300ms) && received.load() < sent) {
                     std::this_thread::sleep_for(5ms);
                     if (received.load() != seen) {
                         seen = received.load();
@@ -689,6 +695,8 @@ void bench_throughput() {
                     }
                 }
                 link->server.on_message(nullptr);
+                if (reliable) fail_check("throughput", config.name + "/" + item.label, "undelivered",
+                                         static_cast<double>(sent) - static_cast<double>(received.load()));
 
                 const double seconds =
                     std::max(1e-9, static_cast<double>(last_arrival.load() - started_ns) / 1e9);
@@ -765,9 +773,10 @@ FloodResult flood(Link& link, SendFlags flags, const std::vector<Byte>& payload,
             break;
         }
     }
+    const bool reliable = has_flag(flags, SendFlags::Reliable);
     std::uint64_t seen = received.load();
     auto quiet_since = Clock::now();
-    while (Clock::now() - quiet_since < 300ms && received.load() < sent) {
+    while (Clock::now() - quiet_since < (reliable ? 5000ms : 300ms) && received.load() < sent) {
         std::this_thread::sleep_for(5ms);
         if (received.load() != seen) {
             seen = received.load();
@@ -1340,8 +1349,6 @@ void bench_peers() {
 // without keeping the data. A mismatch, a missing or reordered message, or a decryption failure counts as an error and
 // makes the program exit with 1.
 
-int g_failures = 0;
-
 void fail_check(const std::string& section, const std::string& name, const std::string& what, double count) {
     if (count <= 0) return;
     ++g_failures;
@@ -1369,6 +1376,8 @@ struct StressCase {
     bool conditioned;  // reorder + duplication + jitter
     unsigned rekey_shift;  // 0 = protocol default
     SendFlags flags;
+    bool congestion = true;
+    double tolerance = 0.02;
 };
 
 void run_stress_case(const StressCase& c, std::uint32_t count) {
@@ -1376,6 +1385,8 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
     NodeConfig config;
     config.enable_aes_gcm = c.aes;
     config.udp_loss_simulation = c.loss;
+    config.congestion_control = c.congestion;
+    config.congestion_loss_tolerance = c.tolerance;
     if (c.conditioned) {
         config.network.latency = 300us;
         config.network.jitter = 200us;
@@ -1419,11 +1430,11 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
         if (!r) {
             if (r.error() != Error::WouldBlock) break;
             --i;
-            std::this_thread::sleep_for(200us);
+            std::this_thread::yield();
             continue;
         }
         ++sent;
-        if (i % 64 == 63) std::this_thread::sleep_for(100us);  // keep inside the socket buffers when nothing is reliable
+        if (!ordered && i % 64 == 63) std::this_thread::sleep_for(100us);  // plain UDP: stay inside the socket buffers
     }
     const auto sent_at = Clock::now();
     // Reliable and TCP must deliver everything; plain UDP may lose some, so wait for the stream to go quiet.
@@ -1591,6 +1602,11 @@ void bench_stress() {
         {"udp-rel/aes/reorder+dup", Transport::Udp, true, 0.0, true, 0, rel},
         {"udp-rel/aes/all+rekey", Transport::Udp, true, 0.05, true, small_shift, rel},
         {"udp-unrel/reorder+dup+rekey", Transport::Udp, true, 0.0, true, small_shift, SendFlags::None},
+        // The same paths with a fixed window (no congestion control): what the window costs on a lossy path.
+        {"udp-rel/aes/loss5%/tolerance10%", Transport::Udp, true, 0.05, false, 0, rel, true, 0.10},
+        {"udp-rel/aes/loss5%/cc-off", Transport::Udp, true, 0.05, false, 0, rel, false},
+        {"udp-rel/aes/reorder+dup/cc-off", Transport::Udp, true, 0.0, true, 0, rel, false},
+        {"udp-rel/aes/all+rekey/cc-off", Transport::Udp, true, 0.05, true, small_shift, rel, false},
     };
     for (const StressCase& c : cases) run_stress_case(c, c.loss >= 0.2 ? count / 4 : count);
     for (const Transport t : {Transport::Tcp, Transport::Udp}) run_churn(t, g_options.quick ? 100 : 500);
