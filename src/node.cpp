@@ -1202,21 +1202,62 @@ void NodeImpl::retry_blocked() {
     }
 }
 
-// Consecutive entries for UDP peers without compression are staged under one lock scope, so their messages share
-// packets (B3): the packets close at the end of the group, not of each entry. Compressed entries (compressed outside
-// the lock) and TCP entries go through send_now one by one. Entries are only accounted for once their packets went
-// out, so a direct send of the same thread, which waits for an empty queue, cannot overtake them.
+// Consecutive entries for UDP peers are staged under one lock scope, so their messages share packets (B3): the packets
+// close at the end of the group, not of each entry. Compressed entries are compressed first, all of them outside the
+// lock, so they are staged the same way; TCP entries go through send_now one by one. Entries are only accounted for
+// once their packets went out, so a direct send of the same thread, which waits for an empty queue, cannot overtake them.
 void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
     std::vector<Result<void>> results(group.size());
+
+    // Compression of the group: one look at the peers under the lock (which entries to try), then the work without it.
+    struct Packed {
+        bool ready = false;      // a UDP entry whose compression is done (or not wanted): staged with the others
+        bool attempted = false;  // compress_gate said to try
+        PooledBuffer buffer;
+        std::optional<std::size_t> size;
+    };
+    std::vector<Packed> packed(group.size());
+    const auto wants_compression = [&](const QueuedSend& item) {
+        return has_flag(item.flags, SendFlags::Compress) && config_.enable_compression &&
+               item.size >= kMinCompressSize && item.size <= config_.max_message_size;
+    };
+    bool any = false;
+    for (const QueuedSend& item : group) any = any || has_flag(item.flags, SendFlags::Compress);
+    if (any) {
+        {
+            std::lock_guard lock(mutex_);
+            for (std::size_t k = 0; k < group.size(); ++k) {
+                if (!has_flag(group[k].flags, SendFlags::Compress)) continue;
+                Peer* peer = find_peer(group[k].peer);
+                if (peer == nullptr || peer->transport != Transport::Udp || peer->phase != Peer::Phase::Established ||
+                    blocked_sends_.contains(group[k].peer)) {
+                    continue;  // sent one by one, as before
+                }
+                packed[k].ready = true;
+                packed[k].attempted = wants_compression(group[k]) && compress_gate(*peer);
+            }
+        }
+        for (std::size_t k = 0; k < group.size(); ++k) {
+            if (!packed[k].attempted) continue;
+            const std::size_t total = group[k].size;
+            packed[k].buffer = total + 4 <= datagram_pool_.block_size() ? datagram_pool_.acquire(total + 4) : pool_.acquire(total + 4);
+            packed[k].size = compress_message(MessageSource(BufferView(group[k].data.data(), total)),
+                                              packed[k].buffer.data(), total + 4);
+        }
+    }
+    const auto stageable = [&](std::size_t k) {
+        return !has_flag(group[k].flags, SendFlags::Compress) || packed[k].ready;
+    };
+
     std::size_t i = 0;
     while (i < group.size()) {
         const std::size_t start = i;
-        if (!has_flag(group[i].flags, SendFlags::Compress)) {
+        if (stageable(i)) {
             Outbox& box = local_outbox();
             {
                 std::lock_guard lock(mutex_);
                 Scope scope(*this, box);
-                for (; i < group.size() && !has_flag(group[i].flags, SendFlags::Compress); ++i) {
+                for (; i < group.size() && stageable(i); ++i) {
                     QueuedSend& item = group[i];
                     if (blocked_sends_.contains(item.peer)) {  // waits behind the peer's blocked entries
                         results[i] = Error::WouldBlock;
@@ -1231,8 +1272,12 @@ void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
                     } else if (peer->phase != Peer::Phase::Established) {
                         results[i] = Error::PeerNotReady;
                     } else {
-                        const MessageSource source(BufferView(item.data.data(), item.size));
-                        results[i] = send_udp(*peer, source, item.size, false, item.flags, item.channel);
+                        const MessageSource original(BufferView(item.data.data(), item.size));
+                        const MessageSource compressed(
+                            BufferView(packed[i].buffer.data(), packed[i].size.value_or(0)));
+                        if (packed[i].attempted) compress_feedback(*peer, packed[i].size.has_value());
+                        results[i] = send_udp(*peer, packed[i].size ? compressed : original, item.size,
+                                              packed[i].size.has_value(), item.flags, item.channel);
                     }
                     // A later entry of this group for the same peer must not get a room this one did not.
                     if (results[i].error() == Error::WouldBlock) blocked_sends_.try_emplace(item.peer);
