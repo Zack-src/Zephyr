@@ -215,7 +215,7 @@ void SendKeys::renew(const std::array<Byte, 32>& key, std::uint64_t from) {
     state->init(key, old.suite(), old.shift(), old.per_message(), from);
     previous_ = std::move(current_);
     current_ = std::move(state);
-    counter_ = std::max(counter_, from);
+    counter_ = (std::max)(counter_, from);
     next_epoch_at_ = (current_->epoch() + 1) << current_->shift();
 }
 

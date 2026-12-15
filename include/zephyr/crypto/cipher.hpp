@@ -157,7 +157,7 @@ public:
     // receiver accepts: it follows the sequence, not a count). false when nothing was sent with the current key.
     bool rotate() noexcept {
         if (!current_ || counter_ <= current_->first_sequence()) return false;
-        counter_ = std::max(counter_, next_epoch_at_);
+        counter_ = (std::max)(counter_, next_epoch_at_);
         return true;
     }
 

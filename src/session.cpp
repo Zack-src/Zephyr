@@ -463,7 +463,7 @@ void NodeImpl::on_rekey_commit_ack(Peer& peer, const Byte* body, std::size_t siz
     if (fresh.phase != Phase::Committing || !fresh.rekey) return;  // a repeated acknowledgment
     if (peer.tx.counter() > fresh.send_from) {
         // The announced sequence went by before the answer came: announce a later one.
-        fresh.ahead = std::min(fresh.ahead * 4, kMaxAhead);
+        fresh.ahead = (std::min)(fresh.ahead * 4, kMaxAhead);
         abandon_fresh_keys(peer, false);
         fresh.wanted = true;
         return;
@@ -500,7 +500,7 @@ void NodeImpl::fresh_keys_tick(Peer& peer, Clock::time_point now) {
                 if (fresh.attempts >= kFreshAttempts) {
                     abandon_fresh_keys(peer, true);
                 } else if (fresh.phase == Phase::Committing && peer.tx.counter() > fresh.send_from) {
-                    fresh.ahead = std::min(fresh.ahead * 4, kMaxAhead);
+                    fresh.ahead = (std::min)(fresh.ahead * 4, kMaxAhead);
                     abandon_fresh_keys(peer, false);
                     fresh.wanted = true;
                 } else {
@@ -778,7 +778,7 @@ void NodeImpl::compress_feedback(Peer& peer, bool packed) {
         peer.compress_failures = 0;
         return;
     }
-    peer.compress_failures = std::min(peer.compress_failures + 1, 6u);
+    peer.compress_failures = (std::min)(peer.compress_failures + 1, 6u);
     peer.compress_skip = (1u << peer.compress_failures) - 1;
 }
 
@@ -797,7 +797,7 @@ std::optional<std::size_t> NodeImpl::compress_message(const MessageSource& sourc
         input = BufferView(gathered.data(), total);
     }
 
-    const std::size_t budget = std::min(total - 5, capacity - 4);
+    const std::size_t budget = (std::min)(total - 5, capacity - 4);
     const auto packed = compression::compress(input, MutableBufferView(out + 4, budget));
     if (!packed) return std::nullopt;
     store_le32(out, static_cast<std::uint32_t>(total));
