@@ -26,6 +26,8 @@
 //     ...
 //     auto to_c = relay.connect(via_b, c_key);        // on A: a session with C through B, pinned to C's key
 //
+// Lifetime: the node's callbacks call into the relay, so stop the node (Node::stop) before the relay is destroyed.
+//
 // Cost and consent: a node forwards only if Config::allow_forwarding is set, and for the pairs Config::may_forward accepts
 // (it is told the keys of both ends). It pays the bandwidth of both directions, so the rate per source peer is limited.
 // The node at the far end (C) takes sessions that arrive through a peer only with Config::accept_tunnels, and decides

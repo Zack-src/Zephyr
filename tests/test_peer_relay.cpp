@@ -40,6 +40,8 @@ struct Member {
         });
         node.on_peer_disconnected([this](PeerHandle peer, Error) { relay.peer_gone(peer); });
     }
+    // The node's callbacks reach the relay: stop the node before the relay goes.
+    ~Member() { node.stop(); }
     bool start() { return static_cast<bool>(node.start()); }
     std::size_t count_received() {
         std::lock_guard lock(mutex);
@@ -231,15 +233,25 @@ ZTEST(tunnels_end_with_the_session_of_the_mediator) {
 
 ZTEST(a_mediator_that_alters_the_datagrams_cannot_get_a_session_nor_forge_one) {
     // B does not run PeerRelay: it carries A's frames to C by hand, changing one byte of every datagram.
+    std::atomic<int> c_sessions{0};  // declared before the nodes: their callbacks may run until they are destroyed
+    std::atomic<int> a_sessions{0};
+    PeerHandle b_to_c;
+    std::mutex mutex;
     Node a, b, c;
     PeerRelayConfig config;
     config.channel = 250;
     PeerRelay relay_a(a, config);
     PeerRelay relay_c(c, accepting());
-    std::atomic<int> c_sessions{0};
-    std::atomic<int> a_sessions{0};
-    PeerHandle b_to_c;
-    std::mutex mutex;
+    struct Stop {
+        Node& a;
+        Node& b;
+        Node& c;
+        ~Stop() {
+            a.stop();
+            b.stop();
+            c.stop();
+        }
+    } stop_nodes{a, b, c};
     a.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { relay_a.handle(p, d, i); });
     c.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { relay_c.handle(p, d, i); });
     a.on_peer_connected([&](PeerHandle) { ++a_sessions; });
@@ -294,13 +306,13 @@ ZTEST(the_forwarding_rate_of_a_source_is_limited) {
 }
 
 ZTEST(a_direct_session_moves_onto_a_tunnel_and_back_without_losing_a_message) {
+    std::atomic<int> migrations{0};  // before the nodes: their callbacks may run until they are destroyed
     Triangle t;
     ZCHECK(t.open());
     // A and C also have a direct session (here the path exists; in life it is the one that stops working).
     const auto direct = t.a.node.connect(loopback(t.c.node.port()), ConnectOptions{}.udp());
     ZCHECK(direct);
     ZCHECK(ztest::wait_until([&] { return t.a.node.peer_identity(direct.value()).has_value(); }));
-    std::atomic<int> migrations{0};
     t.a.node.on_peer_migrated([&](PeerHandle, const Endpoint&, const Endpoint&) { ++migrations; });
 
     const auto path = t.a.relay.endpoint_for(t.a_to_b, t.c.node.public_key());

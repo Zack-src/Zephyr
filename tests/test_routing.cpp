@@ -128,6 +128,7 @@ struct Mesh {
         Member() : monitor(node, config()) {
             node.on_message([this](PeerHandle p, std::span<const Byte> d, MessageInfo i) { monitor.handle(p, d, i); });
         }
+        ~Member() { node.stop(); }  // its callbacks reach the monitor
         static RouteMonitorConfig config() {
             RouteMonitorConfig c;
             c.interval = 50ms;
