@@ -1421,6 +1421,7 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     std::lock_guard lock(mutex_);
     PeerStats out;
     out.key_exchanges = peer->fresh.count;
+    out.silent_for = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - peer->last_rx);
     if (peer->tx.ready()) {
         const CipherSuite suite = peer->tx.suite();
         out.protection = suite == CipherSuite::None ? Protection::None

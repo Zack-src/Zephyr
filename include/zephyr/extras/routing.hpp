@@ -234,6 +234,8 @@ public:
         return choose_route(matrix_, node_.public_key(), target, current, config_.policy, Clock::now());
     }
 
+    const RoutePolicy& policy() const { return config_.policy; }
+
     RttMatrix matrix() const {
         std::lock_guard lock(mutex_);
         return matrix_;

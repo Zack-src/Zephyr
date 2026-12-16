@@ -7,7 +7,19 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "test.hpp"
+#include "zephyr/extras/path_steward.hpp"
+#include "zephyr/extras/routing.hpp"
 #include "zephyr/peer_relay.hpp"
 #include "zephyr/zephyr.hpp"
 
@@ -25,12 +37,19 @@ Endpoint loopback(std::uint16_t port) {
 
 std::vector<Byte> bytes_of(const std::string& text) { return std::vector<Byte>(text.begin(), text.end()); }
 
+extras::RouteMonitorConfig monitor_config() {
+    extras::RouteMonitorConfig config;
+    config.interval = 100ms;
+    return config;
+}
+
 // One node with its relay. The message callback hands everything to the relay first and keeps the rest.
 struct Member {
     explicit Member(PeerRelayConfig relay_config = {}, NodeConfig node_config = {})
-        : node(node_config), relay(node, std::move(relay_config)) {
+        : node(node_config), relay(node, std::move(relay_config)), monitor(node, monitor_config()) {
         node.on_message([this](PeerHandle peer, std::span<const Byte> data, MessageInfo info) {
             if (relay.handle(peer, data, info)) return;
+            if (monitor.handle(peer, data, info)) return;
             std::lock_guard lock(mutex);
             received.emplace_back(peer, std::string(data.begin(), data.end()));
         });
@@ -61,6 +80,7 @@ struct Member {
 
     Node node;
     PeerRelay relay;
+    extras::RouteMonitor monitor;
     std::mutex mutex;
     std::vector<std::pair<PeerHandle, std::string>> received;
     std::vector<PeerHandle> connected;
@@ -79,8 +99,8 @@ PeerRelayConfig accepting() {
 }
 
 struct Triangle {
-    explicit Triangle(PeerRelayConfig mediator = forwarding(), PeerRelayConfig far_end = accepting())
-        : b(std::move(mediator)), a(PeerRelayConfig{}), c(std::move(far_end)) {}
+    explicit Triangle(PeerRelayConfig mediator = forwarding(), PeerRelayConfig far_end = accepting(), NodeConfig nodes = {})
+        : b(std::move(mediator), nodes), a(PeerRelayConfig{}, nodes), c(std::move(far_end), nodes) {}
     // A and C connect to B (the mediator), nothing between A and C.
     bool open() {
         if (!a.start() || !b.start() || !c.start()) return false;
@@ -351,4 +371,154 @@ ZTEST(a_direct_session_moves_onto_a_tunnel_and_back_without_losing_a_message) {
     ZCHECK(ztest::wait_until([&] { return t.c.last() == "direct again"; }));
     std::this_thread::sleep_for(100ms);
     ZCHECK(t.b.relay.stats().forwarded <= through + 5);  // a few datagrams still in flight at most
+}
+
+namespace {
+
+// A UDP forwarder between one client and one server on loopback, that can be told to drop everything: a path that dies.
+class Blackhole {
+public:
+    explicit Blackhole(std::uint16_t server_port) {
+#ifdef _WIN32
+        WSADATA data;
+        WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+        socket_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        at.sin_port = 0;
+        ::bind(socket_, reinterpret_cast<sockaddr*>(&at), sizeof(at));
+#ifdef _WIN32
+        int length = sizeof(at);
+#else
+        socklen_t length = sizeof(at);
+#endif
+        ::getsockname(socket_, reinterpret_cast<sockaddr*>(&at), &length);
+        port_ = ntohs(at.sin_port);
+        server_.sin_family = AF_INET;
+        server_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        server_.sin_port = htons(server_port);
+#ifdef _WIN32
+        DWORD timeout = 20;
+        ::setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+        timeval timeout{0, 20'000};
+        ::setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+        thread_ = std::thread([this] { run(); });
+    }
+    ~Blackhole() {
+        stop_ = true;
+        thread_.join();
+#ifdef _WIN32
+        ::closesocket(socket_);
+#else
+        ::close(socket_);
+#endif
+    }
+    std::uint16_t port() const { return port_; }
+    void drop(bool on) { dropping_ = on; }
+
+private:
+    void run() {
+        std::vector<char> buffer(65536);
+        sockaddr_in client{};
+        bool known = false;
+        while (!stop_) {
+            sockaddr_in from{};
+#ifdef _WIN32
+            int length = sizeof(from);
+#else
+            socklen_t length = sizeof(from);
+#endif
+            const auto n = ::recvfrom(socket_, buffer.data(), static_cast<int>(buffer.size()), 0,
+                                      reinterpret_cast<sockaddr*>(&from), &length);
+            if (n <= 0 || dropping_) continue;
+            const bool from_server = from.sin_port == server_.sin_port;
+            if (!from_server && !known) {
+                client = from;
+                known = true;
+            }
+            if (from_server) {
+                if (known) ::sendto(socket_, buffer.data(), static_cast<int>(n), 0, reinterpret_cast<sockaddr*>(&client), sizeof(client));
+            } else {
+                ::sendto(socket_, buffer.data(), static_cast<int>(n), 0, reinterpret_cast<sockaddr*>(&server_), sizeof(server_));
+            }
+        }
+    }
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> dropping_{false};
+    std::uint16_t port_ = 0;
+    sockaddr_in server_{};
+#ifdef _WIN32
+    SOCKET socket_ = INVALID_SOCKET;
+#else
+    int socket_ = -1;
+#endif
+    std::thread thread_;
+};
+
+}  // namespace
+
+ZTEST(the_path_steward_moves_a_session_onto_a_tunnel_when_the_direct_path_dies_and_back_when_it_returns) {
+    NodeConfig fast;
+    fast.keepalive_interval = 100ms;
+    std::atomic<int> migrations{0};
+    Triangle t(forwarding(), accepting(), fast);
+    ZCHECK(t.open());
+    Blackhole hole(t.c.node.port());
+    const auto direct = t.a.node.connect(loopback(hole.port()), ConnectOptions{}.udp());
+    ZCHECK(direct);
+    ZCHECK(ztest::wait_until([&] { return t.a.node.peer_identity(direct.value()).has_value(); }));
+    t.a.node.on_peer_migrated([&](PeerHandle, const Endpoint&, const Endpoint&) { ++migrations; });
+
+    extras::PathStewardConfig config;
+    config.dead_after = 800ms;
+    config.retry_direct = 600ms;
+    config.settle = 300ms;
+    extras::PathSteward steward(t.a.node, t.a.relay, t.a.monitor, config);
+    steward.manage(direct.value(), loopback(hole.port()));
+
+    std::atomic<bool> running{true};
+    std::thread ticker([&] {
+        while (running) {
+            t.a.monitor.tick();
+            t.b.monitor.tick();
+            t.c.monitor.tick();
+            steward.tick();
+            std::this_thread::sleep_for(50ms);
+        }
+    });
+    struct Join {
+        std::atomic<bool>& running;
+        std::thread& thread;
+        ~Join() {
+            running = false;
+            thread.join();
+        }
+    } join{running, ticker};
+
+    // A healthy direct path is left alone, and A learns what B measures to C.
+    ZCHECK(ztest::wait_until([&] {
+        return t.a.monitor.matrix().get(t.b.node.public_key(), t.c.node.public_key()).has_value();
+    }));
+    std::this_thread::sleep_for(1500ms);
+    ZCHECK_EQ(steward.stats().to_tunnel, 0u);
+    ZCHECK(!t.a.relay.is_tunneled(direct.value()));
+
+    // The direct path dies: the session moves onto the tunnel through B and keeps working.
+    hole.drop(true);
+    ZCHECK(ztest::wait_until([&] { return t.a.relay.is_tunneled(direct.value()); }, 15000ms));
+    ZCHECK(steward.stats().to_tunnel >= 1u);
+    ZCHECK(t.a.node.send_to(direct.value(), bytes_of("over the tunnel"), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return t.c.last() == "over the tunnel"; }));
+    ZCHECK(t.b.relay.stats().forwarded > 0);
+
+    // The path comes back: the steward tries it again and the session leaves the tunnel.
+    hole.drop(false);
+    ZCHECK(ztest::wait_until([&] { return !t.a.relay.is_tunneled(direct.value()); }, 15000ms));
+    ZCHECK(t.a.node.send_to(direct.value(), bytes_of("direct again"), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return t.c.last() == "direct again"; }));
+    ZCHECK(migrations.load() >= 2);
 }

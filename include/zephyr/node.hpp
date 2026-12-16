@@ -255,6 +255,7 @@ struct PeerStats {
     std::uint64_t congestion_events = 0;
     std::uint32_t path_mtu = 0;                 // datagram size in use (bytes), see NodeConfig::mtu_discovery
     std::uint64_t send_refused = 0;             // datagrams to this peer the socket refused (send buffer full)
+    std::chrono::milliseconds silent_for{};     // time since a packet last arrived from this peer (keepalives count)
 };
 
 struct ConnectOptions {
