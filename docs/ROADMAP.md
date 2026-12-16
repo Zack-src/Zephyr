@@ -93,7 +93,7 @@ Le mode `Latency` est en grande partie fait en local (tests sur loopback, pas en
 
 | # | Étape | État |
 |---|---|---|
-| 1 | Introductions : A présente C à B quand ils sont déjà connectés chacun à A | Reste. Le tunnel (3) n'en a pas besoin : il ne demande que la clé de C |
+| 1 | Introductions : A présente C à B quand ils sont déjà connectés chacun à A | Fait : `Introductions` (`zephyr/extras/introductions.hpp`). A donne à B l'adresse vue de C et sa clé, et inversement ; les deux se connectent en perforation avec `expected_key` (un introducteur menteur ne peut qu'échouer). Refusé par défaut : le nœud doit fournir `accept`. Testé sur loopback (adresse publique réelle et NAT : à valider avec le laboratoire ou le VPS) |
 | 2 | Échange des mesures RTT entre pairs | Fait : `RouteMonitor` (`zephyr/extras/routing.hpp`) |
 | 3 | Tunnel relais via un pair | Fait : `PeerRelay` (`zephyr/peer_relay.hpp`, `allow_forwarding`, `accept_tunnels`, `may_forward`, débit limité par source, saut unique) |
 | 4 | Choix de route avec hystérésis (20 % et 10 ms) | Fait : `choose_route` (`routing.hpp`) |
