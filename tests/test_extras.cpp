@@ -3,6 +3,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -475,7 +478,7 @@ namespace {
 namespace fs = std::filesystem;
 
 struct TransferPair {
-    TransferPair() : receiver_files(server), sender_files(client, small_window()) {
+    explicit TransferPair(FileTransfer::Config config = small_window()) : receiver_files(server), sender_files(client, config) {
         dir = fs::temp_directory_path() / ("zephyr_transfer_" + std::to_string(std::random_device{}()));
         fs::create_directories(dir);
         server.on_peer_connected([this](PeerHandle) { server_connected = true; });
@@ -641,3 +644,92 @@ ZTEST(hostile_transfer_messages_do_not_hurt_the_receiver) {
     ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 15s));
     ZCHECK(same_file(source, pair.dir / "in" / "after.bin"));
 }
+
+ZTEST(bytes_in_memory_and_a_generated_stream_transfer_and_a_wrong_checksum_is_caught) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    std::vector<Byte> data(200 * 1000 + 7);
+    std::mt19937 rng(5);
+    for (Byte& b : data) b = static_cast<Byte>(rng());
+    std::atomic<int> done{0};
+    ZCHECK(pair.sender_files.send_buffer(pair.to_server, "memory.bin", data, [&](std::uint32_t, Result<void> r) {
+        ZCHECK(r);
+        ++done;
+    }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 1 && pair.received.load() == 1; }, 20s));
+    {
+        std::ifstream in(pair.dir / "in" / "memory.bin", std::ios::binary);
+        std::vector<Byte> back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ZCHECK(back == data);
+    }
+
+    // A stream that produces its bytes on demand (byte i is i * 7), with the checksum computed the same way.
+    const std::uint64_t size = 300 * 1000;
+    std::vector<Byte> expected(size);
+    for (std::uint64_t i = 0; i < size; ++i) expected[i] = static_cast<Byte>(i * 7);
+    const auto generate = [](std::uint64_t offset, Byte* out, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<Byte>((offset + i) * 7);
+        return true;
+    };
+    ZCHECK(pair.sender_files.send_stream(pair.to_server, "gen.bin", size, FileTransfer::hash_bytes(expected), generate,
+                                         [&](std::uint32_t, Result<void> r) {
+                                             ZCHECK(r);
+                                             ++done;
+                                         }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 2 && pair.received.load() == 2; }, 20s));
+    ZCHECK_EQ(pair.received_error.load(), static_cast<int>(Error::None));
+
+    // The announced checksum does not match what the source produces: both ends report the failure.
+    std::atomic<int> bad{-1};
+    ZCHECK(pair.sender_files.send_stream(pair.to_server, "bad.bin", size, 12345, generate,
+                                         [&](std::uint32_t, Result<void> r) { bad = static_cast<int>(r.error()); }));
+    ZCHECK(ztest::wait_until([&] { return bad.load() != -1 && pair.received.load() == 3; }, 20s));
+    ZCHECK_EQ(bad.load(), static_cast<int>(Error::ProtocolViolation));
+    ZCHECK_EQ(pair.received_error.load(), static_cast<int>(Error::ProtocolViolation));
+
+    // A stream without a source is refused up front.
+    ZCHECK(!pair.sender_files.send_stream(pair.to_server, "x", 1, 0, {}));
+}
+
+ZTEST(several_files_share_a_bandwidth_budget_and_progress_together) {
+    FileTransfer::Config config;
+    config.chunk = 4096;
+    config.window = 64 * 1024;
+    config.max_bytes_per_second = 512 * 1024;
+    TransferPair pair(config);
+    ZCHECK(pair.open());
+    const fs::path a = pair.make_file("a.bin", 256 * 1024, 1);
+    const fs::path b = pair.make_file("b.bin", 256 * 1024, 2);
+    std::atomic<int> done{0};
+    std::mutex mutex;
+    std::map<std::uint32_t, std::chrono::steady_clock::time_point> finished;
+    const auto completion = [&](std::uint32_t id, Result<void> r) {
+        ZCHECK(r);
+        std::lock_guard lock(mutex);
+        finished[id] = std::chrono::steady_clock::now();
+        ++done;
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const auto first = pair.sender_files.send(pair.to_server, a, completion);
+    const auto second = pair.sender_files.send(pair.to_server, b, completion);
+    ZCHECK(first);
+    ZCHECK(second);
+    ZCHECK(ztest::wait_until(
+        [&] {
+            pair.sender_files.poll();
+            return done.load() == 2 && pair.received.load() == 2;
+        },
+        30s));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    // 512 KiB at 512 KiB/s, less the burst allowed at the start (about 50 KiB): not instantaneous, and not much slower.
+    ZCHECK(elapsed >= 700ms);
+    ZCHECK(elapsed < 8s);
+    ZCHECK(same_file(a, pair.dir / "in" / "a.bin"));
+    ZCHECK(same_file(b, pair.dir / "in" / "b.bin"));
+    // They finish close together (shared in turns), not one after the other.
+    std::lock_guard lock(mutex);
+    const auto gap = finished[first.value()] > finished[second.value()] ? finished[first.value()] - finished[second.value()]
+                                                                         : finished[second.value()] - finished[first.value()];
+    ZCHECK(gap < 400ms);
+}
+
