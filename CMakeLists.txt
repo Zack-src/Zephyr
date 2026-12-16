@@ -60,6 +60,7 @@ set(ZEPHYR_SOURCES
     src/invitation.cpp
     src/mtu.cpp
     src/relay_client.cpp
+    src/peer_relay.cpp
     src/session.cpp
     src/tcp.cpp
     src/udp.cpp
