@@ -107,8 +107,8 @@ Principes retenus :
 Tests faits : tunnel de bout en bout dans les deux sens (message de 60 Ko compris), refus sans `allow_forwarding`,
 refus par `may_forward`, refus côté C sans `accept_tunnels`, trames hostiles, fin des tunnels avec la session du relais,
 matrice RTT, hystérésis, absence de bascule en boucle, route qui disparaît, mesures périmées, rapports mensongers.
-Reste à écrire : altération détectée de bout en bout par un pair relais qui modifie les paquets, limite de débit par
-source sous charge, retour au chemin direct avec une session qui tourne (étape 6).
+Aussi testés : un pair relais qui altère un octet de chaque datagramme n'obtient aucune session, et la limite de débit
+par source. Reste à écrire : le retour au chemin direct avec une session qui tourne (étape 6).
 
 ### Fonctionnalités restantes
 

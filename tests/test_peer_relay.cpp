@@ -228,3 +228,67 @@ ZTEST(tunnels_end_with_the_session_of_the_mediator) {
     ZCHECK(ztest::wait_until([&] { return t.a.relay.stats().tunnels == 0; }));
     ZCHECK(ztest::wait_until([&] { return t.b.node.peers().size() == 1; }));
 }
+
+ZTEST(a_mediator_that_alters_the_datagrams_cannot_get_a_session_nor_forge_one) {
+    // B does not run PeerRelay: it carries A's frames to C by hand, changing one byte of every datagram.
+    Node a, b, c;
+    PeerRelayConfig config;
+    config.channel = 250;
+    PeerRelay relay_a(a, config);
+    PeerRelay relay_c(c, accepting());
+    std::atomic<int> c_sessions{0};
+    std::atomic<int> a_sessions{0};
+    PeerHandle b_to_c;
+    std::mutex mutex;
+    a.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { relay_a.handle(p, d, i); });
+    c.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { relay_c.handle(p, d, i); });
+    a.on_peer_connected([&](PeerHandle) { ++a_sessions; });
+    c.on_peer_connected([&](PeerHandle) { ++c_sessions; });
+    b.on_message([&](PeerHandle from, std::span<const Byte> d, MessageInfo) {
+        if (d.size() < 35 || d[0] != 0xE7 || d[1] != 1) return;
+        std::vector<Byte> out(d.begin(), d.end());
+        out[1] = 2;
+        const auto source = b.peer_identity(from);
+        if (!source) return;
+        std::memcpy(out.data() + 2, source.value().data(), 32);
+        out.back() ^= 0x5A;  // the alteration
+        std::lock_guard lock(mutex);
+        (void)b.send_to(b_to_c, out, SendFlags::None, 250);
+    });
+    ZCHECK(a.start());
+    ZCHECK(b.start());
+    ZCHECK(c.start());
+    const auto ab = a.connect(loopback(b.port()), ConnectOptions{}.udp());
+    const auto cb = c.connect(loopback(b.port()), ConnectOptions{}.udp());
+    ZCHECK(ab);
+    ZCHECK(cb);
+    ZCHECK(ztest::wait_until([&] { return b.peers().size() == 2; }));
+    for (const PeerHandle p : b.peers()) {
+        if (b.peer_identity(p).value() == c.public_key()) {
+            std::lock_guard lock(mutex);
+            b_to_c = p;
+        }
+    }
+    ZCHECK(b_to_c.valid());
+    a_sessions = 0;
+    c_sessions = 0;
+    const auto to_c = relay_a.connect(ab.value(), c.public_key());
+    ZCHECK(to_c);
+    ZCHECK(!ztest::wait_until([&] { return a_sessions.load() > 0 || c_sessions.load() > 0; }, 2s));
+}
+
+ZTEST(the_forwarding_rate_of_a_source_is_limited) {
+    PeerRelayConfig mediator = forwarding();
+    mediator.max_forward_per_second = 50;
+    Triangle t(std::move(mediator));
+    ZCHECK(t.open());
+    std::vector<Byte> frame(2 + 32 + 100, 1);
+    frame[0] = 0xE7;
+    frame[1] = 1;
+    const PublicKey c = t.c.node.public_key();
+    std::memcpy(frame.data() + 2, c.data(), 32);
+    for (int i = 0; i < 400; ++i) (void)t.a.node.send_to(t.a_to_b, frame, SendFlags::None, 250);
+    ZCHECK(ztest::wait_until([&] { return t.b.relay.stats().forwarded + t.b.relay.stats().refused >= 300; }));
+    ZCHECK(t.b.relay.stats().forwarded <= 50);
+    ZCHECK(t.b.relay.stats().refused > 0);
+}
