@@ -547,6 +547,31 @@ démarrage et rappelée par `zephyr_probe` dans la ligne `hello`.
 | `udp-loss/unreliable` avec une perte mesurée bien supérieure au taux configuré, `RcvbufErrors` qui monte dans `/proc/net/snmp` du serveur | tampon de réception UDP du serveur trop petit : Linux plafonne `SO_RCVBUF` à `net.core.rmem_max` (208 Ko par défaut), une rafale de quelques centaines de datagrammes le déborde. Le test fait une pause toutes les 16 émissions pour l'éviter ; pour un débit élevé sur le serveur, `sysctl -w net.core.rmem_max=8388608` |
 | débits très bas sur une seule machine | processus épinglé sur un cœur saturé, ou boucle réseau partagée avec un autre test |
 
+## Laboratoire de NAT (sans VPS ni deuxième machine)
+
+`tests/natlab/` monte, dans un conteneur Docker privilégié, deux réseaux domestiques derrière de vrais NAT Linux
+(iptables, conntrack) et un serveur public (`zephyr_rendezvous` avec relais et STUN), le tout dans des espaces de noms
+réseau. Les vrais binaires `zephyr_probe` et `zephyr_probe_server` y tournent. Ce n'est pas un vrai opérateur (pas de
+CGNAT réel, pas de latence ni de perte), mais le noyau fait la traduction d'adresses pour de vrai.
+
+```
+docker build -t zephyr-ci -f tests/natlab/Dockerfile tests/natlab   # une fois
+tests/natlab/run.sh cone cone punch          # NAT1 NAT2 scénario
+WAN_MTU=1280 tests/natlab/run.sh cone cone punch
+```
+
+| NAT du testeur | NAT du serveur | Résultat observé (2026-12-16) |
+| --- | --- | --- |
+| cone | cone | `udp/path direct`, `RESULT: PASS` ; la sonde dit `NAT mapping is stable across destinations` |
+| symétrique | cone | détection : `the public port changes with the destination` ; après 15 s `falling back to the relay`, `udp/path relayed`, `PASS` |
+| symétrique | symétrique | idem, relayé, `PASS` |
+| symétrique | cone, sans relais (`nopunch`) | pas de session (délai dépassé) : c'est ce que le relais corrige |
+| cone, chemin de 1 280 octets (`WAN_MTU`) | cone | `path MTU found: 1251 bytes per datagram`, `PASS` |
+
+Un piège de laboratoire : un routeur Linux qui laisse passer jusqu'à lui le premier paquet du pair garde une entrée de suivi
+qui prend le port que sa propre correspondance voulait, et change le port : la perforation échoue alors à tort. Le
+laboratoire fait comme une box (il jette ce qui arrive au routeur lui-même).
+
 ## Tests qui demandent une personne
 
 Les tests automatiques (`zephyr_tests`) couvrent la logique de chaque fonction sur loopback et avec des faux serveurs.
