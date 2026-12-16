@@ -231,6 +231,7 @@ struct PeerRelay::Impl {
                 Endpoint from;
                 if (net::recv_from(wake_rx, buffer.data(), buffer.size(), from).status != net::IoStatus::Ok) break;
             }
+            if (polled.empty()) continue;  // no tunnel yet: the node may not even be started (its port is not set)
             const Endpoint node_endpoint = loopback(node.port());
             for (const auto& route : polled) {
                 for (int n = 0; n < 256; ++n) {
