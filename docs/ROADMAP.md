@@ -22,6 +22,10 @@ Par ordre de priorité pour le cas d'usage (jeu, synchronisation d'état entre d
 
 Procédures et résultats attendus dans [TEST_REEL.md](TEST_REEL.md), section « Tests qui demandent une personne ».
 
+Déjà vérifié le 2026-12-16 dans le laboratoire de NAT (`tests/natlab/`, vrais NAT Linux en espaces de noms Docker, voir
+TEST_REEL.md) : rendez-vous, hole punching entre deux NAT « cone », détection de NAT symétrique, relais en secours, MTU
+réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opérateurs, box), mais la logique est validée.
+
 - Serveur de rendez-vous sur un VPS entre deux connexions domestiques.
 - Détection de NAT symétrique (box, puis 4G/5G en CGNAT).
 - Relais : session derrière un NAT symétrique, puis Wi-Fi vers 4G avec session relayée.
