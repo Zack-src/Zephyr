@@ -94,7 +94,7 @@ Le mode `Latency` est en grande partie fait en local (tests sur loopback, pas en
 | 3 | Tunnel relais via un pair | Fait : `PeerRelay` (`zephyr/peer_relay.hpp`, `allow_forwarding`, `accept_tunnels`, `may_forward`, débit limité par source, saut unique) |
 | 4 | Choix de route avec hystérésis (20 % et 10 ms) | Fait : `choose_route` (`routing.hpp`) |
 | 5 | Mode `Bandwidth` (arbre de relais), estimation du débit montant par pair | Reste (L, Opus) |
-| 6 | Boucle qui relie 2 à 4 : une session qui passe du chemin direct au tunnel (et retour) quand `choose` le demande, sans perdre de message fiable | Reste (M, Opus). Il faut qu'une session change de chemin : aujourd'hui le tunnel est une session de plus, pas une migration de la session directe |
+| 6 | Faire passer une session du chemin direct au tunnel et retour | Mécanisme fait : `PeerRelay::endpoint_for` + `Node::probe_path` (même session, mêmes clés, aucun message perdu, testé). Reste la boucle qui décide (`RouteMonitor::choose` puis `probe_path`) et détecte qu'un chemin direct ne répond plus (M) |
 | 7 | Tunnels sur loopback IPv6, pairs relais à travers un nœud qui n'écoute qu'en IPv6 | Reste (S) |
 
 Principes retenus :
@@ -108,7 +108,7 @@ Tests faits : tunnel de bout en bout dans les deux sens (message de 60 Ko compri
 refus par `may_forward`, refus côté C sans `accept_tunnels`, trames hostiles, fin des tunnels avec la session du relais,
 matrice RTT, hystérésis, absence de bascule en boucle, route qui disparaît, mesures périmées, rapports mensongers.
 Aussi testés : un pair relais qui altère un octet de chaque datagramme n'obtient aucune session, et la limite de débit
-par source. Reste à écrire : le retour au chemin direct avec une session qui tourne (étape 6).
+par source. Le passage d'une session qui tourne du direct au tunnel et retour est testé (50 messages fiables reçus une fois et dans l'ordre).
 
 ### Fonctionnalités restantes
 

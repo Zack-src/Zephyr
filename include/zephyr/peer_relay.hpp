@@ -91,6 +91,12 @@ public:
     // (too many tunnels).
     Result<PeerHandle> connect(PeerHandle via, const PublicKey& target, const ConnectOptions& options = {});
 
+    // The loopback address that stands for `target` through the session with `via` (made on first use). A session that
+    // already exists with `target` (a direct one, say) can move onto this path with Node::probe_path(session, endpoint):
+    // the same session, same keys, now carried through the mediator; probe_path with the direct address moves it back.
+    // The far end needs accept_tunnels (it answers the challenge that arrives from the mediator) and migration on.
+    Result<Endpoint> endpoint_for(PeerHandle via, const PublicKey& target);
+
     // Does this session of the node run through a peer, and through which one?
     bool is_tunneled(PeerHandle peer) const;
     std::optional<PeerHandle> via(PeerHandle peer) const;

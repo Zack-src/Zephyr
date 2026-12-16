@@ -279,6 +279,20 @@ Result<PeerHandle> PeerRelay::connect(PeerHandle via, const PublicKey& target, c
     return impl_->node.connect(local, through);
 }
 
+Result<Endpoint> PeerRelay::endpoint_for(PeerHandle via, const PublicKey& target) {
+    if (!impl_->running.load()) return Error::NotRunning;
+    if (target == impl_->node.public_key()) return Error::InvalidArgument;
+    if (const auto identity = impl_->node.peer_identity(via); !identity) return identity.error();
+    std::lock_guard lock(impl_->mutex);
+    auto route = impl_->find(target, via);
+    if (!route) {
+        auto made = impl_->make(target, via);
+        if (!made) return made.error();
+        route = made.value();
+    }
+    return route->local;
+}
+
 bool PeerRelay::is_tunneled(PeerHandle peer) const { return via(peer).has_value(); }
 
 std::optional<PeerHandle> PeerRelay::via(PeerHandle peer) const {

@@ -292,3 +292,51 @@ ZTEST(the_forwarding_rate_of_a_source_is_limited) {
     ZCHECK(t.b.relay.stats().forwarded <= 50);
     ZCHECK(t.b.relay.stats().refused > 0);
 }
+
+ZTEST(a_direct_session_moves_onto_a_tunnel_and_back_without_losing_a_message) {
+    Triangle t;
+    ZCHECK(t.open());
+    // A and C also have a direct session (here the path exists; in life it is the one that stops working).
+    const auto direct = t.a.node.connect(loopback(t.c.node.port()), ConnectOptions{}.udp());
+    ZCHECK(direct);
+    ZCHECK(ztest::wait_until([&] { return t.a.node.peer_identity(direct.value()).has_value(); }));
+    std::atomic<int> migrations{0};
+    t.a.node.on_peer_migrated([&](PeerHandle, const Endpoint&, const Endpoint&) { ++migrations; });
+
+    const auto path = t.a.relay.endpoint_for(t.a_to_b, t.c.node.public_key());
+    ZCHECK(path);
+    ZCHECK(!t.a.relay.is_tunneled(direct.value()));
+    const auto forwarded_before = t.b.relay.stats().forwarded;
+    ZCHECK(t.a.node.probe_path(direct.value(), path.value()));
+    ZCHECK(ztest::wait_until([&] { return migrations.load() == 1; }));
+    ZCHECK(t.a.relay.is_tunneled(direct.value()));
+    ZCHECK(t.b.relay.stats().forwarded > forwarded_before);
+
+    // Reliable messages sent while it moves, and after, all arrive once and in order.
+    PeerHandle c_to_a;
+    ZCHECK(ztest::wait_until([&] {
+        for (const PeerHandle p : t.c.node.peers()) {
+            const auto id = t.c.node.peer_identity(p);
+            if (id && id.value() == t.a.node.public_key()) c_to_a = p;
+        }
+        return c_to_a.valid();
+    }));
+    for (int i = 0; i < 50; ++i) {
+        ZCHECK(t.a.node.send_to(direct.value(), bytes_of("m" + std::to_string(i)), SendFlags::Reliable));
+    }
+    ZCHECK(ztest::wait_until([&] { return t.c.count_received() >= 50; }));
+    {
+        std::lock_guard lock(t.c.mutex);
+        for (int i = 0; i < 50; ++i) ZCHECK_EQ(t.c.received[static_cast<std::size_t>(i)].second, "m" + std::to_string(i));
+    }
+
+    // And back to the direct address.
+    const auto through = t.b.relay.stats().forwarded;
+    ZCHECK(t.a.node.probe_path(direct.value(), loopback(t.c.node.port())));
+    ZCHECK(ztest::wait_until([&] { return migrations.load() == 2; }));
+    ZCHECK(!t.a.relay.is_tunneled(direct.value()));
+    ZCHECK(t.a.node.send_to(direct.value(), bytes_of("direct again"), SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return t.c.last() == "direct again"; }));
+    std::this_thread::sleep_for(100ms);
+    ZCHECK(t.b.relay.stats().forwarded <= through + 5);  // a few datagrams still in flight at most
+}
