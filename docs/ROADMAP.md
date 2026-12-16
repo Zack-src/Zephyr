@@ -133,8 +133,7 @@ Tests à écrire :
 
 ### Outillage
 
-- **Comparaison avec les autres piles** : `zephyr_compare` n'est pas dans le dépôt (`bench/compare/` n'existe pas). Le
-  versionner ou abandonner `COMPARISON.md`. S, Haiku. (La règle `.gitignore` que la note évoquait n'existe plus.)
+- **Comparaison avec les autres piles** : `bench/compare/` (`zephyr_compare`) est maintenant dans le dépôt, avec les liaisons ENet, QUIC, TLS et WebRTC. Les résultats bruts restent hors dépôt (`bench/results/`). À relancer sur machine calme pour mettre `COMPARISON.md` à jour. S.
 - **Mesures de référence** à refaire sur machine calme avec le code actuel (voir « Critères de succès »).
 
 ## Sécurité : prochaines étapes (objectif de la bibliothèque : liberté maximale)
