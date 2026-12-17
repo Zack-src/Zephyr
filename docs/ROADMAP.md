@@ -54,15 +54,13 @@ réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opéra
 
 ### Protocole et transport
 
-- **D4, reste.** La décompression, les acquittements, le réassemblage et les retransmissions tournent encore sous
-  `mutex_`. L, Opus.
-- **Reprise de session par ticket** (I3, 0,5 RTT de données). L, Opus (sécurité).
-- **Ed25519 plus rapide** ou vérification en parallèle (I2). La vérification coûte environ 105 µs, c'est le plus gros
-  poste du handshake. M, Opus.
-- **ARM64 : AES matériel** (A3). Instructions `vaeseq`/`vmull_p64`, détection par `getauxval` ou
-  `IsProcessorFeaturePresent`, vecteurs OpenSSL. Non vérifiable ici : L, Opus.
-- **AEGIS-128L** comme suite `0x03` (A6). Changement de format, brouillon CFRG. L, Opus.
-- **VAES / AVX-512** (A7). Estimation : 130 à 160 ns pour 1,400 B. M, Sonnet.
+- **D4, reste.** Les acquittements, la détection de pertes et les retransmissions tournent encore sous `mutex_` : leur
+  état (fenêtre, morceaux, paquet ouvert) est partagé avec les threads qui envoient. Les sortir demande un verrou par
+  pair et un nouvel ordre des verrous dans `udp.cpp`. L, Opus. (Décompression et réassemblage : faits.)
+- **AES matériel ARM64** : écrit et testé sous qemu. Reste à lancer et mesurer sur une vraie machine ARM, et Windows sur
+  ARM (`IsProcessorFeaturePresent`). S.
+- **AVX-512** pour AES-GCM, au-delà du chemin VAES 256 bits (fait). Demande une machine qui l'a pour le tester. M.
+- **AEGIS-128L** : disponible en option (`enable_aegis`). À activer par défaut ou non quand le draft CFRG sera une RFC. S.
 
 ### Performance (à mesurer avant d'implémenter)
 
