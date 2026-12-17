@@ -2,6 +2,8 @@
 #include <cstring>
 
 #include "node_impl.hpp"
+#include "zephyr/core/endian.hpp"
+#include "zephyr/pipeline/compression.hpp"
 
 namespace zephyr::detail {
 
@@ -115,7 +117,9 @@ void NodeImpl::handle_frame(Peer& peer, Byte* frame, const PacketHeader& header)
     switch (header.kind) {
         case PacketKind::HandshakeInit:
         case PacketKind::HandshakeResponse:
-        case PacketKind::HandshakeFinish: {
+        case PacketKind::HandshakeFinish:
+        case PacketKind::ResumeInit:
+        case PacketKind::ResumeResponse: {
             std::lock_guard lock(mutex_);
             Scope scope(*this, loop_outbox_);
             if (header.length > kHandshakeMaxBody) return violation(peer);
@@ -132,6 +136,18 @@ void NodeImpl::handle_frame(Peer& peer, Byte* frame, const PacketHeader& header)
         owned = size <= datagram_pool_.block_size() ? datagram_pool_.acquire(size) : pool_.acquire(size);
     }
     const Opened opened = open_sealed(peer, header, frame, owned ? owned.data() : nullptr);
+    rx_inflated_ = {};
+    if (opened == Opened::Ok && header.kind == PacketKind::Data && header.flags == header_flags::kCompressed && size >= 4) {
+        // Before the lock: a thread calling send() does not wait for a large message to be inflated.
+        const Byte* body = frame + kHeaderSize;
+        const std::size_t original = load_le32(body);
+        if (original <= config_.max_message_size) {
+            owned = original <= datagram_pool_.block_size() ? datagram_pool_.acquire(original) : pool_.acquire(original);
+            const auto inflated = compression::decompress(BufferView(body + 4, size - 4), MutableBufferView(owned.data(), original));
+            const bool ok = inflated && inflated.value() == original;
+            rx_inflated_ = {ok ? Inflated::State::Ok : Inflated::State::Failed, original};
+        }
+    }
     std::lock_guard lock(mutex_);
     Scope scope(*this, loop_outbox_);
     on_opened(peer, header, opened, owned ? owned.data() : frame + kHeaderSize, owned ? &owned : nullptr);
@@ -162,7 +178,7 @@ void NodeImpl::complete_tx(Peer& peer, TxTicket& ticket) {
 }
 
 void NodeImpl::request_flush(Peer& peer) {
-    if (outbox_ != nullptr) outbox_->flushes.push_back(peer.shared_from_this());
+    if (Context* c = context()) c->outbox->flushes.push_back(peer.shared_from_this());
 }
 
 void NodeImpl::consume_tx(Peer& peer, std::size_t bytes) {
@@ -267,8 +283,8 @@ void NodeImpl::finish_tcp(TcpSend& job, const MessageSource& source, SendFlags f
         request_flush(peer);
     } else if (has_flag(flags, SendFlags::Deferred)) {
         if (!on_loop_thread()) wake();
-    } else if (job.idle && now_ - peer.last_direct_flush >= kDirectFlushSpacing) {
-        peer.last_direct_flush = now_;
+    } else if (job.idle && now() - peer.last_direct_flush >= kDirectFlushSpacing) {
+        peer.last_direct_flush = now();
         request_flush(peer);
     } else if (!on_loop_thread()) {
         wake();

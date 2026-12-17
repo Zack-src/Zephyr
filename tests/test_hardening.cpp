@@ -484,3 +484,156 @@ ZTEST(aes_gcm_small_message_path_matches_reference_vectors_at_every_boundary) {
         }
     }
 }
+
+// Reassembly and decompression run outside the node lock (D4): a session ended by another thread while messages are
+// coming in must still see Disconnected last, and every message delivered before it whole.
+ZTEST(no_message_is_delivered_after_the_end_of_its_session_and_all_arrive_whole) {
+    constexpr int kRounds = 12;
+    for (int round = 0; round < kRounds; ++round) {
+        NodeConfig config;
+        config.bind_address = "127.0.0.1";
+        std::atomic<bool> ended{false};
+        std::atomic<bool> connected{false};
+        std::atomic<std::uint64_t> server_peer{0};
+        std::atomic<int> received{0};
+        std::atomic<int> after_end{0};
+        std::atomic<int> damaged{0};
+        Node server(config);
+        server.on_peer_connected([&](PeerHandle peer) { server_peer = peer.id.value; });
+        server.on_peer_disconnected([&](PeerHandle, Error) { ended = true; });
+        server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+            if (ended) ++after_end;
+            bool whole = data.size() == 20000;
+            for (std::size_t i = 0; whole && i < data.size(); ++i) whole = data[i] == static_cast<Byte>(i / 512);
+            if (!whole) ++damaged;
+            ++received;
+        });
+        ZCHECK(server.start());
+        Node client(config);
+        client.on_peer_connected([&](PeerHandle) { connected = true; });
+        ZCHECK(client.start());
+
+        Endpoint to;
+        to.address = {127, 0, 0, 1};
+        to.port = server.port();
+        ConnectOptions options;
+        options.transport = Transport::Udp;
+        const auto peer = client.connect(to, options);
+        ZCHECK(peer);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while ((!connected || server_peer == 0) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ZCHECK(connected && server_peer != 0);
+
+        std::vector<Byte> message(20000);
+        for (std::size_t i = 0; i < message.size(); ++i) message[i] = static_cast<Byte>(i / 512);
+        std::atomic<bool> stop{false};
+        std::thread sender([&] {
+            unsigned n = 0;
+            while (!stop) {
+                const auto flags = SendFlags::Reliable | ((n++ & 1U) != 0 ? SendFlags::Compress : SendFlags::None);
+                if (!client.send_to(peer.value(), message, flags)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        while (received < 5 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        server.disconnect(PeerHandle{PeerId{server_peer.load()}});
+        while (!ended && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        stop = true;
+        sender.join();
+        client.stop();
+        server.stop();
+        ZCHECK(ended.load());
+        ZCHECK(received.load() >= 5);
+        ZCHECK_EQ(after_end.load(), 0);
+        ZCHECK_EQ(damaged.load(), 0);
+    }
+}
+
+// The sending state of each UDP session has a lock of its own (D4). Senders, acks and retransmissions of several
+// sessions run at once, against everything that still goes through the node lock: statistics, fresh keys, clock
+// exchanges, Deferred flushes and sessions ending under the senders. Meant above all to run under ThreadSanitizer.
+ZTEST(sessions_send_in_parallel_while_others_are_rekeyed_measured_and_closed) {
+    constexpr std::size_t kPeers = 4;
+    NodeConfig config;
+    config.bind_address = "127.0.0.1";
+    std::atomic<int> received{0};
+    std::atomic<int> connected{0};
+    Node client(config);
+    client.on_peer_connected([&](PeerHandle) { ++connected; });
+    ZCHECK(client.start());
+    NodeConfig lossy = config;
+    lossy.udp_loss_simulation = 0.02;  // lost acks: loss timers and probes run too
+    std::vector<std::unique_ptr<Node>> servers;
+    std::vector<PeerHandle> handles;
+    for (std::size_t i = 0; i < kPeers; ++i) {
+        servers.push_back(std::make_unique<Node>(lossy));
+        servers.back()->on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++received; });
+        ZCHECK(servers.back()->start());
+        Endpoint to;
+        to.address = {127, 0, 0, 1};
+        to.port = servers.back()->port();
+        ConnectOptions options;
+        options.transport = Transport::Udp;
+        const auto peer = client.connect(to, options);
+        ZCHECK(peer);
+        handles.push_back(peer.value());
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (connected < static_cast<int>(kPeers) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ZCHECK_EQ(connected.load(), static_cast<int>(kPeers));
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < kPeers; ++i) {
+        threads.emplace_back([&, i] {
+            const std::vector<Byte> message(700, static_cast<Byte>(i));
+            unsigned n = 0;
+            while (!stop) {
+                SendFlags flags = SendFlags::Reliable;
+                ++n;
+                if (n % 5 == 0) flags = flags | SendFlags::Queued;
+                if (n % 7 == 0) flags = flags | SendFlags::Deferred;
+                if (n % 11 == 0) flags = SendFlags::None;
+                if (!client.send_to(handles[i], message, flags) || n % 16 == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        unsigned n = 0;
+        while (!stop) {
+            const PeerHandle peer = handles[n++ % kPeers];
+            (void)client.peer_stats(peer);
+            (void)client.sync_clock(peer);
+            if (n % 8 == 0) (void)client.rekey(peer);
+            client.flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+    });
+
+    const auto wait_for_messages = [&](int count) {
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (received < count && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return received >= count;
+    };
+    ZCHECK(wait_for_messages(500));
+    client.disconnect(handles[0]);  // while its sender keeps going
+    ZCHECK(wait_for_messages(received + 300));
+    servers[1]->stop();  // a session ended by the other side
+    ZCHECK(wait_for_messages(received + 300));
+    client.stop();  // under the senders that are left
+    stop = true;
+    for (auto& thread : threads) thread.join();
+    for (auto& server : servers) server->stop();
+}

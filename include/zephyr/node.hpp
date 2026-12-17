@@ -73,7 +73,17 @@ struct NodeConfig {
     // Offer AES-256-GCM when the CPU has hardware AES (peers pick the strongest suite both support); false forces
     // ChaCha20-Poly1305.
     bool enable_aes_gcm = true;
+    // Offer and accept AEGIS-128L, ahead of the other suites, when the CPU has hardware AES. Both ends must set it.
+    // Off by default: the cipher is still a CFRG draft.
+    bool enable_aegis = false;
     SecurityLevel security_level = SecurityLevel::Standard;
+    // Session tickets. A node that accepts a connection hands the other end a ticket, and a later connection to the same
+    // address presents it: one round trip instead of two, and no signatures. Both ends must turn it on. A ticket is good
+    // once, for ticket_lifetime, and only until the accepting node restarts; a refused one falls back to the full
+    // handshake. The new session has fresh keys (ECDHE) and the peer's trust is checked again. Not used with a
+    // pre-shared key, a protection other than Encrypted, hole punching or connect_candidates.
+    bool session_resumption = false;
+    std::chrono::milliseconds ticket_lifetime{std::chrono::hours(1)};
     // Protection other than full encryption (see Protection). A node accepts an incoming session without encryption
     // only when it allows it here, and can ask for one in ConnectOptions::protection only when it allows it too. A peer
     // that insists on a protection this node does not allow is refused (Error::HandshakeFailed), never talked down.
@@ -227,6 +237,7 @@ struct NodeStats {
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
     std::uint64_t key_exchanges = 0;          // fresh key exchanges completed (the sending keys switched)
     std::uint64_t key_exchange_failures = 0;  // fresh key exchanges that failed or timed out
+    std::uint64_t sessions_resumed = 0;  // sessions established from a ticket (NodeConfig::session_resumption), either side
     std::uint64_t migrations = 0;        // sessions that moved to a new address (connection migration), once validated
     std::uint64_t mtu_probes = 0;        // path MTU probes sent
     std::uint64_t path_challenges = 0;   // challenges sent to a new address

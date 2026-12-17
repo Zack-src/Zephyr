@@ -97,7 +97,7 @@ Le serveur affiche au démarrage son port, sa clé publique et la version du pro
 zephyr_probe_server 0.2.0
 listening on 0.0.0.0:9000 (TCP and UDP)
 identity 3f0c...b7a1
-protocol 6, Ctrl-C to stop
+protocol 8, Ctrl-C to stop
 ```
 
 Il tourne jusqu'à `Ctrl-C` (`SIGINT`/`SIGTERM`), accepte plusieurs clients successifs ou simultanés, et journalise

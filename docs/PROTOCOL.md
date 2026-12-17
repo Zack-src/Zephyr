@@ -23,12 +23,36 @@ after 1.5 round trips.
 CPU cost per step (i7-11390H, one core, release, `zephyr_bench --filter micro`): 581 µs for both sides together. A
 signature costs about 35 µs, a verification about 105 µs. Verification is the largest single cost.
 
+The ephemeral public keys are computed with the constant-time fixed-base multiplication (same bytes as the Montgomery
+ladder, half the time), and the initiator checks the responder's signature on a second core while it derives the keys
+and signs. On an i9-13900K (MSVC, release) this took both sides together from about 400 µs to about 300 µs.
+
+### Session resumption
+
+Off by default (`NodeConfig::session_resumption`, both ends). The initiator sets bit `0x40` of its offer; a responder
+that sees it sends a `Ticket` packet (128 B, sealed) once the session is established. An older peer ignores the bit and
+so is never sent a packet kind it does not know.
+
+- A ticket is the resumption secret, the initiator's identity and an expiry, sealed with XChaCha20-Poly1305 under a key
+  drawn when the node is created. The responder keeps nothing per ticket until one is used.
+- The next connection to the same address sends `ResumeInit` (ephemeral key, offer, key policy, ticket, 16-byte MAC under
+  the secret) and gets `ResumeResponse` (ephemeral key, suite, 16-byte confirmation). Keys come from the secret, a fresh
+  X25519 shared point and both messages. No signatures.
+- The initiator is established after one round trip (the full handshake takes two). The responder is established by the
+  initiator's first packet that opens. There is no 0-RTT data: a replayed `ResumeInit` delivers nothing.
+- A ticket is used once on each side. `is_trusted` / `on_authenticate` run again. An unknown, expired or spent ticket is
+  answered by a one-byte refusal and the initiator goes on with the full handshake on the same attempt.
+- Not used with a pre-shared key, a protection other than `Encrypted`, hole punching or `connect_candidates`.
+
 ## 2. Cipher suites
 
 | Id | Suite | Use |
 |---|---|---|
-| `0x01` | ChaCha20-Poly1305 | Always available. The fallback, and the only suite on ARM64 today. |
-| `0x02` | AES-256-GCM | Offered only when the CPU has AES-NI and PCLMULQDQ (checked at run time with CPUID). |
+| `0x01` | ChaCha20-Poly1305 | Always available. The fallback. |
+| `0x02` | AES-256-GCM | Offered only when the CPU has AES-NI and PCLMULQDQ (CPUID), or the ARMv8 AES and PMULL instructions (Linux: `getauxval`; Windows: `IsProcessorFeaturePresent`; Apple: always). Checked at run time. |
+| `0x05` | AEGIS-128L | draft-irtf-cfrg-aegis-aead-18, 128-bit tag, key = first 16 bytes of the session key, nonce = 8 zero bytes then the sequence. Same hardware as AES-GCM. Offered and accepted only with `NodeConfig::enable_aegis`; preferred when both ends set it. |
+
+(`0x03` and `0x04` are the two levels without encryption, see section 6.)
 
 AES-GCM is an own implementation (`src/crypto/aes_gcm.cpp`), not a vendored library. The functions carry
 `__attribute__((target(...)))`; there is no global `-maes`. There is no software AES fallback: without hardware AES,
@@ -41,8 +65,19 @@ associated data.
 Measured on loopback (single runs, read the order of magnitude): seal 32 B, 67 ns with AES-GCM, 536 ns with
 ChaCha20; seal 1,400 B, 503 ns against 3,944 ns.
 
-Not done: VAES / AVX-512 path, AEGIS-128L (suite `0x03`, needs a 128-bit nonce, still a CFRG draft), ARM64 Crypto
-Extensions.
+With VAES and VPCLMULQDQ (checked at run time), messages of 256 bytes or more go through a 256-bit path that handles
+eight blocks per iteration; the output is identical. On an i9-13900K: 16 KiB about 2x faster, 1,400 B about 30 % faster.
+A 512-bit path is compiled in with `-DZEPHYR_AVX512=ON` (CMake, off by default) and used where the CPU has AVX-512F,
+AVX-512BW, VAES and VPCLMULQDQ. Its output was checked under Intel SDE (Ice Lake server, Sapphire Rapids); it has not
+been timed on hardware, which is why it is opt-in.
+
+The ARMv8 path is the same code with the intrinsics mapped to NEON (`src/crypto/aes_gcm_neon.hpp`), for Linux, macOS and
+Windows (MSVC). The Linux build passes the test vectors under qemu, and the machine code MSVC produces for ARM64, run
+under qemu, gives the same bytes as AES-NI for AES-GCM and AEGIS over 1,412 cases. Neither has been run or timed on ARM
+hardware.
+
+AEGIS-128L seals faster than AES-GCM (about 25 % on the same machine) and opens slower: nothing may be written before
+the tag is checked, which costs a copy up to 4 KiB and a second pass above.
 
 ## 3. Packets and frames
 
@@ -305,16 +340,26 @@ See [LANES_AND_CLOCK.md](LANES_AND_CLOCK.md).
 
 ## 11. Concurrency model
 
-- `mutex_` (recursive) guards protocol state only. Code holding it stages its I/O into an outbox; the sealing and the
-  syscalls run after the lock is released.
+- `mutex_` (recursive) guards the peer tables and the control state of the sessions: handshake, key exchanges,
+  migration, MTU search, clock, and all of a TCP session.
+- Each UDP session has a `send_mutex` for its sending state: congestion window, pieces in flight, the packet being
+  written, sending keys. `send_to` on a UDP peer, the processing of its acks, loss detection and retransmission take
+  that lock and not `mutex_`, so sessions do not wait for each other. Control code that touches this state takes
+  `mutex_` first, then `send_mutex`.
+- Code holding either stages its I/O into the outbox of its thread; the sealing and the syscalls run after the locks are
+  released.
 - `io_mutex_` (shared) is held by threads using the UDP socket, and exclusively by `shutdown()`.
 - `peers_mutex_` (shared mutex) guards the peer tables: read with a shared lock for lookups, written under both `mutex_`
   and the exclusive lock.
 - `drain_mutex_` serializes the send queue (`SendFlags::Queued`) so one thread at a time processes it, which keeps order.
 - `wake_mutex_` serializes `wake()` and `drain_wake()`. Without it a wake-up can be lost and the loop sleeps until its
   timeout.
-- Lock order: `drain_mutex_` → `io_mutex_` → `mutex_` → `peers_mutex_`, pools, events, wake.
-- The network thread owns the receive state and is the only thread that reaps peers.
+- Lock order: `drain_mutex_` → `io_mutex_` → `mutex_` → `send_mutex` → leaves (`peers_mutex_`, pools, events, wake,
+  deferred list, wake deadline). A thread holding a `send_mutex` never takes `mutex_`, and takes a second `send_mutex`
+  only if it already holds `mutex_`.
+- The network thread owns the receive state and is the only thread that reaps peers. It reassembles and decompresses
+  UDP messages under no lock. A message of a peer that another thread closed meanwhile is dropped under `events_mutex_`,
+  so `Disconnected` stays the last event of a session.
 - Statistics are atomic counters: each counter is exact, but a snapshot is not consistent across counters.
 
 ## 12. Wake-up and timers

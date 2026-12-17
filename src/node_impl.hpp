@@ -255,6 +255,7 @@ struct Reliability {
     // Send index of the newest acknowledged packet.
     std::uint64_t largest_acked = 0;
     bool any_acked = false;
+    bool expired = false;  // probe(): a piece stayed unacknowledged past the idle timeout; the loop closes the session
     bool has_rtt = false;
     Clock::duration srtt{};
     Clock::duration rttvar{};
@@ -421,6 +422,12 @@ struct Peer : std::enable_shared_from_this<Peer> {
 
     std::optional<Handshake> handshake;
     std::vector<Byte> handshake_packet;
+    // Session resumption: the exchange under way (or just finished, for a repeated message), whether a ticket is owed
+    // to the peer, and the secret a ticket of this session stands for.
+    std::unique_ptr<Resumption> resumption;
+    bool resumed = false;
+    bool wants_ticket = false;
+    Handshake::Secret resumption_secret{};
     SendKeys tx;
     // Receiving side, one set of keys per key generation (a fresh key exchange starts a new one at a sequence number).
     // rx_sets[rx_index] is the one in use. During an exchange the other holds the next keys (alt == Next: sequences from
@@ -485,7 +492,13 @@ struct Peer : std::enable_shared_from_this<Peer> {
 
     ClockEstimator clock;
     Clock::time_point next_clock_sync{};
+
+    // UDP: guards the sending state of the session (see the locking model): Reliability except its reassembly, stage,
+    // tx, last_tx, epoch_started, unreliable.next_message, the compression counters, send_override, and writes of remote.
+    mutable std::recursive_mutex send_mutex;
 };
+
+using SendLock = std::unique_lock<std::recursive_mutex>;
 
 struct StunPending {
     std::array<Byte, 12> transaction{};
@@ -540,6 +553,7 @@ std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> key_exchanges{0};
     std::atomic<std::uint64_t> key_exchange_failures{0};
     std::atomic<std::uint64_t> nat_keepalives{0};
+    std::atomic<std::uint64_t> sessions_resumed{0};
     std::atomic<std::uint64_t> migrations{0};
     std::atomic<std::uint64_t> mtu_probes{0};
     std::atomic<std::uint64_t> path_challenges{0};
@@ -591,15 +605,24 @@ private:
     std::size_t size_ = 0;
 };
 
-// Locking model. mutex_ guards the protocol state: the peer tables and every Peer field except the receive state,
-// which only the loop thread touches. A thread holding mutex_ never seals, opens or calls the socket API for data:
-// it stages that work into its Outbox (Scope installs it) and runs it with execute() once the lock is released.
-// UDP packets are written in each peer's Staging under mutex_; the end of the Scope closes the peers it touched
-// (staged_) into the Outbox, and Deferred stagings (deferred_peers_) wait for the loop or flush(). io_mutex_ is held shared by other threads while they write to udp_, and exclusively by shutdown() before it
-// closes the socket. peers_ changes only under both mutex_ and peers_mutex_ (exclusive), so a thread that only needs
-// to look a peer up (its phase, which is atomic, its endpoint, which never changes, or its identity once the phase
-// reads Established) takes peers_mutex_ shared instead of mutex_ (read_peer). Statistics are atomic counters.
-// Lock order: drain_mutex_, then io_mutex_, then mutex_, then peers_mutex_ and the pool, event and wake mutexes.
+// Locking model.
+//  - mutex_ guards the peer tables and the control state of every peer: handshake, key exchanges, migration, MTU search,
+//    clock, and all of a TCP session.
+//  - Peer::send_mutex guards the sending state of one UDP session. send() to a UDP peer, the processing of the acks it
+//    sends us, loss detection and retransmission take it and never mutex_, so they run in parallel between peers and
+//    with everything mutex_ does for other peers. Control code that touches that state takes mutex_, then send_mutex.
+//  - Lock order: drain_mutex_, io_mutex_, mutex_, send_mutex, then the leaves (peers_mutex_, deferred_mutex_,
+//    wake_deadline_mutex_, lane_mutex_, loss_mutex_, the pool, event and wake mutexes). A thread holding a send_mutex
+//    never takes mutex_, and takes a second send_mutex only if it already holds mutex_.
+//  - The receive state (keys, replay windows, reassembly of messages: Reliability::channels and Unreliable's receiving
+//    fields) belongs to the loop thread and needs no lock. Received messages are decompressed without any.
+// A thread holding mutex_ or a send_mutex never seals, opens or calls the socket API for data: it stages that work into
+// the Outbox of its Scope and runs it with execute() once the locks are released. UDP packets are written in the peer's
+// Staging; the end of the Scope closes the peers it touched into the Outbox, and Deferred stagings (deferred_peers_)
+// wait for the loop or flush(). io_mutex_ is held shared by other threads while they write to udp_, and exclusively by
+// shutdown() before it closes the socket. peers_ changes only under both mutex_ and peers_mutex_ (exclusive), so a
+// thread that only needs to look a peer up (its phase, which is atomic, or its identity once the phase reads
+// Established) takes peers_mutex_ shared instead of mutex_ (read_peer). Statistics are atomic counters.
 class NodeImpl {
 public:
     explicit NodeImpl(NodeConfig config);
@@ -628,6 +651,8 @@ public:
     bool peer_queue_blocked(PeerId peer) const;
     // Sends a group of queued entries; consecutive UDP entries share one lock scope, so their messages share packets.
     void send_queued(std::vector<QueuedSend>& group);
+    Result<void> send_now_udp(const std::shared_ptr<Peer>& peer, std::span<const BufferView> parts, SendFlags flags,
+                              std::uint8_t channel);
     void finish_queued(QueuedSend& item, const Result<void>& result);
     void report_queued_failure(PeerId peer, Error error);
     std::size_t broadcast(std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
@@ -665,18 +690,47 @@ Result<void> rekey(PeerHandle handle);
     NodeStats stats() const;
 
 private:
-    // Installs an outbox and refreshes now_ for code running under mutex_. Leaving the scope closes the packets
-    // staged during it (flush_staged) into that outbox; Deferred ones stay open.
+    // What the calling thread is in the middle of: where its packets go, the time it works at, the peers it staged
+    // packets for. One per Scope, found through current_.
+    struct Context {
+        const NodeImpl* owner = nullptr;
+        Outbox* outbox = nullptr;
+        Clock::time_point now{};
+        std::vector<Peer*> staged;
+        bool deferring = false;  // set while send_udp stages a Deferred message
+        Context* previous = nullptr;
+    };
+    static thread_local Context* current_;
+    Context* context() const noexcept {
+        for (Context* c = current_; c != nullptr; c = c->previous) {
+            if (c->owner == this) return c;
+        }
+        return nullptr;
+    }
+    Clock::time_point now() const noexcept {
+        const Context* c = context();
+        return c != nullptr ? c->now : Clock::now();
+    }
+    bool deferring() const noexcept {
+        const Context* c = context();
+        return c != nullptr && c->deferring;
+    }
+    void set_deferring(bool value) noexcept {
+        if (Context* c = context()) c->deferring = value;
+    }
+
+    // Installs a Context for code that holds mutex_ or a peer's send_mutex. Leaving the scope closes the packets staged
+    // during it (flush_staged) into the outbox; Deferred ones stay open.
     class Scope {
     public:
-        Scope(NodeImpl& node, Outbox& box) noexcept;
+        Scope(NodeImpl& node, Outbox& box);
         ~Scope();
         Scope(const Scope&) = delete;
         Scope& operator=(const Scope&) = delete;
 
     private:
         NodeImpl& node_;
-        Outbox* previous_;
+        Context context_;
     };
 
     struct TcpSend {
@@ -727,6 +781,13 @@ private:
 
     void update_callbacks(const std::function<void(Callbacks&)>& change);
     void emit(Event&& event);
+    // A message of an established peer, from the loop thread without mutex_: dropped if the peer is closing.
+    void emit_message(const Peer& peer, Event&& event);
+    // A compressed TCP message, inflated by handle_frame before it takes mutex_, for the deliver that follows.
+    struct Inflated {
+        enum class State : std::uint8_t { None, Ok, Failed } state = State::None;
+        std::size_t size = 0;
+    } rx_inflated_;
     void dispatch_events();
     static void invoke(Event& event, const Callbacks& callbacks);
 
@@ -739,6 +800,11 @@ private:
         return read(static_cast<const Peer*>(find_peer(id)));
     }
     Peer* find_udp_peer(const Endpoint& endpoint) const;
+    std::shared_ptr<Peer> share_peer(PeerId id) const {
+        std::shared_lock lock(peers_mutex_);
+        const auto it = peers_.find(id);
+        return it == peers_.end() ? nullptr : it->second;
+    }
     std::size_t pending_handshakes() const;
     void close_peer(Peer& peer, Error reason);
     void reap();
@@ -757,6 +823,20 @@ private:
     void account(OutBatch& batch);
 
     void start_handshake(Peer& peer);
+    // Session resumption (NodeConfig::session_resumption), all under mutex_.
+    bool start_resumption(Peer& peer);
+    void on_resume_init(Peer& peer, BufferView body);
+    void on_resume_response(Peer& peer, BufferView body);
+    void install_resumed_keys(Peer& peer);
+    void issue_ticket(Peer& peer);
+    void on_ticket(Peer& peer, const Byte* body, std::size_t size);
+    struct HeldTicket {
+        TicketKeeper::Ticket ticket{};
+        Handshake::Secret secret{};
+        PublicKey responder{};
+    };
+    std::map<std::pair<Endpoint, Transport>, HeldTicket> held_tickets_;
+    TicketKeeper ticket_keeper_;
     // Fresh key exchange inside a session (see Rekey). The initiator starts it; the responder asks.
     bool start_fresh_keys(Peer& peer);
     void retire_old_keys(Peer& peer);
@@ -780,6 +860,18 @@ private:
     void on_opened(Peer& peer, const PacketHeader& header, Opened opened, Byte* body, PooledBuffer* owned);
     void on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size, PooledBuffer* owned);
     void on_packet(Peer& peer, const PacketHeader& header, const Byte* body, std::size_t size);
+    // The message frames of the packet on_packet just read. Loop thread, without mutex_.
+    void deliver_pending();
+    // Loss timers, probes and delayed acks of every UDP session. Loop thread, without mutex_.
+    void run_reliability_timers();
+    std::vector<std::shared_ptr<Peer>> timer_peers_;
+    // Set by on_packet (under mutex_) when rx_messages_ waits for deliver_pending.
+    struct PendingMessages {
+        Peer* peer = nullptr;
+        std::uint64_t sequence = 0;
+        bool eliciting = false;
+        bool expected = false;
+    } rx_pending_;
     void on_message(Peer& peer, const frames::Message& message, std::uint64_t sequence, bool& duplicate);
     void on_ack(Peer& peer, const frames::Ack& ack);
     void violation(Peer& peer);
@@ -898,29 +990,28 @@ private:
     // Linux: a timerfd in the loop's poll set, armed by senders whose new deadline is earlier than loop_wake_at_, the
     // time the loop planned to wake up (both under mutex_). Elsewhere such a sender wakes the loop instead.
     net::Socket timer_socket_;
+    std::mutex wake_deadline_mutex_;  // loop_wake_at_ and the arming of timer_socket_
     Clock::time_point loop_wake_at_{};
     net::SegmentedSender segmented_;
-    std::uint64_t io_generation_ = 0;
+    std::atomic<std::uint64_t> io_generation_{0};
 
     mutable std::shared_mutex peers_mutex_;
     std::unordered_map<PeerId, std::shared_ptr<Peer>> peers_;
     std::map<Endpoint, PeerId> udp_peers_;
     std::vector<PeerId> dead_;
     std::vector<PeerId> id_scratch_;
+    std::mutex loss_mutex_;
     std::mt19937 loss_rng_;
     std::uint64_t next_peer_id_ = 1;
     std::uint32_t next_group_ = 1;
 
-    Outbox* outbox_ = nullptr;
-    Clock::time_point now_{};
     Outbox loop_outbox_;
 
     std::array<Byte, 2048> udp_rx_{};
     std::array<Byte, 2048> udp_tx_{};
-    // Peers whose staged packets go out when the current lock scope ends, and peers holding Deferred packets.
-    std::vector<Peer*> staged_;
+    // Peers holding Deferred packets.
+    mutable std::mutex deferred_mutex_;
     std::vector<PeerId> deferred_peers_;
-    bool deferring_ = false;  // set while send_udp stages a Deferred message
     // Set by the loop thread while it processes a receive batch: acks due during it are sent once at its end.
     bool rx_batch_ = false;
     std::vector<PeerId> ack_now_;
@@ -946,7 +1037,8 @@ private:
     std::atomic<double> refusal_{0.0};                  // simulated socket refusals (Node::set_send_refusal_simulation)
     std::atomic<std::int64_t> last_refusal_report_ns_{0};
 
-    LaneScheduler::Table lane_table_{};  // under mutex_
+    mutable std::shared_mutex lane_mutex_;
+    LaneScheduler::Table lane_table_{};  // under lane_mutex_
     AtomicStats stats_;
     bool udp_single_ = false;
     std::atomic<bool> events_pending_{false};

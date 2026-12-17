@@ -40,8 +40,6 @@ réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opéra
 
 ### Rendez-vous et relais
 
-- Simuler des NAT avec des namespaces (les tests actuels utilisent de faux NAT en mémoire). M, Sonnet. Seulement si le
-  réseau de la machine le permet.
 - Relais : le client du relais tourne dans son propre thread, joint par loopback, ce qui ajoute deux sauts UDP par sens
   (≈ 60 µs par aller-retour, voir PROTOCOL section 9). Le passer dans le thread réseau du nœud. Seulement si ce coût
   compte face au détour réel par le relais. M, Sonnet.
@@ -56,15 +54,11 @@ réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opéra
 
 ### Protocole et transport
 
-- **D4, reste.** La décompression, les acquittements, le réassemblage et les retransmissions tournent encore sous
-  `mutex_`. L, Opus.
-- **Reprise de session par ticket** (I3, 0,5 RTT de données). L, Opus (sécurité).
-- **Ed25519 plus rapide** ou vérification en parallèle (I2). La vérification coûte environ 105 µs, c'est le plus gros
-  poste du handshake. M, Opus.
-- **ARM64 : AES matériel** (A3). Instructions `vaeseq`/`vmull_p64`, détection par `getauxval` ou
-  `IsProcessorFeaturePresent`, vecteurs OpenSSL. Non vérifiable ici : L, Opus.
-- **AEGIS-128L** comme suite `0x03` (A6). Changement de format, brouillon CFRG. L, Opus.
-- **VAES / AVX-512** (A7). Estimation : 130 à 160 ns pour 1,400 B. M, Sonnet.
+- **AES matériel ARM64** (Linux, macOS, Windows) : écrit et vérifié sous qemu. Reste à lancer la suite et à mesurer sur
+  une vraie machine ARM. S.
+- **AVX-512** pour AES-GCM : écrit (`-DZEPHYR_AVX512=ON`), vérifié sous Intel SDE. Reste à le chronométrer sur un CPU qui
+  l'a, puis décider de l'activer par défaut. S.
+- **AEGIS-128L** : disponible en option (`enable_aegis`). À activer par défaut ou non quand le draft CFRG sera une RFC. S.
 
 ### Performance (à mesurer avant d'implémenter)
 

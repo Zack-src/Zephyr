@@ -8,7 +8,7 @@
 namespace zephyr::detail {
 
 std::uint8_t NodeImpl::accepted_suites() const noexcept {
-    std::uint8_t mask = supported_suites(config_.enable_aes_gcm);
+    std::uint8_t mask = supported_suites(config_.enable_aes_gcm, config_.enable_aegis);
     if (config_.security_level == SecurityLevel::Strict) return mask;
     if (config_.allow_authenticated_only) mask |= suite_bit(CipherSuite::AuthOnly);
     if (config_.allow_unprotected) mask |= suite_bit(CipherSuite::None);
@@ -25,10 +25,133 @@ bool NodeImpl::protection_allowed(Protection protection) const noexcept {
 }
 
 void NodeImpl::start_handshake(Peer& peer) {
-    peer.handshake.emplace(Handshake::Role::Initiator, identity_, suites_for(peer.protection, config_.enable_aes_gcm),
-                           peer.psk ? &*peer.psk : node_psk(), peer.key_policy);
+    peer.resumption.reset();
+    if (start_resumption(peer)) return;
+    const std::array<Byte, 32>* psk = peer.psk ? &*peer.psk : node_psk();
+    std::uint8_t offer = suites_for(peer.protection, config_.enable_aes_gcm, config_.enable_aegis);
+    if (config_.session_resumption && peer.protection == Protection::Encrypted && psk == nullptr) {
+        offer |= Handshake::kTicketFlag;
+    }
+    peer.handshake.emplace(Handshake::Role::Initiator, identity_, offer, psk, peer.key_policy);
     const auto init = peer.handshake->init();
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
+}
+
+bool NodeImpl::start_resumption(Peer& peer) {
+    if (!config_.session_resumption || peer.protection != Protection::Encrypted || peer.psk || node_psk() != nullptr ||
+        peer.punch || peer.group != 0) {
+        return false;
+    }
+    const auto found = held_tickets_.find({peer.remote, peer.transport});
+    if (found == held_tickets_.end()) return false;
+    const HeldTicket held = found->second;
+    held_tickets_.erase(found);  // good once, whatever comes of it
+    if (!is_trusted(peer, held.responder)) return false;
+    peer.identity = held.responder;
+    peer.handshake.reset();
+    peer.resumption = std::make_unique<Resumption>(held.secret, held.ticket,
+                                                   supported_suites(config_.enable_aes_gcm, config_.enable_aegis),
+                                                   peer.key_policy);
+    const auto& init = peer.resumption->init();
+    send_plain(peer, PacketKind::ResumeInit, init.data(), init.size());
+    return true;
+}
+
+void NodeImpl::install_resumed_keys(Peer& peer) {
+    const Resumption& resumption = *peer.resumption;
+    peer.tx.init(resumption.keys().send, resumption.suite(), resumption.key_policy());
+    peer.rx().keys.init(resumption.keys().receive, resumption.suite(), resumption.key_policy());
+    peer.resumption_secret = resumption.next_secret();
+    peer.keys_ready = true;
+    peer.resumed = true;
+    peer.epoch_started = peer.fresh.started = Clock::now();
+}
+
+void NodeImpl::on_resume_init(Peer& peer, BufferView body) {
+    if (peer.initiator || body.size() != Resumption::kInitSize) return violation(peer);
+    if (peer.phase != Peer::Phase::Handshaking) return violation(peer);
+    if (peer.resumption) {
+        // Our answer was lost: the same one again. Anything else on this attempt is not the initiator we answered.
+        if (std::memcmp(body.data(), peer.resumption->init().data(), body.size()) == 0 &&
+            peer.transport == Transport::Udp && !peer.handshake_packet.empty()) {
+            transmit_datagram(peer, peer.handshake_packet.data(), peer.handshake_packet.size());
+            ++peer.handshake_retransmits;
+        } else {
+            violation(peer);
+        }
+        return;
+    }
+    if (!peer.handshake || peer.handshake->has_remote_ephemeral()) return violation(peer);
+
+    const auto refuse = [&] {
+        const Byte refused = 0;
+        send_plain(peer, PacketKind::ResumeResponse, &refused, 1);
+        // Nothing to repeat: the initiator goes on with a full handshake, on this same peer.
+        peer.handshake_packet.clear();
+    };
+    if (!config_.session_resumption || node_psk() != nullptr) return refuse();
+    const auto now = Clock::now();
+    const auto contents = ticket_keeper_.read(Resumption::ticket_of(body.data()), now);
+    if (!contents) return refuse();
+    auto resumption = std::make_unique<Resumption>(contents->secret);
+    if (!resumption->authentic(body) || !ticket_keeper_.spend(*contents, now)) return refuse();
+    const auto response = resumption->respond(body, accepted_suites());
+    if (!response) return refuse();
+    if (peer.transport == Transport::Udp && resumption->key_policy().shift &&
+        *resumption->key_policy().shift < kMinRekeyShift) {
+        return close_peer(peer, Error::HandshakeFailed);
+    }
+    if (!is_trusted(peer, contents->initiator)) return close_peer(peer, Error::UntrustedPeer);
+    peer.identity = contents->initiator;
+    peer.resumption = std::move(resumption);
+    peer.handshake.reset();
+    peer.wants_ticket = true;
+    install_resumed_keys(peer);
+    // Established by the initiator's first packet that opens (on_opened): the init alone could be a replay.
+    send_plain(peer, PacketKind::ResumeResponse, response->data(), response->size());
+}
+
+void NodeImpl::on_resume_response(Peer& peer, BufferView body) {
+    if (!peer.initiator) return violation(peer);
+    if (!peer.resumption) {
+        if (peer.transport == Transport::Tcp) violation(peer);  // UDP: a late copy of a refusal already acted on
+        return;
+    }
+    if (peer.keys_ready) {
+        // The responder repeats its answer until it hears from us under the new keys.
+        if (peer.transport == Transport::Udp && peer.phase == Peer::Phase::Established) {
+            send_sealed(peer, PacketKind::Ping, 0, nullptr, 0);
+        }
+        return;
+    }
+    if (body.size() == 1 && body.data()[0] == 0) return start_handshake(peer);  // refused: the full handshake
+    if (peer.handshake_retransmits == 0) peer.handshake_rtt = Clock::now() - peer.handshake_sent_at;
+    const auto finished = peer.resumption->finish(body);
+    if (!finished) return close_peer(peer, finished.error());
+    install_resumed_keys(peer);
+    send_sealed(peer, PacketKind::Ping, 0, nullptr, 0);
+    establish(peer);
+}
+
+void NodeImpl::issue_ticket(Peer& peer) {
+    if (!peer.wants_ticket || !config_.session_resumption || node_psk() != nullptr ||
+        peer.phase != Peer::Phase::Established) {
+        return;
+    }
+    peer.wants_ticket = false;
+    const auto ticket = ticket_keeper_.issue(peer.resumption_secret, peer.identity, Clock::now() + config_.ticket_lifetime);
+    send_sealed(peer, PacketKind::Ticket, 0, ticket.data(), ticket.size());
+}
+
+void NodeImpl::on_ticket(Peer& peer, const Byte* body, std::size_t size) {
+    if (!peer.initiator || size != TicketKeeper::kTicketSize) return violation(peer);
+    if (!config_.session_resumption || peer.protection != Protection::Encrypted || peer.psk || node_psk() != nullptr) return;
+    constexpr std::size_t kMaxHeld = 256;
+    if (held_tickets_.size() >= kMaxHeld) held_tickets_.erase(held_tickets_.begin());
+    HeldTicket& held = held_tickets_[{peer.remote, peer.transport}];
+    std::memcpy(held.ticket.data(), body, size);
+    held.secret = peer.resumption_secret;
+    held.responder = peer.identity;
 }
 
 void NodeImpl::violation(Peer& peer) {
@@ -40,6 +163,11 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
     const auto now = Clock::now();
 
     switch (header.kind) {
+        case PacketKind::ResumeInit:
+            return on_resume_init(peer, view);
+        case PacketKind::ResumeResponse:
+            return on_resume_response(peer, view);
+
         case PacketKind::HandshakeInit: {
             if (peer.initiator || peer.phase != Peer::Phase::Handshaking || !peer.handshake) return violation(peer);
             if (peer.handshake->has_remote_ephemeral()) {
@@ -82,6 +210,7 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
             peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
             peer.rx().keys.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
+            peer.resumption_secret = peer.handshake->resumption_secret();
             peer.keys_ready = true;
             peer.epoch_started = peer.fresh.started = now;
             send_plain(peer, PacketKind::HandshakeFinish, finish->data(), finish->size());
@@ -104,10 +233,16 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
             if (peer.handshake_retransmits == 0) peer.handshake_rtt = now - peer.handshake_sent_at;
             peer.tx.init(peer.handshake->keys().send, peer.handshake->suite(), peer.handshake->key_policy());
             peer.rx().keys.init(peer.handshake->keys().receive, peer.handshake->suite(), peer.handshake->key_policy());
+            peer.resumption_secret = peer.handshake->resumption_secret();
+            peer.wants_ticket = peer.handshake->ticket_requested() && !node_psk() &&
+                                (peer.handshake->suite() == CipherSuite::ChaCha20Poly1305 ||
+                                 peer.handshake->suite() == CipherSuite::Aes256Gcm ||
+                                 peer.handshake->suite() == CipherSuite::Aegis128L);
             peer.keys_ready = true;
             peer.epoch_started = peer.fresh.started = now;
             send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
             establish(peer);
+            issue_ticket(peer);
             return;
         }
 
@@ -183,8 +318,11 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
     }
 
     const std::size_t size = header.length - kTagSize;
-    peer.last_rx = now_;
-    if (peer.phase == Peer::Phase::Handshaking && peer.initiator) establish(peer);
+    peer.last_rx = now();
+    if (peer.phase == Peer::Phase::Handshaking && (peer.initiator || peer.resumed)) {
+        establish(peer);
+        issue_ticket(peer);
+    }
     if (peer.phase != Peer::Phase::Established) return;
     // The peer sends under the new keys, so it holds ours as well: the exchange is over for the receiving side, and the
     // responder, which was waiting for this proof, now sends under the new keys too.
@@ -248,6 +386,9 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
             if (stream) return violation(peer);
             record_received(peer, header.sequence);
             return on_rekey_commit_ack(peer, body, size);
+        case PacketKind::Ticket:
+            if (!stream) record_received(peer, header.sequence);
+            return on_ticket(peer, body, size);
         case PacketKind::Ping:
         case PacketKind::HandshakeDone:
             // Every packet number goes into the acks, so the ranges stay whole between ack-eliciting packets.
@@ -293,7 +434,7 @@ void NodeImpl::retire_old_keys(Peer& peer) {
 void NodeImpl::send_fresh(Peer& peer, PacketKind kind, const Byte* body, std::size_t size) {
     peer.fresh.packet.assign(body, body + size);
     peer.fresh.packet_kind = kind;
-    peer.fresh.sent = now_;
+    peer.fresh.sent = now();
     send_sealed(peer, kind, 0, body, size);
 }
 
@@ -303,7 +444,7 @@ void NodeImpl::finish_fresh_keys(Peer& peer) {
     fresh.packet.clear();
     fresh.phase = Phase::Idle;
     if (!peer.initiator) fresh.wanted = false;
-    fresh.started = now_;
+    fresh.started = now();
 }
 
 // Gives up on an exchange before the sending keys changed (or after, for a responder that never heard back).
@@ -315,7 +456,7 @@ void NodeImpl::abandon_fresh_keys(Peer& peer, bool failed) {
     peer.fresh.rekey.reset();
     peer.fresh.packet.clear();
     peer.fresh.phase = Phase::Idle;
-    peer.fresh.started = now_;  // try again after another interval, not at once
+    peer.fresh.started = now();  // try again after another interval, not at once
     if (failed) bump(stats_.key_exchange_failures);
 }
 
@@ -325,7 +466,7 @@ bool NodeImpl::start_fresh_keys(Peer& peer) {
         // Only the connecting side starts it: ask, and ask again until it happens (see fresh_keys_tick).
         peer.fresh.wanted = true;
         peer.fresh.attempts = 0;
-        peer.fresh.asked = now_;
+        peer.fresh.asked = now();
         send_sealed(peer, PacketKind::RekeyRequest, 0, nullptr, 0);
         return true;
     }
@@ -359,12 +500,12 @@ void NodeImpl::prepare_next_keys(Peer& peer, std::uint64_t from) {
     next.expected = from;
     next.start = from;
     peer.alt = Peer::Alt::Next;
-    peer.alt_since = now_;
+    peer.alt_since = now();
 }
 
 void NodeImpl::switch_sending_keys(Peer& peer, std::uint64_t from) {
     peer.tx.renew(peer.fresh.rekey->keys().send, from);
-    peer.epoch_started = now_;
+    peer.epoch_started = now();
     ++peer.fresh.count;
     bump(stats_.key_exchanges);
 }
@@ -553,13 +694,29 @@ void NodeImpl::on_packet(Peer& peer, const PacketHeader& header, const Byte* bod
         if (peer.phase != Peer::Phase::Established) return;
         on_ack(peer, ack);
     }
+    if (rx_messages_.empty()) {
+        if (eliciting && peer.phase == Peer::Phase::Established) schedule_ack(peer, !expected);
+        return;
+    }
+    rx_pending_ = {&peer, header.sequence, eliciting, expected};
+}
+
+// Reassembly and delivery touch the loop thread's own state only, so they run without mutex_: a thread calling send()
+// does not wait for the copies of a large message being put together.
+void NodeImpl::deliver_pending() {
+    const PendingMessages pending = rx_pending_;
+    rx_pending_ = {};
+    Peer& peer = *pending.peer;
     bool duplicate = false;
     for (const frames::Message& message : rx_messages_) {
         if (peer.phase != Peer::Phase::Established) return;
-        on_message(peer, message, header.sequence, duplicate);
+        on_message(peer, message, pending.sequence, duplicate);
     }
+    if (!pending.eliciting) return;
     // A packet out of order, or a piece received before, asks for an ack at once: the sender may be repairing a loss.
-    if (eliciting && peer.phase == Peer::Phase::Established) schedule_ack(peer, !expected || duplicate);
+    SendLock sending(peer.send_mutex);
+    Scope scope(*this, loop_outbox_);
+    if (peer.phase == Peer::Phase::Established) schedule_ack(peer, !pending.expected || duplicate);
 }
 
 namespace {
@@ -705,7 +862,7 @@ bool NodeImpl::receive_piece(Assembly& assembly, const frames::Message& message,
         assembly.flags = flags;
         assembly.channel = message.channel;
         assembly.sequence = sequence;
-        assembly.created = now_;
+        assembly.created = Clock::now();
         assembly.capacity = count == 1 ? message.length : count * kFullPiece;
         assembly.buffer = assembly.capacity <= datagram_pool_.block_size() ? datagram_pool_.acquire(assembly.capacity)
                                                                            : pool_.acquire(assembly.capacity);
@@ -744,7 +901,15 @@ void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std
     event.info.channel = channel;
     event.info.sequence = sequence;
 
-    if (event.info.compressed) {
+    if (event.info.compressed && rx_inflated_.state != Inflated::State::None) {
+        // TCP: handle_frame did it already, into owned.
+        const Inflated done = rx_inflated_;
+        rx_inflated_ = {};
+        if (done.state == Inflated::State::Failed) return close_peer(peer, Error::DecompressionFailed);
+        event.data = std::move(*owned);
+        event.size = done.size;
+    } else if (event.info.compressed) {
+        // UDP: this runs without mutex_ (see deliver_pending).
         if (size < 4) return violation(peer);
         const std::size_t original = load_le32(data);
         if (original > config_.max_message_size) return violation(peer);
@@ -764,7 +929,7 @@ void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std
         event.size = size;
     }
     bump(stats_.messages_delivered);
-    emit(std::move(event));
+    emit_message(peer, std::move(event));
 }
 
 bool NodeImpl::compress_gate(Peer& peer) {
@@ -814,14 +979,14 @@ std::uint64_t NodeImpl::encode_sealed(Peer& peer, PacketKind kind, std::uint8_t 
     header.length = static_cast<std::uint32_t>(body_size + kTagSize);
     const std::uint64_t epoch = peer.tx.epoch();
     // Rotation by time: after the interval, the first packet starts a new epoch (the old key is wiped at once).
-    if (peer.rekey_every.count() > 0 && now_ - peer.epoch_started >= peer.rekey_every) [[unlikely]] peer.tx.rotate();
+    if (peer.rekey_every.count() > 0 && now() - peer.epoch_started >= peer.rekey_every) [[unlikely]] peer.tx.rotate();
     header.sequence = peer.tx.next_sequence(sequence_units(header.length));
     if (peer.tx.epoch() != epoch) [[unlikely]] {
         bump(stats_.key_updates, peer.tx.epoch() - epoch);
-        peer.epoch_started = now_;
+        peer.epoch_started = now();
     }
     encode_header(header, frame);
-    peer.last_tx = now_;
+    peer.last_tx = now();
     return header.sequence;
 }
 

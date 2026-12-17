@@ -34,6 +34,9 @@ enum class PacketKind : std::uint8_t {
     RekeyCommit,     // UDP: the first sequence sent under the new keys (8 bytes, little endian); TCP: empty, the last
                      // packet sent under the old keys
     RekeyCommitAck,  // UDP only: the same for the other direction, and the commit is acknowledged
+    ResumeInit,      // clear: Resumption::kInitSize bytes, in place of HandshakeInit when the initiator holds a ticket
+    ResumeResponse,  // clear: Resumption::kResponseSize bytes, or one zero byte: the ticket is refused
+    Ticket,          // sealed, responder to initiator: a session ticket, only when the handshake offer asked for one
 };
 
 // Header flags. On TCP a Data frame is one message and only kCompressed is used. On UDP a Data or Ack packet is a list

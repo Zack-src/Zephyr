@@ -36,6 +36,10 @@ private:
     PublicKey public_{};
 };
 
+// The X25519 public key of a secret key. Same bytes as the Montgomery ladder on the base point, computed with the
+// constant-time fixed-base multiplication of the signatures, which is about twice as fast.
+std::array<Byte, 32> x25519_public_key(const std::array<Byte, 32>& secret) noexcept;
+
 bool verify_signature(const PublicKey& key, BufferView message, const Signature& signature) noexcept;
 
 std::string to_hex(BufferView bytes);

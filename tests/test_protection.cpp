@@ -742,3 +742,186 @@ ZTEST(a_session_without_protection_has_no_keys_to_renew) {
     ZCHECK(mac.client.rekey(authenticated.value()));
     ZCHECK(ztest::wait_until([&] { return mac.client.stats().key_exchanges == 1; }, std::chrono::seconds(10)));
 }
+
+// ---- Session resumption ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct ResumeListener {
+    std::atomic<int> connected{0};
+    std::atomic<int> received{0};
+    Node node;
+    explicit ResumeListener(NodeConfig config) : node(std::move(config)) {
+        node.on_peer_connected([this](PeerHandle) { ++connected; });
+        node.on_message([this](PeerHandle, std::span<const Byte>, MessageInfo) { ++received; });
+        ZCHECK(node.start());
+    }
+    ~ResumeListener() { node.stop(); }
+};
+
+template <class Condition>
+bool resume_eventually(Condition&& condition) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+// One connection from client to port: established, a message through, then closed on both sides.
+void resume_connect_once(ResumeListener& client, ResumeListener& server, std::uint16_t port, Transport transport) {
+    const int connected = server.connected;
+    const int client_connected = client.connected;
+    const int received = server.received;
+    ConnectOptions options;
+    options.transport = transport;
+    const auto peer = client.node.connect(loopback(port), options);
+    ZCHECK(peer);
+    ZCHECK(resume_eventually([&] { return client.connected > client_connected; }));
+    const std::array<Byte, 3> message{1, 2, 3};
+    ZCHECK(client.node.send_to(peer.value(), message, SendFlags::Reliable));
+    ZCHECK(resume_eventually([&] { return server.connected > connected && server.received > received; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));  // the ticket follows the handshake
+    client.node.disconnect(peer.value());
+    ZCHECK(resume_eventually([&] { return client.node.peers().empty() && server.node.peers().empty(); }));
+}
+
+NodeConfig resumable() {
+    NodeConfig config;
+    config.bind_address = "127.0.0.1";
+    config.session_resumption = true;
+    return config;
+}
+
+}  // namespace
+
+ZTEST(a_ticket_opens_once_and_only_unaltered_and_in_time) {
+    TicketKeeper keeper;
+    TicketKeeper other;
+    Handshake::Secret secret{};
+    secret.fill(7);
+    const Identity alice;
+    const auto now = TicketKeeper::Clock::now();
+    const auto ticket = keeper.issue(secret, alice.public_key(), now + std::chrono::seconds(10));
+
+    const auto contents = keeper.read(ticket.data(), now);
+    ZCHECK(contents.has_value());
+    ZCHECK(contents->secret == secret);
+    ZCHECK(contents->initiator == alice.public_key());
+    ZCHECK(!other.read(ticket.data(), now).has_value());
+    ZCHECK(!keeper.read(ticket.data(), now + std::chrono::seconds(11)).has_value());
+    for (std::size_t i = 0; i < ticket.size(); ++i) {
+        auto altered = ticket;
+        altered[i] ^= 1;
+        ZCHECK(!keeper.read(altered.data(), now).has_value());
+    }
+    ZCHECK(keeper.spend(*contents, now));
+    ZCHECK(!keeper.spend(*contents, now));
+}
+
+ZTEST(a_resumption_needs_the_secret_and_notices_any_change) {
+    Handshake::Secret secret{};
+    secret.fill(9);
+    Handshake::Secret wrong = secret;
+    wrong[0] ^= 1;
+    TicketKeeper keeper;
+    const auto ticket = keeper.issue(secret, Identity().public_key(), TicketKeeper::Clock::now() + std::chrono::hours(1));
+    const auto suites = supported_suites();
+
+    Resumption client(secret, ticket, suites, {});
+    Resumption server(secret);
+    const auto response = server.respond(client.init(), suites);
+    ZCHECK(response);
+    ZCHECK(client.finish(response.value()));
+    ZCHECK(client.keys().send == server.keys().receive);
+    ZCHECK(client.keys().receive == server.keys().send);
+    ZCHECK(client.next_secret() == server.next_secret());
+    ZCHECK(client.next_secret() != secret);
+
+    Resumption stranger(wrong);
+    ZCHECK(!stranger.respond(client.init(), suites));
+    for (std::size_t i = 0; i < Resumption::kInitSize; ++i) {
+        auto altered = client.init();
+        altered[i] ^= 1;
+        Resumption again(secret);
+        ZCHECK(!again.respond(altered, suites));
+    }
+    for (std::size_t i = 0; i < Resumption::kResponseSize; ++i) {
+        Resumption victim(secret, ticket, suites, {});
+        Resumption honest(secret);
+        auto answer = honest.respond(victim.init(), suites);
+        ZCHECK(answer);
+        answer.value()[i] ^= 1;
+        ZCHECK(!victim.finish(answer.value()));
+    }
+    // Same secret, same ticket, another run: fresh ephemeral keys give other session keys.
+    Resumption client2(secret, ticket, suites, {});
+    Resumption server2(secret);
+    const auto response2 = server2.respond(client2.init(), suites);
+    ZCHECK(response2);
+    ZCHECK(client2.finish(response2.value()));
+    ZCHECK(client2.keys().send != client.keys().send);
+}
+
+ZTEST(a_second_connection_resumes_and_so_does_the_third_on_both_transports) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        ResumeListener server(resumable());
+        ResumeListener client(resumable());
+        resume_connect_once(client, server, server.node.port(), transport);
+        ZCHECK_EQ(server.node.stats().sessions_resumed, std::uint64_t{0});
+        resume_connect_once(client, server, server.node.port(), transport);
+        ZCHECK_EQ(server.node.stats().sessions_resumed, std::uint64_t{1});
+        ZCHECK_EQ(client.node.stats().sessions_resumed, std::uint64_t{1});
+        resume_connect_once(client, server, server.node.port(), transport);  // a resumed session hands out a ticket too
+        ZCHECK_EQ(server.node.stats().sessions_resumed, std::uint64_t{2});
+    }
+}
+
+ZTEST(nothing_is_resumed_unless_both_ends_ask_for_it) {
+    NodeConfig plain;
+    plain.bind_address = "127.0.0.1";
+    for (const bool server_on : {false, true}) {
+        ResumeListener server(server_on ? resumable() : plain);
+        ResumeListener client(server_on ? plain : resumable());
+        resume_connect_once(client, server, server.node.port(), Transport::Tcp);
+        resume_connect_once(client, server, server.node.port(), Transport::Tcp);
+        ZCHECK_EQ(server.node.stats().sessions_resumed, std::uint64_t{0});
+        ZCHECK_EQ(client.node.stats().sessions_resumed, std::uint64_t{0});
+    }
+}
+
+ZTEST(a_restarted_server_refuses_the_ticket_and_the_full_handshake_takes_over) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        ResumeListener client(resumable());
+        auto config = resumable();
+        config.identity.emplace();
+        std::uint16_t port = 0;
+        {
+            ResumeListener server(config);
+            port = server.node.port();
+            resume_connect_once(client, server, port, transport);
+        }
+        config.port = port;
+        ResumeListener restarted(config);
+        resume_connect_once(client, restarted, port, transport);
+        ZCHECK_EQ(restarted.node.stats().sessions_resumed, std::uint64_t{0});
+        ZCHECK_EQ(client.node.stats().sessions_resumed, std::uint64_t{0});
+    }
+}
+
+ZTEST(a_ticket_does_not_bring_back_a_peer_that_is_no_longer_trusted) {
+    std::atomic<bool> welcome{true};
+    ResumeListener server(resumable());
+    server.node.on_authenticate([&](const PublicKey&, const Endpoint&) { return welcome.load(); });
+    ResumeListener client(resumable());
+    resume_connect_once(client, server, server.node.port(), Transport::Tcp);
+    welcome = false;
+    const int before = server.connected;
+    ConnectOptions options;
+    options.transport = Transport::Tcp;
+    ZCHECK(client.node.connect(loopback(server.node.port()), options));
+    ZCHECK(resume_eventually([&] { return client.node.peers().empty() && server.node.peers().empty(); }));
+    ZCHECK_EQ(server.connected.load(), before);
+    ZCHECK_EQ(server.node.stats().sessions_resumed, std::uint64_t{0});
+}

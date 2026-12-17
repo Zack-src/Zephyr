@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "node_impl.hpp"
+#include "zephyr/pipeline/compression.hpp"
 #include "zephyr/core/endian.hpp"
 
 #ifdef __linux__
@@ -148,6 +149,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.key_exchanges = get(key_exchanges);
     out.key_exchange_failures = get(key_exchange_failures);
     out.nat_keepalives = get(nat_keepalives);
+    out.sessions_resumed = sessions_resumed.load(std::memory_order_relaxed);
     out.migrations = get(migrations);
     out.mtu_probes = get(mtu_probes);
     out.path_challenges = get(path_challenges);
@@ -171,14 +173,19 @@ void MessageSource::copy(std::size_t offset, std::size_t length, Byte* out) cons
     }
 }
 
-NodeImpl::Scope::Scope(NodeImpl& node, Outbox& box) noexcept : node_(node), previous_(node.outbox_) {
-    node_.outbox_ = &box;
-    node_.now_ = Clock::now();
+thread_local NodeImpl::Context* NodeImpl::current_ = nullptr;
+
+NodeImpl::Scope::Scope(NodeImpl& node, Outbox& box) : node_(node) {
+    context_.owner = &node;
+    context_.outbox = &box;
+    context_.now = Clock::now();
+    context_.previous = current_;
+    current_ = &context_;
 }
 
 NodeImpl::Scope::~Scope() {
     node_.flush_staged();
-    node_.outbox_ = previous_;
+    current_ = context_.previous;
 }
 
 Outbox& NodeImpl::local_outbox() {
@@ -311,8 +318,11 @@ Result<void> NodeImpl::start() {
         }
         const int timer_fd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
         if (timer_fd < 0) return Error::SocketFailure;
-        timer_socket_ = net::Socket(timer_fd);
-        loop_wake_at_ = {};
+        {
+            std::lock_guard deadline_lock(wake_deadline_mutex_);
+            timer_socket_ = net::Socket(timer_fd);
+            loop_wake_at_ = {};
+        }
 #elif defined(_WIN32)
         // A manual-reset event, signalled with SetEvent and waited on next to the sockets: no loopback datagram.
         {
@@ -397,6 +407,7 @@ void NodeImpl::drain_wake() {
 // computed before the send, does not know about: without this, a lost datagram whose ack never comes waits for the
 // next packet or keepalive. The timerfd costs one syscall per burst and does not wake the loop before the deadline.
 void NodeImpl::advance_wakeup(Clock::time_point deadline) {
+    std::lock_guard lock(wake_deadline_mutex_);
     if (deadline >= loop_wake_at_) return;
     loop_wake_at_ = deadline;
 #ifdef __linux__
@@ -417,7 +428,7 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
     if (queued_entries_.load(std::memory_order_relaxed) != 0) return 0;
     Clock::time_point next = now + 1s;
     const auto consider = [&](Clock::time_point at) { next = std::min(next, at); };
-    if (!deferred_peers_.empty()) consider(deferred_deadline());
+    consider(deferred_deadline());
     if (stun_keepalive_server_) consider(stun_keepalive_next_);
 
     for (const auto& [id, peer] : peers_) {
@@ -430,6 +441,8 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
             continue;
         }
         consider(peer->last_rx + config_.idle_timeout);
+        SendLock sending;
+        if (peer->transport == Transport::Udp) sending = SendLock(peer->send_mutex);
         consider(peer->last_tx + config_.keepalive_interval);
         if (peer->transport != Transport::Udp) continue;
         consider(reliability_deadline(*peer));
@@ -443,6 +456,15 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
 
 void NodeImpl::emit(Event&& event) {
     std::lock_guard lock(events_mutex_);
+    events_.push_back(std::move(event));
+    events_pending_.store(true, std::memory_order_relaxed);
+}
+
+// close_peer sets the phase before it emits Disconnected, so checking it under events_mutex_ keeps a message from
+// landing behind the end of its session.
+void NodeImpl::emit_message(const Peer& peer, Event&& event) {
+    std::lock_guard lock(events_mutex_);
+    if (peer.phase != Peer::Phase::Established) return;
     events_.push_back(std::move(event));
     events_pending_.store(true, std::memory_order_relaxed);
 }
@@ -564,9 +586,18 @@ void NodeImpl::run() {
                 fds.push_back(net::make_poll(peer->socket, events));
                 owners.push_back(peer.get());
             }
+            // A sender that launches packets while the deadlines are being read must not compare against the previous
+            // sleep: until the new one is known, any deadline of theirs wakes the loop.
+            {
+                std::lock_guard deadline_lock(wake_deadline_mutex_);
+                loop_wake_at_ = Clock::time_point::max();
+            }
             const auto now = Clock::now();
             timeout = poll_timeout(now);
-            loop_wake_at_ = now + std::chrono::microseconds(timeout);
+            {
+                std::lock_guard deadline_lock(wake_deadline_mutex_);
+                loop_wake_at_ = (std::min)(loop_wake_at_, now + std::chrono::microseconds(timeout));
+            }
         }
 
         if (timeout > 0 && config_.spin_before_sleep.count() > 0) {
@@ -614,10 +645,11 @@ void NodeImpl::run() {
             if (events_pending_.load(std::memory_order_relaxed)) dispatch_events();
         }
 
+        run_reliability_timers();
         {
             std::lock_guard lock(mutex_);
             Scope scope(*this, loop_outbox_);
-            housekeeping(now_);
+            housekeeping(now());
         }
         execute(loop_outbox_);
         {
@@ -662,8 +694,10 @@ void NodeImpl::shutdown() {
     std::unique_lock io(io_mutex_);
     std::lock_guard lock(mutex_);
     ++io_generation_;
-    staged_.clear();
-    deferred_peers_.clear();
+    {
+        std::lock_guard deferred_lock(deferred_mutex_);
+        deferred_peers_.clear();
+    }
     std::unordered_map<PeerId, std::shared_ptr<Peer>> closed;
     {
         std::unique_lock directory(peers_mutex_);
@@ -685,7 +719,10 @@ void NodeImpl::shutdown() {
     listener_.reset();
     conditioner_.stop();
     udp_.reset();
-    timer_socket_.reset();
+    {
+        std::lock_guard deadline_lock(wake_deadline_mutex_);
+        timer_socket_.reset();
+    }
     {
         std::lock_guard wake_lock(wake_mutex_);
         wake_socket_.reset();
@@ -752,6 +789,8 @@ std::size_t NodeImpl::pending_handshakes() const {
 
 void NodeImpl::close_peer(Peer& peer, Error reason) {
     if (peer.phase == Peer::Phase::Closing) return;
+    SendLock sending;
+    if (peer.transport == Transport::Udp) sending = SendLock(peer.send_mutex);
     if (peer.transport == Transport::Udp) {
         if (peer.phase == Peer::Phase::Established && reason != Error::Timeout) {
             send_sealed(peer, PacketKind::Close, 0, nullptr, 0);
@@ -824,7 +863,8 @@ void NodeImpl::establish(Peer& peer) {
     peer.phase = Peer::Phase::Established;
     peer.handshake.reset();
     peer.handshake_packet.clear();
-    peer.last_rx = now_;
+    if (peer.resumed) bump(stats_.sessions_resumed);
+    peer.last_rx = now();
     if (peer.handshake_rtt) seed_rtt(peer, *peer.handshake_rtt);
     init_mtu(peer);
     announce(peer);
@@ -847,6 +887,35 @@ bool NodeImpl::is_trusted(const Peer& peer, const PublicKey& key) const {
     return config_.security_level == SecurityLevel::Standard;
 }
 
+// An ack that is due, a loss timer or a probe: the work of one session, under that session's lock only.
+void NodeImpl::run_reliability_timers() {
+    timer_peers_.clear();
+    {
+        std::shared_lock directory(peers_mutex_);
+        for (const auto& [id, peer] : peers_) {
+            if (peer->transport == Transport::Udp && peer->phase == Peer::Phase::Established) timer_peers_.push_back(peer);
+        }
+    }
+    for (const std::shared_ptr<Peer>& peer : timer_peers_) {
+        bool expired = false;
+        {
+            SendLock sending(peer->send_mutex);
+            Scope scope(*this, loop_outbox_);
+            if (peer->phase != Peer::Phase::Established) continue;
+            reliability_timers(*peer, now());
+            expired = peer->reliability.expired;
+        }
+        if (expired) {
+            std::lock_guard lock(mutex_);
+            SendLock sending(peer->send_mutex);
+            Scope scope(*this, loop_outbox_);
+            close_peer(*peer, Error::Timeout);
+        }
+    }
+    timer_peers_.clear();
+    execute(loop_outbox_);
+}
+
 void NodeImpl::housekeeping(Clock::time_point now) {
     keep_nat_mapping_alive(now);
     id_scratch_.clear();
@@ -855,6 +924,8 @@ void NodeImpl::housekeeping(Clock::time_point now) {
     for (const PeerId id : id_scratch_) {
         Peer* peer = find_peer(id);
         if (peer == nullptr || peer->phase == Peer::Phase::Closing) continue;
+        SendLock sending;
+        if (peer->transport == Transport::Udp) sending = SendLock(peer->send_mutex);
 
         if (peer->transport == Transport::Tcp && peer->ready_bytes > 0 && peer->phase != Peer::Phase::Connecting) {
             request_flush(*peer);
@@ -896,8 +967,6 @@ void NodeImpl::housekeeping(Clock::time_point now) {
         if (peer->phase == Peer::Phase::Closing) continue;
         if (peer->transport != Transport::Udp) continue;
 
-        reliability_timers(*peer, now);
-        if (peer->phase == Peer::Phase::Closing) continue;
         mtu_tick(*peer, now);
         expire_assemblies(*peer, now);
     }
@@ -1063,7 +1132,10 @@ void NodeImpl::disconnect(PeerHandle handle) {
     {
         std::lock_guard lock(mutex_);
         Scope scope(*this, box);
-        if (Peer* peer = find_peer(handle.id)) close_peer(*peer, Error::Closed);
+        if (Peer* peer = find_peer(handle.id)) {
+            SendLock sending(peer->send_mutex);
+            close_peer(*peer, Error::Closed);
+        }
     }
     execute(box);
     wake();
@@ -1202,21 +1274,63 @@ void NodeImpl::retry_blocked() {
     }
 }
 
-// Consecutive entries for UDP peers without compression are staged under one lock scope, so their messages share
-// packets (B3): the packets close at the end of the group, not of each entry. Compressed entries (compressed outside
-// the lock) and TCP entries go through send_now one by one. Entries are only accounted for once their packets went
-// out, so a direct send of the same thread, which waits for an empty queue, cannot overtake them.
+// Consecutive entries for UDP peers are staged under one lock scope, so their messages share packets (B3): the packets
+// close at the end of the group, not of each entry. Compressed entries are compressed first, all of them outside the
+// lock, so they are staged the same way; TCP entries go through send_now one by one. Entries are only accounted for
+// once their packets went out, so a direct send of the same thread, which waits for an empty queue, cannot overtake them.
 void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
     std::vector<Result<void>> results(group.size());
+
+    // Compression of the group: one look at the peers under the lock (which entries to try), then the work without it.
+    struct Packed {
+        bool ready = false;      // a UDP entry whose compression is done (or not wanted): staged with the others
+        bool attempted = false;  // compress_gate said to try
+        PooledBuffer buffer;
+        std::optional<std::size_t> size;
+    };
+    std::vector<Packed> packed(group.size());
+    const auto wants_compression = [&](const QueuedSend& item) {
+        return has_flag(item.flags, SendFlags::Compress) && config_.enable_compression &&
+               item.size >= kMinCompressSize && item.size <= config_.max_message_size;
+    };
+    bool any = false;
+    for (const QueuedSend& item : group) any = any || has_flag(item.flags, SendFlags::Compress);
+    if (any) {
+        {
+            std::lock_guard lock(mutex_);
+            for (std::size_t k = 0; k < group.size(); ++k) {
+                if (!has_flag(group[k].flags, SendFlags::Compress)) continue;
+                Peer* peer = find_peer(group[k].peer);
+                if (peer == nullptr || peer->transport != Transport::Udp || peer->phase != Peer::Phase::Established ||
+                    blocked_sends_.contains(group[k].peer)) {
+                    continue;  // sent one by one, as before
+                }
+                packed[k].ready = true;
+                SendLock sending(peer->send_mutex);
+                packed[k].attempted = wants_compression(group[k]) && compress_gate(*peer);
+            }
+        }
+        for (std::size_t k = 0; k < group.size(); ++k) {
+            if (!packed[k].attempted) continue;
+            const std::size_t total = group[k].size;
+            packed[k].buffer = total + 4 <= datagram_pool_.block_size() ? datagram_pool_.acquire(total + 4) : pool_.acquire(total + 4);
+            packed[k].size = compress_message(MessageSource(BufferView(group[k].data.data(), total)),
+                                              packed[k].buffer.data(), total + 4);
+        }
+    }
+    const auto stageable = [&](std::size_t k) {
+        return !has_flag(group[k].flags, SendFlags::Compress) || packed[k].ready;
+    };
+
     std::size_t i = 0;
     while (i < group.size()) {
         const std::size_t start = i;
-        if (!has_flag(group[i].flags, SendFlags::Compress)) {
+        if (stageable(i)) {
             Outbox& box = local_outbox();
             {
                 std::lock_guard lock(mutex_);
                 Scope scope(*this, box);
-                for (; i < group.size() && !has_flag(group[i].flags, SendFlags::Compress); ++i) {
+                for (; i < group.size() && stageable(i); ++i) {
                     QueuedSend& item = group[i];
                     if (blocked_sends_.contains(item.peer)) {  // waits behind the peer's blocked entries
                         results[i] = Error::WouldBlock;
@@ -1231,8 +1345,13 @@ void NodeImpl::send_queued(std::vector<QueuedSend>& group) {
                     } else if (peer->phase != Peer::Phase::Established) {
                         results[i] = Error::PeerNotReady;
                     } else {
-                        const MessageSource source(BufferView(item.data.data(), item.size));
-                        results[i] = send_udp(*peer, source, item.size, false, item.flags, item.channel);
+                        SendLock sending(peer->send_mutex);
+                        const MessageSource original(BufferView(item.data.data(), item.size));
+                        const MessageSource compressed(
+                            BufferView(packed[i].buffer.data(), packed[i].size.value_or(0)));
+                        if (packed[i].attempted) compress_feedback(*peer, packed[i].size.has_value());
+                        results[i] = send_udp(*peer, packed[i].size ? compressed : original, item.size,
+                                              packed[i].size.has_value(), item.flags, item.channel);
                     }
                     // A later entry of this group for the same peer must not get a room this one did not.
                     if (results[i].error() == Error::WouldBlock) blocked_sends_.try_emplace(item.peer);
@@ -1275,8 +1394,54 @@ void NodeImpl::report_queued_failure(PeerId peer, Error error) {
     emit(std::move(event));
 }
 
+// A message to a UDP session: under that session's lock only.
+Result<void> NodeImpl::send_now_udp(const std::shared_ptr<Peer>& peer, std::span<const BufferView> parts,
+                                    SendFlags flags, std::uint8_t channel) {
+    std::size_t total = 0;
+    for (const BufferView part : parts) total += part.size();
+    const MessageSource original(parts, total);
+
+    PooledBuffer packed;
+    std::optional<std::size_t> packed_size;
+    bool attempted = false;
+    if (has_flag(flags, SendFlags::Compress) && config_.enable_compression && total >= kMinCompressSize &&
+        total <= config_.max_message_size) {
+        {
+            SendLock sending(peer->send_mutex);
+            attempted = compress_gate(*peer);
+        }
+        if (attempted) {
+            packed = total + 4 <= datagram_pool_.block_size() ? datagram_pool_.acquire(total + 4) : pool_.acquire(total + 4);
+            packed_size = compress_message(original, packed.data(), total + 4);
+        }
+    }
+    const MessageSource compressed(BufferView(packed.data(), packed_size.value_or(0)));
+    const MessageSource& source = packed_size ? compressed : original;
+
+    Outbox& box = local_outbox();
+    Result<void> result;
+    {
+        SendLock sending(peer->send_mutex);
+        Scope scope(*this, box);
+        const Peer::Phase phase = peer->phase;
+        if (phase == Peer::Phase::Closing) {
+            result = Error::PeerNotFound;
+        } else if (phase != Peer::Phase::Established) {
+            result = Error::PeerNotReady;
+        } else {
+            if (attempted) compress_feedback(*peer, packed_size.has_value());
+            result = send_udp(*peer, source, total, packed_size.has_value(), flags, channel);
+        }
+    }
+    execute(box);
+    return result;
+}
+
 Result<void> NodeImpl::send_now(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags,
                                 std::uint8_t channel) {
+    if (const std::shared_ptr<Peer> peer = share_peer(handle.id); peer && peer->transport == Transport::Udp) {
+        return send_now_udp(peer, parts, flags, channel);
+    }
     std::size_t total = 0;
     for (const BufferView part : parts) total += part.size();
     const MessageSource original(parts, total);
@@ -1313,12 +1478,8 @@ Result<void> NodeImpl::send_now(PeerHandle handle, std::span<const BufferView> p
             result = Error::PeerNotReady;
         } else {
             if (attempted) compress_feedback(*peer, packed_size.has_value());
-            if (peer->transport == Transport::Tcp) {
-                result = total > config_.max_message_size ? Result<void>(Error::MessageTooLarge)
-                                                          : stage_tcp(*peer, source, packed_size.has_value(), tcp);
-            } else {
-                result = send_udp(*peer, source, total, packed_size.has_value(), flags, channel);
-            }
+            result = total > config_.max_message_size ? Result<void>(Error::MessageTooLarge)
+                                                      : stage_tcp(*peer, source, packed_size.has_value(), tcp);
         }
     }
     if (tcp.ticket != nullptr) finish_tcp(tcp, source, flags, box);
@@ -1399,7 +1560,7 @@ Result<void> NodeImpl::rekey(PeerHandle handle) {
             Peer* peer = find_peer(handle.id);
             if (peer == nullptr) return Error::PeerNotFound;
             if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
-            now_ = Clock::now();
+            SendLock sending(peer->send_mutex);
             if (!start_fresh_keys(*peer) && peer->fresh.phase == Peer::FreshKeys::Phase::Idle) return Error::InvalidArgument;
             return {};
         }();
@@ -1419,6 +1580,7 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
     }
     if (peer->phase.load(std::memory_order_acquire) != Peer::Phase::Established) return Error::PeerNotReady;
     std::lock_guard lock(mutex_);
+    SendLock sending(peer->send_mutex);
     PeerStats out;
     out.key_exchanges = peer->fresh.count;
     out.silent_for = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - peer->last_rx);
@@ -1449,7 +1611,7 @@ Result<PeerStats> NodeImpl::peer_stats(PeerHandle handle) const {
 
 Result<void> NodeImpl::set_lane(std::uint8_t channel, Lane lane) {
     if (!config_.lanes) return Error::InvalidArgument;
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(lane_mutex_);
     lane_table_[channel] = lane;
     return {};
 }
@@ -1500,6 +1662,7 @@ Result<void> NodeImpl::sync_clock(PeerHandle handle, unsigned exchanges) {
         Peer* peer = find_peer(handle.id);
         if (peer == nullptr) return Error::PeerNotFound;
         if (peer->phase != Peer::Phase::Established) return Error::PeerNotReady;
+        SendLock sending(peer->send_mutex);
         for (unsigned i = 0; i < exchanges; ++i) request_clock(*peer);
     }
     execute(box);

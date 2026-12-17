@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(Zephyr VERSION 0.1.0 DESCRIPTION "Secure, zero-copy peer-to-peer messaging" LANGUAGES C CXX)
+project(Zephyr VERSION 0.2.0 DESCRIPTION "Secure, zero-copy peer-to-peer messaging" LANGUAGES C CXX)
 
 if(PROJECT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(ZEPHYR_IS_TOP_LEVEL ON)
@@ -14,6 +14,7 @@ option(ZEPHYR_BUILD_BENCHMARKS "Build the benchmark" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_PROBES "Build the real-world test probe binaries" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_C_SHARED "Build the shared library of the C API (for the bindings)" ${ZEPHYR_IS_TOP_LEVEL})
 option(ZEPHYR_BUILD_FUZZERS "Build the libFuzzer programs (clang; add -DCMAKE_CXX_FLAGS=-fsanitize=fuzzer-no-link,address,undefined)" OFF)
+option(ZEPHYR_AVX512 "Compile the AVX-512 path of AES-256-GCM (used only on CPUs that have it; tested under Intel SDE, not timed)" OFF)
 option(ZEPHYR_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
 option(ZEPHYR_INSTALL "Generate install rules" ${ZEPHYR_IS_TOP_LEVEL})
 
@@ -84,6 +85,9 @@ target_include_directories(zephyr
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
 
 target_link_libraries(zephyr PUBLIC Threads::Threads)
+if(ZEPHYR_AVX512)
+    target_compile_definitions(zephyr PRIVATE ZEPHYR_AES_AVX512)
+endif()
 if(WIN32)
     target_link_libraries(zephyr PUBLIC ws2_32 bcrypt winmm)
 endif()
@@ -111,6 +115,9 @@ if(ZEPHYR_BUILD_C_SHARED)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher
                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
     target_link_libraries(zephyr_c PRIVATE Threads::Threads)
+    if(ZEPHYR_AVX512)
+        target_compile_definitions(zephyr_c PRIVATE ZEPHYR_AES_AVX512)
+    endif()
     if(WIN32)
         target_link_libraries(zephyr_c PRIVATE ws2_32 bcrypt winmm)
     endif()

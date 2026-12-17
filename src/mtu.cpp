@@ -57,7 +57,7 @@ void NodeImpl::init_mtu(Peer& peer) {
     search.low = static_cast<std::uint32_t>(base);
     search.high = static_cast<std::uint32_t>(top) + 1;
     search.active = search.high - 1 > search.low;
-    search.next = now_ + 10ms;
+    search.next = now() + 10ms;
 }
 
 namespace {
@@ -140,7 +140,7 @@ void NodeImpl::on_mtu_reply(Peer& peer, const Byte* body, std::size_t size) {
     const bool reached_top = search.probing == search.high - 1;
     search.probing = 0;
     search.attempts = 0;
-    search.next = now_;
+    search.next = now();
     if (reached_top || search.high - search.low <= kStopGap) search.active = false;
 }
 

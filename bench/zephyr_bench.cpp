@@ -247,7 +247,7 @@ void bench_micro() {
     std::array<Byte, kHeaderSize> header{};
     std::array<Byte, kTagSize> tag{};
 
-    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm, CipherSuite::AuthOnly, CipherSuite::None}) {
+    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm, CipherSuite::Aegis128L, CipherSuite::AuthOnly, CipherSuite::None}) {
     if (!suite_available(suite)) continue;
     CipherState cipher;
     cipher.init(key, suite);
@@ -267,7 +267,7 @@ void bench_micro() {
         if (!authentic) std::cout << "  aead open failed, measurement invalid\n";
         const double mib = static_cast<double>(size) / (1024.0 * 1024.0) / (seal_ns / 1e9);
         const std::string name =
-            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : suite == CipherSuite::AuthOnly ? "mac-only/"
+            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : suite == CipherSuite::Aegis128L ? "aead-aegis/" : suite == CipherSuite::AuthOnly ? "mac-only/"
                         : suite == CipherSuite::None ? "plain/" : "aead/") + std::to_string(size);
         record("micro", name, "seal", seal_ns, "ns");
         record("micro", name, "open", open_ns, "ns");
@@ -1381,6 +1381,7 @@ struct StressCase {
     Protection protection = Protection::Encrypted;
     bool per_message = false;
     std::uint64_t rekey_after = 0;
+    std::chrono::milliseconds fresh_every{0};  // a fresh key exchange (Diffie-Hellman) inside the session this often
 };
 
 void run_stress_case(const StressCase& c, std::uint32_t count) {
@@ -1403,6 +1404,7 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
     connect_options.protection = c.protection;
     connect_options.per_message_keys = c.per_message;
     connect_options.rekey_after_packets = c.rekey_after;
+    connect_options.fresh_keys_interval = c.fresh_every;
     auto link = open_link(c.transport, config, connect_options);
     if (!link) {
         fail_check("stress", c.name, "setup", 1);
@@ -1469,13 +1471,19 @@ void run_stress_case(const StressCase& c, std::uint32_t count) {
     record("stress", c.name, "msg_per_s", static_cast<double>(sent) / seconds, "msg/s");
     record("stress", c.name, "mib_per_s", static_cast<double>(state.bytes.load()) / 1048576.0 / seconds, "MiB/s");
     record("stress", c.name, "key_updates", static_cast<double>(cs.key_updates), "count");
+    if (c.fresh_every.count() > 0) record("stress", c.name, "key_exchanges", static_cast<double>(cs.key_exchanges), "count");
     std::cout << "  " << pad(c.name, 34) << pad(fixed(static_cast<double>(sent) / seconds / 1000.0) + " kmsg/s", 14)
               << pad(fixed(static_cast<double>(state.bytes.load()) / 1048576.0 / seconds) + " MiB/s", 14) << "rekeys "
-              << pad(std::to_string(cs.key_updates), 7) << "delivered " << fixed(delivered_pct) << "%\n";
+              << pad(std::to_string(cs.key_updates), 7) << "delivered " << fixed(delivered_pct) << "%"
+              << (c.fresh_every.count() > 0 ? "  DH exchanges " + std::to_string(cs.key_exchanges) : std::string()) << "\n";
     (void)sent_at;
     fail_check("stress", c.name, "bad_content", static_cast<double>(state.bad_content.load()));
     fail_check("stress", c.name, "out_of_order", static_cast<double>(state.out_of_order.load()));
     fail_check("stress", c.name, "decryption_failures", static_cast<double>(cs.decryption_failures + ss.decryption_failures));
+    if (c.fresh_every.count() > 0) {
+        fail_check("stress", c.name, "no_key_exchange", cs.key_exchanges == 0 ? 1 : 0);
+        fail_check("stress", c.name, "key_exchange_failures", static_cast<double>(cs.key_exchange_failures + ss.key_exchange_failures));
+    }
     if (all_required) fail_check("stress", c.name, "undelivered", static_cast<double>(sent) - static_cast<double>(state.next.load()));
     testing::set_rekey_shift(0);
 }
@@ -1629,6 +1637,12 @@ void bench_stress() {
         {"udp-rel/aes/loss5%/cc-off", Transport::Udp, true, 0.05, false, 0, rel, false},
         {"udp-rel/aes/reorder+dup/cc-off", Transport::Udp, true, 0.0, true, 0, rel, false},
         {"udp-rel/aes/all+rekey/cc-off", Transport::Udp, true, 0.05, true, small_shift, rel, false},
+        // A fresh Diffie-Hellman exchange every 20 ms under load: the cost of switching keys while traffic flows.
+        {"tcp/fresh-keys-20ms", Transport::Tcp, true, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::Encrypted, false, 0, 20ms},
+        {"tcp/per-message+fresh-keys-20ms", Transport::Tcp, true, 0.0, false, 0, SendFlags::None, true, 0.02, Protection::Encrypted, true, 1, 20ms},
+        {"udp-rel/fresh-keys-20ms", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::Encrypted, false, 0, 20ms},
+        {"udp-rel/loss5%+reorder/fresh-keys-20ms", Transport::Udp, true, 0.05, true, 0, rel, true, 0.10, Protection::Encrypted, false, 0, 20ms},
+        {"udp-rel/per-message/fresh-keys-20ms", Transport::Udp, true, 0.0, false, 0, rel, true, 0.02, Protection::Encrypted, true, 512, 20ms},
     };
     for (const StressCase& c : cases) run_stress_case(c, c.loss >= 0.2 ? count / 4 : count);
     for (const Transport t : {Transport::Tcp, Transport::Udp}) run_churn(t, g_options.quick ? 100 : 500);
