@@ -54,12 +54,10 @@ réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opéra
 
 ### Protocole et transport
 
-- **D4, reste.** Les acquittements, la détection de pertes et les retransmissions tournent encore sous `mutex_` : leur
-  état (fenêtre, morceaux, paquet ouvert) est partagé avec les threads qui envoient. Les sortir demande un verrou par
-  pair et un nouvel ordre des verrous dans `udp.cpp`. L, Opus. (Décompression et réassemblage : faits.)
-- **AES matériel ARM64** : écrit et testé sous qemu. Reste à lancer et mesurer sur une vraie machine ARM, et Windows sur
-  ARM (`IsProcessorFeaturePresent`). S.
-- **AVX-512** pour AES-GCM, au-delà du chemin VAES 256 bits (fait). Demande une machine qui l'a pour le tester. M.
+- **AES matériel ARM64** (Linux, macOS, Windows) : écrit et vérifié sous qemu. Reste à lancer la suite et à mesurer sur
+  une vraie machine ARM. S.
+- **AVX-512** pour AES-GCM : écrit (`-DZEPHYR_AVX512=ON`), vérifié sous Intel SDE. Reste à le chronométrer sur un CPU qui
+  l'a, puis décider de l'activer par défaut. S.
 - **AEGIS-128L** : disponible en option (`enable_aegis`). À activer par défaut ou non quand le draft CFRG sera une RFC. S.
 
 ### Performance (à mesurer avant d'implémenter)

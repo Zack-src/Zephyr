@@ -49,7 +49,7 @@ so is never sent a packet kind it does not know.
 | Id | Suite | Use |
 |---|---|---|
 | `0x01` | ChaCha20-Poly1305 | Always available. The fallback. |
-| `0x02` | AES-256-GCM | Offered only when the CPU has AES-NI and PCLMULQDQ (CPUID), or the ARMv8 AES and PMULL instructions (Linux: `getauxval`; Apple: always). Checked at run time. |
+| `0x02` | AES-256-GCM | Offered only when the CPU has AES-NI and PCLMULQDQ (CPUID), or the ARMv8 AES and PMULL instructions (Linux: `getauxval`; Windows: `IsProcessorFeaturePresent`; Apple: always). Checked at run time. |
 | `0x05` | AEGIS-128L | draft-irtf-cfrg-aegis-aead-18, 128-bit tag, key = first 16 bytes of the session key, nonce = 8 zero bytes then the sequence. Same hardware as AES-GCM. Offered and accepted only with `NodeConfig::enable_aegis`; preferred when both ends set it. |
 
 (`0x03` and `0x04` are the two levels without encryption, see section 6.)
@@ -67,10 +67,14 @@ ChaCha20; seal 1,400 B, 503 ns against 3,944 ns.
 
 With VAES and VPCLMULQDQ (checked at run time), messages of 256 bytes or more go through a 256-bit path that handles
 eight blocks per iteration; the output is identical. On an i9-13900K: 16 KiB about 2x faster, 1,400 B about 30 % faster.
-There is no AVX-512 path.
+A 512-bit path is compiled in with `-DZEPHYR_AVX512=ON` (CMake, off by default) and used where the CPU has AVX-512F,
+AVX-512BW, VAES and VPCLMULQDQ. Its output was checked under Intel SDE (Ice Lake server, Sapphire Rapids); it has not
+been timed on hardware, which is why it is opt-in.
 
-The ARMv8 path is the same code with the intrinsics mapped to NEON (`src/crypto/aes_gcm_neon.hpp`). It passes the test
-vectors under qemu; it has not been run or timed on ARM hardware. Windows on ARM keeps ChaCha20.
+The ARMv8 path is the same code with the intrinsics mapped to NEON (`src/crypto/aes_gcm_neon.hpp`), for Linux, macOS and
+Windows (MSVC). The Linux build passes the test vectors under qemu, and the machine code MSVC produces for ARM64, run
+under qemu, gives the same bytes as AES-NI for AES-GCM and AEGIS over 1,412 cases. Neither has been run or timed on ARM
+hardware.
 
 AEGIS-128L seals faster than AES-GCM (about 25 % on the same machine) and opens slower: nothing may be written before
 the tag is checked, which costs a copy up to 4 KiB and a second pass above.
@@ -336,20 +340,26 @@ See [LANES_AND_CLOCK.md](LANES_AND_CLOCK.md).
 
 ## 11. Concurrency model
 
-- `mutex_` (recursive) guards protocol state only. Code holding it stages its I/O into an outbox; the sealing and the
-  syscalls run after the lock is released.
+- `mutex_` (recursive) guards the peer tables and the control state of the sessions: handshake, key exchanges,
+  migration, MTU search, clock, and all of a TCP session.
+- Each UDP session has a `send_mutex` for its sending state: congestion window, pieces in flight, the packet being
+  written, sending keys. `send_to` on a UDP peer, the processing of its acks, loss detection and retransmission take
+  that lock and not `mutex_`, so sessions do not wait for each other. Control code that touches this state takes
+  `mutex_` first, then `send_mutex`.
+- Code holding either stages its I/O into the outbox of its thread; the sealing and the syscalls run after the locks are
+  released.
 - `io_mutex_` (shared) is held by threads using the UDP socket, and exclusively by `shutdown()`.
 - `peers_mutex_` (shared mutex) guards the peer tables: read with a shared lock for lookups, written under both `mutex_`
   and the exclusive lock.
 - `drain_mutex_` serializes the send queue (`SendFlags::Queued`) so one thread at a time processes it, which keeps order.
 - `wake_mutex_` serializes `wake()` and `drain_wake()`. Without it a wake-up can be lost and the loop sleeps until its
   timeout.
-- Lock order: `drain_mutex_` → `io_mutex_` → `mutex_` → `peers_mutex_`, pools, events, wake.
-- The network thread owns the receive state and is the only thread that reaps peers. For UDP it reassembles messages
-  without `mutex_` (the frames of a packet are handled after its acks, once the lock is released), and it decompresses
-  received messages without it (UDP at delivery, TCP right after the frame is opened). A message of a peer that another thread closed meanwhile is
-  dropped under `events_mutex_`, so `Disconnected` stays the last event of a session. Ack processing, loss detection and
-  retransmission share their state with sending threads and stay under `mutex_`.
+- Lock order: `drain_mutex_` → `io_mutex_` → `mutex_` → `send_mutex` → leaves (`peers_mutex_`, pools, events, wake,
+  deferred list, wake deadline). A thread holding a `send_mutex` never takes `mutex_`, and takes a second `send_mutex`
+  only if it already holds `mutex_`.
+- The network thread owns the receive state and is the only thread that reaps peers. It reassembles and decompresses
+  UDP messages under no lock. A message of a peer that another thread closed meanwhile is dropped under `events_mutex_`,
+  so `Disconnected` stays the last event of a session.
 - Statistics are atomic counters: each counter is exact, but a snapshot is not consistent across counters.
 
 ## 12. Wake-up and timers
