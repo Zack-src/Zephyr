@@ -12,3 +12,7 @@ bindings/rust/Cargo.lock
 bindings/csharp/**/bin/
 bindings/csharp/**/obj/
 bindings/python/__pycache__/
+
+# stray build output
+*.obj
+!third_party/**/*.obj

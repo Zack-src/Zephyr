@@ -32,6 +32,8 @@
 // the transfer.
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -54,7 +56,14 @@ public:
         std::size_t chunk = 16 * 1024;           // payload of one message
         std::size_t window = 1024 * 1024;        // bytes in flight, not yet acknowledged
         std::uint8_t channel = 0;
+        // Bytes per second all the outgoing transfers of this object share (0: no limit). Chunks leave in rounds, one per
+        // transfer in turn, so several files progress together instead of one after the other. A budget needs poll()
+        // called from a timer (every 10 to 50 ms): the acknowledgements alone do not refill it.
+        std::uint64_t max_bytes_per_second = 0;
     };
+    // Where a transfer's bytes come from: fills `size` bytes of the source starting at `offset` (resume asks for any
+    // offset the receiver already has, so it must be able to seek). false: the source failed.
+    using Source = std::function<bool(std::uint64_t offset, Byte* out, std::size_t size)>;
     using Completion = std::function<void(std::uint32_t id, Result<void>)>;
     using Progress = std::function<void(std::uint32_t id, std::uint64_t done, std::uint64_t total, bool incoming)>;
     using OfferHandler =
@@ -91,29 +100,35 @@ public:
         if (ec) return Error::InvalidArgument;
         const auto hash = hash_file(file);
         if (!hash) return Error::InvalidArgument;
-        Outgoing out;
-        out.peer = peer;
-        out.file.open(file, std::ios::binary);
-        if (!out.file) return Error::InvalidArgument;
-        out.size = size;
-        out.hash = *hash;
-        out.done = std::move(done);
-        const std::string name = file.filename().string();
-        std::uint32_t id = 0;
-        {
-            std::lock_guard lock(mutex_);
-            id = ++next_id_;
-            outgoing_.emplace(id, std::move(out));
-        }
-        std::vector<Byte> offer = header(kOffer, id, 12 + name.size());
-        store_le64(offer.data() + 6, size);
-        store_le32(offer.data() + 14, static_cast<std::uint32_t>(std::min<std::size_t>(config_.window, 0xFFFFFFFFu)));
-        std::memcpy(offer.data() + 18, name.data(), name.size());
-        if (auto sent = node_.send_to(peer, offer, SendFlags::Reliable, config_.channel); !sent) {
-            finish_outgoing(id, sent.error());
-            return sent.error();
-        }
-        return id;
+        auto in = std::make_shared<std::ifstream>(file, std::ios::binary);
+        if (!*in) return Error::InvalidArgument;
+        Source source = [in](std::uint64_t offset, Byte* out, std::size_t n) {
+            in->clear();
+            in->seekg(static_cast<std::streamoff>(offset));
+            in->read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n));
+            return static_cast<std::size_t>(in->gcount()) == n;
+        };
+        return start(peer, file.filename().string(), size, *hash, std::move(source), std::move(done));
+    }
+
+    // Offers bytes that are in memory (the buffer is copied). The receiver stores them under `name` like a file.
+    Result<std::uint32_t> send_buffer(PeerHandle peer, const std::string& name, BufferView data, Completion done = {}) {
+        auto copy = std::make_shared<std::vector<Byte>>(data.begin(), data.end());
+        Source source = [copy](std::uint64_t offset, Byte* out, std::size_t n) {
+            if (offset > copy->size() || n > copy->size() - offset) return false;
+            if (n > 0) std::memcpy(out, copy->data() + offset, n);
+            return true;
+        };
+        return start(peer, name, copy->size(), hash_bytes(*copy), std::move(source), std::move(done));
+    }
+
+    // Offers a stream that is not a file: generated data, a pipe, a database cursor. The size and the checksum
+    // (hash_bytes over the whole content, or the same FNV-1a computed as the data is produced) must be known up front:
+    // the receiver verifies the copy against it. `source` is called from the thread that handles the peer's messages.
+    Result<std::uint32_t> send_stream(PeerHandle peer, const std::string& name, std::uint64_t size, std::uint64_t hash,
+                                      Source source, Completion done = {}) {
+        if (!source) return Error::InvalidArgument;
+        return start(peer, name, size, hash, std::move(source), std::move(done));
     }
 
     // Stops a transfer this side started; the receiver is told and keeps its partial file, for a resume.
@@ -167,8 +182,34 @@ public:
         std::vector<Event> events;
         {
             std::lock_guard lock(mutex_);
-            for (auto& [id, out] : outgoing_) {
-                if (out.accepted) pump(id, out, messages, events);
+            if (config_.max_bytes_per_second == 0) {
+                for (auto& [id, out] : outgoing_) {
+                    if (out.accepted) pump(id, out, messages, events);
+                }
+            } else {
+                // Rounds of one chunk per transfer, so the budget is shared instead of going to the first in the map.
+                std::vector<std::uint32_t> ids;
+                for (const auto& [id, out] : outgoing_) {
+                    if (out.accepted) ids.push_back(id);
+                }
+                std::sort(ids.begin(), ids.end());
+                // The turn continues where the last poll stopped: the first transfer does not always get the first chunk.
+                std::size_t at = static_cast<std::size_t>(
+                    std::upper_bound(ids.begin(), ids.end(), last_served_) - ids.begin());
+                bool progress = !ids.empty();
+                std::size_t idle = 0;
+                while (progress && idle < ids.size()) {
+                    if (at >= ids.size()) at = 0;
+                    const std::uint32_t id = ids[at++];
+                    const auto it = outgoing_.find(id);
+                    if (it == outgoing_.end()) { ++idle; continue; }
+                    if (pump(id, it->second, messages, events, 1) > 0) {
+                        last_served_ = id;
+                        idle = 0;
+                    } else {
+                        ++idle;
+                    }
+                }
             }
         }
         flush(messages);
@@ -205,6 +246,13 @@ public:
         return n;
     }
 
+    // The checksum of bytes in memory (FNV-1a 64, the one hash_file computes over a file's content).
+    static std::uint64_t hash_bytes(BufferView data, std::uint64_t seed = 0xcbf29ce484222325ull) {
+        std::uint64_t hash = seed;
+        for (const Byte b : data) hash = (hash ^ b) * 0x100000001b3ull;
+        return hash;
+    }
+
     // The checksum of a file (the same one the receiver compares).
     static std::optional<std::uint64_t> hash_file(const std::filesystem::path& file) {
         std::ifstream in(file, std::ios::binary);
@@ -229,7 +277,7 @@ private:
     };
     struct Outgoing {
         PeerHandle peer;
-        std::ifstream file;
+        Source read;
         std::uint64_t size = 0;
         std::uint64_t hash = 0;
         std::uint64_t sent = 0;
@@ -254,6 +302,31 @@ private:
         message[1] = kind;
         store_le32(message.data() + 2, id);
         return message;
+    }
+
+    Result<std::uint32_t> start(PeerHandle peer, const std::string& name, std::uint64_t size, std::uint64_t hash,
+                                Source source, Completion done) {
+        Outgoing out;
+        out.peer = peer;
+        out.read = std::move(source);
+        out.size = size;
+        out.hash = hash;
+        out.done = std::move(done);
+        std::uint32_t id = 0;
+        {
+            std::lock_guard lock(mutex_);
+            id = ++next_id_;
+            outgoing_.emplace(id, std::move(out));
+        }
+        std::vector<Byte> offer = header(kOffer, id, 12 + name.size());
+        store_le64(offer.data() + 6, size);
+        store_le32(offer.data() + 14, static_cast<std::uint32_t>(std::min<std::size_t>(config_.window, 0xFFFFFFFFu)));
+        std::memcpy(offer.data() + 18, name.data(), name.size());
+        if (auto sent = node_.send_to(peer, offer, SendFlags::Reliable, config_.channel); !sent) {
+            finish_outgoing(id, sent.error());
+            return sent.error();
+        }
+        return id;
     }
 
     void flush(std::vector<Out>& messages) {
@@ -374,19 +447,45 @@ private:
         if (from > out.size) return end_outgoing(peer, id, Error::ProtocolViolation, events);
         out.accepted = true;
         out.sent = out.acked = from;
-        out.file.seekg(static_cast<std::streamoff>(from));
-        pump(id, out, messages, events);
+        pump(id, out, messages, events, config_.max_bytes_per_second ? 0 : ~std::size_t{0});
     }
 
-    // Queues chunks while the window allows, then the finish message once everything is out.
-    void pump(std::uint32_t id, Outgoing& out, std::vector<Out>& messages, std::vector<Event>& events) {
-        while (out.sent < out.size && out.sent - out.acked < config_.window) {
+    // Bytes the shared budget still allows now (the whole window when there is no budget).
+    std::uint64_t budget_now() {
+        if (config_.max_bytes_per_second == 0) return ~0ull;
+        const auto now = std::chrono::steady_clock::now();
+        if (!budget_started_) {
+            budget_started_ = true;
+            budget_time_ = now;
+            tokens_ = static_cast<double>(config_.chunk);
+        }
+        const double rate = static_cast<double>(config_.max_bytes_per_second);
+        tokens_ = std::min(tokens_ + std::chrono::duration<double>(now - budget_time_).count() * rate,
+                           std::max(rate / 10.0, static_cast<double>(config_.chunk)));  // at most 100 ms of burst
+        budget_time_ = now;
+        return tokens_ > 0 ? static_cast<std::uint64_t>(tokens_) : 0;
+    }
+
+    // Queues chunks while the window and the budget allow (at most `max_chunks` of them), then the finish message once
+    // everything is out. Returns the chunks queued.
+    std::size_t pump(std::uint32_t id, Outgoing& out, std::vector<Out>& messages, std::vector<Event>& events,
+                     std::size_t max_chunks = ~std::size_t{0}) {
+        std::size_t queued = 0;
+        while (queued < max_chunks && out.sent < out.size && out.sent - out.acked < config_.window) {
             const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(config_.chunk, out.size - out.sent));
+            if (config_.max_bytes_per_second != 0) {
+                budget_now();
+                if (tokens_ <= 0) break;  // out of budget: poll() continues
+            }
             std::vector<Byte> chunk = header(kChunk, id, 8 + n);
             store_le64(chunk.data() + 6, out.sent);
-            out.file.read(reinterpret_cast<char*>(chunk.data() + 14), static_cast<std::streamsize>(n));
-            if (static_cast<std::size_t>(out.file.gcount()) != n) return end_outgoing(out.peer, id, Error::SocketFailure, events);
+            if (!out.read(out.sent, chunk.data() + 14, n)) {
+                end_outgoing(out.peer, id, Error::SocketFailure, events);
+                return queued;
+            }
+            if (config_.max_bytes_per_second != 0) tokens_ -= static_cast<double>(n);
             out.sent += n;
+            ++queued;
             messages.push_back({out.peer, std::move(chunk)});
         }
         if (out.sent == out.size && !out.finished) {
@@ -396,6 +495,7 @@ private:
             messages.push_back({out.peer, std::move(finish)});
         }
         if (progress_) events.push_back([cb = progress_, id, done = out.acked, total = out.size] { cb(id, done, total, false); });
+        return queued;
     }
 
     void on_chunk(PeerHandle peer, std::uint32_t id, BufferView body, std::vector<Out>& messages,
@@ -435,7 +535,7 @@ private:
         const std::uint64_t acked = load_le64(body.data());
         if (acked < out.acked || acked > out.sent) return;  // never backwards, never past what was sent
         out.acked = acked;
-        pump(id, out, messages, events);
+        pump(id, out, messages, events, config_.max_bytes_per_second ? 0 : ~std::size_t{0});
     }
 
     void on_finish(PeerHandle peer, std::uint32_t id, BufferView body, std::vector<Out>& messages,
@@ -468,6 +568,10 @@ private:
     Config config_;
     mutable std::mutex mutex_;
     std::uint32_t next_id_ = 0;
+    bool budget_started_ = false;
+    std::chrono::steady_clock::time_point budget_time_{};
+    double tokens_ = 0;
+    std::uint32_t last_served_ = 0;
     OfferHandler offer_;
     ReceivedHandler received_;
     Progress progress_;

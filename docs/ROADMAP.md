@@ -22,6 +22,10 @@ Par ordre de priorité pour le cas d'usage (jeu, synchronisation d'état entre d
 
 Procédures et résultats attendus dans [TEST_REEL.md](TEST_REEL.md), section « Tests qui demandent une personne ».
 
+Déjà vérifié le 2026-12-16 dans le laboratoire de NAT (`tests/natlab/`, vrais NAT Linux en espaces de noms Docker, voir
+TEST_REEL.md) : rendez-vous, hole punching entre deux NAT « cone », détection de NAT symétrique, relais en secours, MTU
+réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opérateurs, box), mais la logique est validée.
+
 - Serveur de rendez-vous sur un VPS entre deux connexions domestiques.
 - Détection de NAT symétrique (box, puis 4G/5G en CGNAT).
 - Relais : session derrière un NAT symétrique, puis Wi-Fi vers 4G avec session relayée.
@@ -84,41 +88,38 @@ Procédures et résultats attendus dans [TEST_REEL.md](TEST_REEL.md), section «
 
 ### Chemin optimal (routage par un pair)
 
-Idée non commencée. Le relais (F2) et `peer_stats` existent ; rien d'autre. Le mode `Latency` vient en premier, le mode
-`Bandwidth` (arbre de relais) après.
+Le mode `Latency` est en grande partie fait en local (tests sur loopback, pas encore sur un vrai réseau). Reste le mode
+`Bandwidth` et le branchement des pièces entre elles.
 
-| # | Étape | Difficulté | Modèle | Dépend de |
-|---|---|---|---|---|
-| 1 | Introductions : A présente C à B quand ils sont déjà connectés chacun à A (aujourd'hui le rendez-vous ne présente que deux inconnus) | M | Sonnet | F1 |
-| 2 | Échange des mesures RTT entre pairs (petit message de contrôle, toutes les quelques secondes et au changement) | M | Sonnet | 1 |
-| 3 | Tunnel relais via un pair : en-tête de routage (pairs origine et destination), limite de sauts à 1, à bâtir sur `relay.hpp` | L | Opus | F2 |
-| 4 | Choix de route : plus court chemin sur la matrice RTT, hystérésis (changer seulement si le gain dépasse 20 % et 10 ms) | M | Opus | 2 à 3 |
-| 5 | Mode `Bandwidth` (arbre de relais), avec une estimation de débit montant par pair | L | Opus | 4 |
+| # | Étape | État |
+|---|---|---|
+| 1 | Introductions : A présente C à B quand ils sont déjà connectés chacun à A | Reste. Le tunnel (3) n'en a pas besoin : il ne demande que la clé de C |
+| 2 | Échange des mesures RTT entre pairs | Fait : `RouteMonitor` (`zephyr/extras/routing.hpp`) |
+| 3 | Tunnel relais via un pair | Fait : `PeerRelay` (`zephyr/peer_relay.hpp`, `allow_forwarding`, `accept_tunnels`, `may_forward`, débit limité par source, saut unique) |
+| 4 | Choix de route avec hystérésis (20 % et 10 ms) | Fait : `choose_route` (`routing.hpp`) |
+| 5 | Mode `Bandwidth` (arbre de relais), estimation du débit montant par pair | Reste (L, Opus) |
+| 6 | Faire passer une session du chemin direct au tunnel et retour | Mécanisme fait : `PeerRelay::endpoint_for` + `Node::probe_path` (même session, mêmes clés, aucun message perdu, testé). Reste la boucle qui décide (`RouteMonitor::choose` puis `probe_path`) et détecte qu'un chemin direct ne répond plus (M) |
+| 7 | Tunnels sur loopback IPv6, pairs relais à travers un nœud qui n'écoute qu'en IPv6 | Reste (S) |
 
 Principes retenus :
 
-- **Chiffrement de bout en bout.** Le pair relais ne déchiffre rien : A et C gardent leur propre session. C'est le même
-  mécanisme que le relais F2, le code est partagé.
-- **Coût pour le relais.** Il paie l'envoi et expose son adresse à C. Un pair doit y consentir (`allow_relay`), et
-  l'application peut restreindre qui peut relayer.
-- **Retransmissions de bout en bout.** Le relais ne garde aucun état.
-- **Repli.** Si le relais tombe, retour au chemin direct sans perdre de message fiable.
+- **Chiffrement de bout en bout.** Le pair relais ne déchiffre rien : A et C gardent leur propre session.
+- **Coût pour le relais.** Il paie l'envoi des deux sens. Un pair doit y consentir (`allow_forwarding`), l'application
+  filtre les paires (`may_forward`) et le débit par source est limité.
+- **Retransmissions de bout en bout.** Le relais ne garde aucun état de session.
 
-Tests à écrire :
-
-- Trois nœuds avec une matrice RTT simulée : la route choisie est la bonne.
-- Le relais disparaît : retour au chemin direct, sans perte de message fiable.
-- Pas de bascule en boucle quand deux chemins sont dans la marge d'hystérésis.
-- Le relais ne peut ni lire ni modifier le contenu transporté (altération détectée de bout en bout).
-- `allow_relay = false` refuse de relayer.
-- Limite de sauts : un paquet à sauts épuisés est jeté.
+Tests faits : tunnel de bout en bout dans les deux sens (message de 60 Ko compris), refus sans `allow_forwarding`,
+refus par `may_forward`, refus côté C sans `accept_tunnels`, trames hostiles, fin des tunnels avec la session du relais,
+matrice RTT, hystérésis, absence de bascule en boucle, route qui disparaît, mesures périmées, rapports mensongers.
+Aussi testés : un pair relais qui altère un octet de chaque datagramme n'obtient aucune session, et la limite de débit
+par source. Le passage d'une session qui tourne du direct au tunnel et retour est testé (50 messages fiables reçus une fois et dans l'ordre).
 
 ### Fonctionnalités restantes
 
 | Fonctionnalité | Remarque | Difficulté | Modèle |
 |---|---|---|---|
 | Passerelle WebRTC / WebTransport | Pour atteindre les navigateurs. | L | Opus |
-| Delta-compression des positions (envoyer ce qui a changé, avec un instantané périodique) | Réduit les octets, pas la latence. | M | Sonnet |
+| Delta-compression des positions quantifiées (le delta octet par octet existe : `extras/delta.hpp`) | Réduit les octets, pas la latence. | M | Sonnet |
 
 ### Synchronisation d'état (`--scene`) : pistes
 
@@ -133,8 +134,7 @@ Tests à écrire :
 
 ### Outillage
 
-- **Comparaison avec les autres piles** : `zephyr_compare` n'est pas dans le dépôt (`bench/compare/` n'existe pas). Le
-  versionner ou abandonner `COMPARISON.md`. S, Haiku. (La règle `.gitignore` que la note évoquait n'existe plus.)
+- **Comparaison avec les autres piles** : `bench/compare/` (`zephyr_compare`) est maintenant dans le dépôt, avec les liaisons ENet, QUIC, TLS et WebRTC. Les résultats bruts restent hors dépôt (`bench/results/`). À relancer sur machine calme pour mettre `COMPARISON.md` à jour. S.
 - **Mesures de référence** à refaire sur machine calme avec le code actuel (voir « Critères de succès »).
 
 ## Sécurité : prochaines étapes (objectif de la bibliothèque : liberté maximale)
@@ -177,12 +177,13 @@ Le détail, le format et les mesures sont dans [PROTOCOL.md](PROTOCOL.md) et dan
 | Conditionneur réseau intégré, `zephyr_netem` | `src/conditioner.*`, `probe/netem.cpp` |
 | Priorités et poids des canaux (voies) | `src/lanes.hpp`, `tests/test_lanes.cpp`, [LANES_AND_CLOCK.md](LANES_AND_CLOCK.md) |
 | Synchronisation d'horloge entre pairs | `Node::sync_clock`, `tests/test_features.cpp` |
+| Relais par un pair (`PeerRelay`) et choix de route par RTT (`RouteMonitor`, `choose_route`) | `include/zephyr/peer_relay.hpp`, `include/zephyr/extras/routing.hpp`, `tests/test_peer_relay.cpp`, `tests/test_routing.cpp` |
 | API C stable et liaisons Python, C#, Rust | `src/c_api.cpp`, `bindings/` |
 | Invitations signées et expirables, révocation | `include/zephyr/invitation.hpp`, `tests/test_invitation.cpp` |
 | F9 : TOFU, épinglage au premier contact (`KnownPeers`, fichier « nom clé ») | `include/zephyr/known_peers.hpp`, `tests/test_node.cpp` |
 | Migration de connexion, `probe_path`, avis de déplacement via le relais | `tests/test_migration.cpp`, `tests/test_path_probe.cpp` |
 | Découverte LAN par diffusion | `include/zephyr/lan_discovery.hpp`, `tests/test_lan_discovery.cpp` |
-| `zephyr/extras` : transfert de fichiers (reprise, contrôle de flux, hachage de bout en bout) ; reste : flux sans fichier, plusieurs fichiers sous un budget de bande passante | `include/zephyr/extras/transfer.hpp`, `tests/test_extras.cpp` |
+| `zephyr/extras` : transfert de fichiers (reprise, contrôle de flux, hachage de bout en bout), envoi depuis la mémoire ou un flux généré (`send_buffer`, `send_stream`), budget de bande passante partagé entre les fichiers (`max_bytes_per_second`, avec `poll()`) | `include/zephyr/extras/transfer.hpp`, `tests/test_extras.cpp` |
 | `zephyr/extras` : delta, interpolation, RPC, coroutines | `include/zephyr/extras/`, `tests/test_extras.cpp` |
 | `zephyr/extras` : quantification (scalaires, positions, quaternions « smallest three »), empaquetage bit à bit | `include/zephyr/extras/quantize.hpp`, `tests/test_extras.cpp` |
 | Hole punching manuel, perforation avec adresse locale, NAT keepalive | `probe/punch.hpp`, `tests/test_node.cpp` |
