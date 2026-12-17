@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(Zephyr VERSION 0.1.0 DESCRIPTION "Secure, zero-copy peer-to-peer messaging" LANGUAGES C CXX)
+project(Zephyr VERSION 0.2.0 DESCRIPTION "Secure, zero-copy peer-to-peer messaging" LANGUAGES C CXX)
 
 if(PROJECT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(ZEPHYR_IS_TOP_LEVEL ON)
