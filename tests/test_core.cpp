@@ -1,3 +1,4 @@
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <numeric>
@@ -6,6 +7,7 @@
 
 #include "test.hpp"
 #include "zephyr/core/buffer_pool.hpp"
+#include "crypto/aes_gcm.hpp"
 #include "zephyr/crypto/cipher.hpp"
 #include "zephyr/crypto/handshake.hpp"
 #include "zephyr/crypto/identity.hpp"
@@ -89,6 +91,28 @@ ZTEST(replay_window_rejects_duplicates_and_stale_packets) {
     ZCHECK(!window.accepts(5));
     ZCHECK(window.accepts(199));
     ZCHECK(!window.accepts(200));
+}
+
+extern "C" void crypto_x25519_public_key(std::uint8_t public_key[32], const std::uint8_t secret_key[32]);
+
+ZTEST(x25519_public_key_matches_the_montgomery_ladder) {
+    std::array<Byte, 32> secret{};
+    std::size_t mismatches = 0;
+    std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+    for (int round = 0; round < 20000; ++round) {
+        for (Byte& byte : secret) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            byte = static_cast<Byte>(state >> 32);
+        }
+        if (round == 0) secret.fill(0x00);
+        if (round == 1) secret.fill(0xFF);
+        std::array<Byte, 32> ladder{};
+        crypto_x25519_public_key(ladder.data(), secret.data());
+        if (x25519_public_key(secret) != ladder) ++mismatches;
+    }
+    ZCHECK_EQ(mismatches, std::size_t{0});
 }
 
 ZTEST(cipher_detects_tampering_and_wrong_sequence) {
@@ -315,6 +339,147 @@ ZTEST(aes_gcm_matches_openssl_vectors_and_rejects_tampering) {
         const std::array<Byte, 18> other{};
         ZCHECK(!receiver.open(kSequence, other, plain.data(), plain.size(), tag.data(), untouched.data()));
     }
+}
+
+ZTEST(aes_gcm_wide_path_gives_the_bytes_of_the_narrow_one) {
+    if (!suite_available(CipherSuite::Aes256Gcm)) return;
+    if (!zephyr::testing::set_wide_aes(true)) return;  // no VAES on this CPU: there is only one path
+    std::array<Byte, 32> key{};
+    for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<Byte>(7 * i + 5);
+    CipherState state;
+    state.init(key, CipherSuite::Aes256Gcm);
+    std::vector<Byte> source(5000);
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<Byte>(i * 131 + (i >> 8));
+
+    std::size_t mismatches = 0;
+    for (std::size_t size = 0; size <= 2200; ++size) {
+        const std::size_t aad_size = size % 3 == 0 ? size % 700 : size % 40;
+        const BufferView associated(source.data() + 3, aad_size);
+        const Byte* plain = source.data() + size % 17;  // unaligned on purpose
+        std::vector<Byte> narrow(size), wide(size), opened(size);
+        std::array<Byte, kTagSize> narrow_tag{}, wide_tag{};
+        zephyr::testing::set_wide_aes(false);
+        state.seal(size, associated, plain, size, narrow.data(), narrow_tag.data());
+        zephyr::testing::set_wide_aes(true);
+        state.seal(size, associated, plain, size, wide.data(), wide_tag.data());
+        if (narrow != wide || narrow_tag != wide_tag) ++mismatches;
+        if (!state.open(size, associated, wide.data(), size, wide_tag.data(), opened.data())) ++mismatches;
+        if (size != 0 && std::memcmp(opened.data(), plain, size) != 0) ++mismatches;
+        if (!state.open(size, associated, wide.data(), size, wide_tag.data(), wide.data())) ++mismatches;  // in place
+        if (size != 0 && std::memcmp(wide.data(), plain, size) != 0) ++mismatches;
+    }
+    ZCHECK_EQ(mismatches, std::size_t{0});
+}
+
+ZTEST(aegis_128l_matches_the_draft_vectors) {
+    if (!suite_available(CipherSuite::Aegis128L)) return;
+    const auto bytes = [](const std::string& hex) {
+        std::vector<Byte> out(hex.size() / 2);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            out[i] = static_cast<Byte>(std::stoul(hex.substr(2 * i, 2), nullptr, 16));
+        }
+        return out;
+    };
+    const auto key = bytes("10010000000000000000000000000000");
+    const auto nonce = bytes("10000200000000000000000000000000");
+    struct Vector {
+        const char *ad, *msg, *ct, *tag;
+    };
+    // draft-irtf-cfrg-aegis-aead-18, appendix A.2.2 to A.2.6.
+    const Vector vectors[] = {
+        {"", "00000000000000000000000000000000", "c1c0e58bd913006feba00f4b3cc3594e", "abe0ece80c24868a226a35d16bdae37a"},
+        {"", "", "", "c2b879a67def9d74e6c14f708bbcc9b4"},
+        {"0001020304050607", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+         "79d94593d8c2119d7e8fd9b8fc77845c5c077a05b2528b6ac54b563aed8efe84", "cc6f3372f6aa1bb82388d695c3962d9a"},
+        {"0001020304050607", "000102030405060708090a0b0c0d", "79d94593d8c2119d7e8fd9b8fc77",
+         "5c04b3dba849b2701effbe32c7f0fab7"},
+        {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272829",
+         "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334353637",
+         "b31052ad1cca4e291abcf2df3502e6bdb1bfd6db36798be3607b1f94d34478aa7ede7f7a990fec10",
+         "7542a745733014f9474417b337399507"},
+    };
+    for (const Vector& vector : vectors) {
+        const auto ad = bytes(vector.ad);
+        const auto message = bytes(vector.msg);
+        std::vector<Byte> cipher(message.size()), opened(message.size());
+        std::array<Byte, 16> tag{};
+        aes_gcm::aegis_seal(key.data(), nonce.data(), ad.data(), ad.size(), message.data(), message.size(),
+                            cipher.data(), tag.data());
+        ZCHECK(cipher == bytes(vector.ct));
+        ZCHECK(std::vector<Byte>(tag.begin(), tag.end()) == bytes(vector.tag));
+        ZCHECK(aes_gcm::aegis_open(key.data(), nonce.data(), ad.data(), ad.size(), cipher.data(), cipher.size(),
+                                   tag.data(), opened.data()));
+        ZCHECK(opened == message);
+    }
+    // A.2.7 to A.2.10: each must fail.
+    struct Bad {
+        const char *key, *nonce, *ad, *ct, *tag;
+    };
+    const Bad bad[] = {
+        {"10000200000000000000000000000000", "10010000000000000000000000000000", "0001020304050607",
+         "79d94593d8c2119d7e8fd9b8fc77", "5c04b3dba849b2701effbe32c7f0fab7"},
+        {"10010000000000000000000000000000", "10000200000000000000000000000000", "0001020304050607",
+         "79d94593d8c2119d7e8fd9b8fc78", "5c04b3dba849b2701effbe32c7f0fab7"},
+        {"10010000000000000000000000000000", "10000200000000000000000000000000", "0001020304050608",
+         "79d94593d8c2119d7e8fd9b8fc77", "5c04b3dba849b2701effbe32c7f0fab7"},
+        {"10010000000000000000000000000000", "10000200000000000000000000000000", "0001020304050607",
+         "79d94593d8c2119d7e8fd9b8fc77", "6c04b3dba849b2701effbe32c7f0fab8"},
+    };
+    for (const Bad& vector : bad) {
+        const auto ad = bytes(vector.ad);
+        const auto cipher = bytes(vector.ct);
+        std::vector<Byte> out(cipher.size(), 0xAB);
+        ZCHECK(!aes_gcm::aegis_open(bytes(vector.key).data(), bytes(vector.nonce).data(), ad.data(), ad.size(),
+                                    cipher.data(), cipher.size(), bytes(vector.tag).data(), out.data()));
+        ZCHECK(out == std::vector<Byte>(cipher.size(), 0xAB));
+    }
+}
+
+ZTEST(aegis_128l_round_trips_at_every_size_and_writes_nothing_on_a_bad_tag) {
+    if (!suite_available(CipherSuite::Aegis128L)) return;
+    std::array<Byte, 32> key{};
+    key.fill(0x42);
+    CipherState state;
+    state.init(key, CipherSuite::Aegis128L);
+    std::vector<Byte> source(9000);
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<Byte>(i * 29 + 3);
+    const std::array<Byte, 18> associated{1, 2, 3};
+    std::size_t wrong = 0;
+    for (std::size_t size = 0; size <= 8300; size += size < 200 || (size > 4060 && size < 4140) ? 1 : 97) {
+        std::vector<Byte> buffer(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(size));
+        const std::vector<Byte> plain = buffer;
+        std::array<Byte, kTagSize> tag{};
+        state.seal(size, associated, buffer.data(), size, buffer.data(), tag.data());  // in place
+        const std::vector<Byte> cipher = buffer;
+        std::array<Byte, kTagSize> forged = tag;
+        forged[5] ^= 1;
+        if (state.open(size, associated, buffer.data(), size, forged.data(), buffer.data())) ++wrong;
+        if (buffer != cipher) ++wrong;  // a refused packet is left as it was, for the next session to try
+        if (!state.open(size, associated, buffer.data(), size, tag.data(), buffer.data())) ++wrong;
+        if (buffer != plain) ++wrong;
+    }
+    ZCHECK_EQ(wrong, std::size_t{0});
+}
+
+ZTEST(aegis_128l_is_chosen_only_when_both_ends_ask_for_it) {
+    if (!suite_available(CipherSuite::Aegis128L)) return;
+    const Identity alice;
+    const Identity bob;
+    const auto run = [&](bool initiator_asks, bool responder_asks) {
+        Handshake initiator(Handshake::Role::Initiator, alice, supported_suites(true, initiator_asks));
+        Handshake responder(Handshake::Role::Responder, bob, supported_suites(true, responder_asks));
+        const auto response = responder.respond(initiator.init());
+        ZCHECK(response);
+        const auto finish = initiator.finish_initiator(response.value());
+        ZCHECK(finish);
+        ZCHECK(responder.finish_responder(finish.value()));
+        ZCHECK(initiator.suite() == responder.suite());
+        return initiator.suite();
+    };
+    ZCHECK(run(true, true) == CipherSuite::Aegis128L);
+    ZCHECK(run(true, false) == CipherSuite::Aes256Gcm);
+    ZCHECK(run(false, true) == CipherSuite::Aes256Gcm);
+    ZCHECK(run(false, false) == CipherSuite::Aes256Gcm);
 }
 
 ZTEST(cipher_suites_are_independent_and_chacha_is_always_available) {

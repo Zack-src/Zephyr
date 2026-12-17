@@ -21,6 +21,9 @@ enum class CipherSuite : std::uint8_t {
     // data as is and a zero tag, and accepts any tag: nothing protects it. Chosen only by an explicit Protection.
     AuthOnly = 3,
     None = 4,
+    // AEGIS-128L (draft-irtf-cfrg-aegis-aead-18), on hardware AES only. Still a draft, so it is offered only when asked
+    // for (NodeConfig::enable_aegis).
+    Aegis128L = 5,
 };
 
 inline constexpr std::uint8_t suite_bit(CipherSuite suite) noexcept {
@@ -31,9 +34,9 @@ bool suite_available(CipherSuite suite) noexcept;
 
 // Mask of the suites this machine can run; with allow_aes_gcm false, ChaCha20-Poly1305 only. The two suites without
 // encryption are never in it: add them with plaintext_suites.
-std::uint8_t supported_suites(bool allow_aes_gcm = true) noexcept;
+std::uint8_t supported_suites(bool allow_aes_gcm = true, bool allow_aegis = false) noexcept;
 // The suite bits of a protection level, offered by a connection that asks for it.
-std::uint8_t suites_for(Protection protection, bool allow_aes_gcm = true) noexcept;
+std::uint8_t suites_for(Protection protection, bool allow_aes_gcm = true, bool allow_aegis = false) noexcept;
 
 // How a session derives and renews its keys, asked for by the initiator and agreed in the handshake (signed, so it
 // cannot be changed on the way).
@@ -75,6 +78,9 @@ namespace testing {
 // restores the suite's own limit.
 void set_rekey_shift(unsigned shift) noexcept;
 void set_integrity_limit(std::uint64_t limit) noexcept;
+// false keeps AES-256-GCM on its 128-bit path even when the CPU has VAES, so tests can compare the two. Returns whether
+// the wide path is in use after the call.
+bool set_wide_aes(bool enabled) noexcept;
 }  // namespace testing
 
 unsigned rekey_shift() noexcept;
@@ -111,7 +117,7 @@ public:
 
 private:
     std::array<Byte, 32> key_{};
-    alignas(16) std::array<Byte, 304> aes_{};
+    alignas(16) std::array<Byte, 368> aes_{};
     CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
     std::uint64_t epoch_ = 0;
     std::uint64_t start_ = 0;

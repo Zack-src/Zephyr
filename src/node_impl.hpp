@@ -421,6 +421,12 @@ struct Peer : std::enable_shared_from_this<Peer> {
 
     std::optional<Handshake> handshake;
     std::vector<Byte> handshake_packet;
+    // Session resumption: the exchange under way (or just finished, for a repeated message), whether a ticket is owed
+    // to the peer, and the secret a ticket of this session stands for.
+    std::unique_ptr<Resumption> resumption;
+    bool resumed = false;
+    bool wants_ticket = false;
+    Handshake::Secret resumption_secret{};
     SendKeys tx;
     // Receiving side, one set of keys per key generation (a fresh key exchange starts a new one at a sequence number).
     // rx_sets[rx_index] is the one in use. During an exchange the other holds the next keys (alt == Next: sequences from
@@ -540,6 +546,7 @@ std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> key_exchanges{0};
     std::atomic<std::uint64_t> key_exchange_failures{0};
     std::atomic<std::uint64_t> nat_keepalives{0};
+    std::atomic<std::uint64_t> sessions_resumed{0};
     std::atomic<std::uint64_t> migrations{0};
     std::atomic<std::uint64_t> mtu_probes{0};
     std::atomic<std::uint64_t> path_challenges{0};
@@ -591,8 +598,9 @@ private:
     std::size_t size_ = 0;
 };
 
-// Locking model. mutex_ guards the protocol state: the peer tables and every Peer field except the receive state,
-// which only the loop thread touches. A thread holding mutex_ never seals, opens or calls the socket API for data:
+// Locking model. mutex_ guards the protocol state: the peer tables and every Peer field except the receive state (keys,
+// replay windows, and the reassembly of messages: Reliability::channels and Unreliable's receiving fields), which only
+// the loop thread touches, without mutex_. Received messages are decompressed without mutex_ too. A thread holding mutex_ never seals, opens or calls the socket API for data:
 // it stages that work into its Outbox (Scope installs it) and runs it with execute() once the lock is released.
 // UDP packets are written in each peer's Staging under mutex_; the end of the Scope closes the peers it touched
 // (staged_) into the Outbox, and Deferred stagings (deferred_peers_) wait for the loop or flush(). io_mutex_ is held shared by other threads while they write to udp_, and exclusively by shutdown() before it
@@ -727,6 +735,13 @@ private:
 
     void update_callbacks(const std::function<void(Callbacks&)>& change);
     void emit(Event&& event);
+    // A message of an established peer, from the loop thread without mutex_: dropped if the peer is closing.
+    void emit_message(const Peer& peer, Event&& event);
+    // A compressed TCP message, inflated by handle_frame before it takes mutex_, for the deliver that follows.
+    struct Inflated {
+        enum class State : std::uint8_t { None, Ok, Failed } state = State::None;
+        std::size_t size = 0;
+    } rx_inflated_;
     void dispatch_events();
     static void invoke(Event& event, const Callbacks& callbacks);
 
@@ -757,6 +772,20 @@ private:
     void account(OutBatch& batch);
 
     void start_handshake(Peer& peer);
+    // Session resumption (NodeConfig::session_resumption), all under mutex_.
+    bool start_resumption(Peer& peer);
+    void on_resume_init(Peer& peer, BufferView body);
+    void on_resume_response(Peer& peer, BufferView body);
+    void install_resumed_keys(Peer& peer);
+    void issue_ticket(Peer& peer);
+    void on_ticket(Peer& peer, const Byte* body, std::size_t size);
+    struct HeldTicket {
+        TicketKeeper::Ticket ticket{};
+        Handshake::Secret secret{};
+        PublicKey responder{};
+    };
+    std::map<std::pair<Endpoint, Transport>, HeldTicket> held_tickets_;
+    TicketKeeper ticket_keeper_;
     // Fresh key exchange inside a session (see Rekey). The initiator starts it; the responder asks.
     bool start_fresh_keys(Peer& peer);
     void retire_old_keys(Peer& peer);
@@ -780,6 +809,15 @@ private:
     void on_opened(Peer& peer, const PacketHeader& header, Opened opened, Byte* body, PooledBuffer* owned);
     void on_data(Peer& peer, const PacketHeader& header, Byte* body, std::size_t size, PooledBuffer* owned);
     void on_packet(Peer& peer, const PacketHeader& header, const Byte* body, std::size_t size);
+    // The message frames of the packet on_packet just read. Loop thread, without mutex_.
+    void deliver_pending();
+    // Set by on_packet (under mutex_) when rx_messages_ waits for deliver_pending.
+    struct PendingMessages {
+        Peer* peer = nullptr;
+        std::uint64_t sequence = 0;
+        bool eliciting = false;
+        bool expected = false;
+    } rx_pending_;
     void on_message(Peer& peer, const frames::Message& message, std::uint64_t sequence, bool& duplicate);
     void on_ack(Peer& peer, const frames::Ack& ack);
     void violation(Peer& peer);

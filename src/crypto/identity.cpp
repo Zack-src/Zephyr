@@ -65,6 +65,17 @@ Signature Identity::sign(BufferView message) const {
     return signature;
 }
 
+std::array<Byte, 32> x25519_public_key(const std::array<Byte, 32>& secret) noexcept {
+    std::array<Byte, 32> scalar{};
+    crypto_eddsa_trim_scalar(scalar.data(), secret.data());
+    std::array<Byte, 32> point{};
+    crypto_eddsa_scalarbase(point.data(), scalar.data());
+    std::array<Byte, 32> out{};
+    crypto_eddsa_to_x25519(out.data(), point.data());
+    crypto_wipe(scalar.data(), scalar.size());
+    return out;
+}
+
 bool verify_signature(const PublicKey& key, BufferView message, const Signature& signature) noexcept {
     return crypto_eddsa_check(signature.data(), key.data(), message.data(), message.size()) == 0;
 }

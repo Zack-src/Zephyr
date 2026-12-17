@@ -24,6 +24,13 @@ std::array<Byte, 12> make_nonce(std::uint64_t sequence) noexcept {
     return nonce;
 }
 
+// AEGIS-128L takes a 128-bit nonce: the same sequence, behind eight zero bytes.
+std::array<Byte, 16> make_wide_nonce(std::uint64_t sequence) noexcept {
+    std::array<Byte, 16> nonce{};
+    store_le64(nonce.data() + 8, sequence);
+    return nonce;
+}
+
 }  // namespace
 
 bool suite_available(CipherSuite suite) noexcept {
@@ -31,6 +38,7 @@ bool suite_available(CipherSuite suite) noexcept {
         case CipherSuite::ChaCha20Poly1305:
             return true;
         case CipherSuite::Aes256Gcm:
+        case CipherSuite::Aegis128L:
             return aes_gcm::available();
         case CipherSuite::AuthOnly:
         case CipherSuite::None:
@@ -39,18 +47,19 @@ bool suite_available(CipherSuite suite) noexcept {
     return false;
 }
 
-std::uint8_t suites_for(Protection protection, bool allow_aes_gcm) noexcept {
+std::uint8_t suites_for(Protection protection, bool allow_aes_gcm, bool allow_aegis) noexcept {
     switch (protection) {
-        case Protection::Encrypted: return supported_suites(allow_aes_gcm);
+        case Protection::Encrypted: return supported_suites(allow_aes_gcm, allow_aegis);
         case Protection::Authenticated: return suite_bit(CipherSuite::AuthOnly);
         case Protection::None: return suite_bit(CipherSuite::None);
     }
     return 0;
 }
 
-std::uint8_t supported_suites(bool allow_aes_gcm) noexcept {
+std::uint8_t supported_suites(bool allow_aes_gcm, bool allow_aegis) noexcept {
     std::uint8_t mask = suite_bit(CipherSuite::ChaCha20Poly1305);
     if (allow_aes_gcm && suite_available(CipherSuite::Aes256Gcm)) mask |= suite_bit(CipherSuite::Aes256Gcm);
+    if (allow_aegis && suite_available(CipherSuite::Aegis128L)) mask |= suite_bit(CipherSuite::Aegis128L);
     return mask;
 }
 
@@ -68,6 +77,8 @@ void set_rekey_shift(unsigned shift) noexcept {
 }
 
 void set_integrity_limit(std::uint64_t limit) noexcept { g_integrity_limit.store(limit, std::memory_order_relaxed); }
+
+bool set_wide_aes(bool enabled) noexcept { return aes_gcm::set_wide(enabled); }
 
 }  // namespace testing
 
@@ -160,6 +171,12 @@ void CipherState::seal(std::uint64_t sequence, BufferView associated, const Byte
         aes_gcm::seal(aes_.data(), nonce.data(), associated.data(), associated.size(), plain, size, cipher, tag);
         return;
     }
+    if (suite_ == CipherSuite::Aegis128L) {
+        // The first half of the 32-byte session key, which is the output of a PRF.
+        aes_gcm::aegis_seal(key_.data(), make_wide_nonce(sequence).data(), associated.data(), associated.size(), plain,
+                            size, cipher, tag);
+        return;
+    }
     crypto_aead_ctx context;
     crypto_aead_init_ietf(&context, key_.data(), nonce.data());
     crypto_aead_write(&context, cipher, tag, associated.data(), associated.size(), plain, size);
@@ -191,6 +208,10 @@ bool CipherState::open(std::uint64_t sequence, BufferView associated, const Byte
     if (suite_ == CipherSuite::Aes256Gcm) {
         return aes_gcm::open(aes_.data(), nonce.data(), associated.data(), associated.size(), cipher, size, tag,
                              plain);
+    }
+    if (suite_ == CipherSuite::Aegis128L) {
+        return aes_gcm::aegis_open(key_.data(), make_wide_nonce(sequence).data(), associated.data(), associated.size(),
+                                   cipher, size, tag, plain);
     }
     crypto_aead_ctx context;
     crypto_aead_init_ietf(&context, key_.data(), nonce.data());

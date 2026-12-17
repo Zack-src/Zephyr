@@ -247,7 +247,7 @@ void bench_micro() {
     std::array<Byte, kHeaderSize> header{};
     std::array<Byte, kTagSize> tag{};
 
-    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm, CipherSuite::AuthOnly, CipherSuite::None}) {
+    for (const CipherSuite suite : {CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm, CipherSuite::Aegis128L, CipherSuite::AuthOnly, CipherSuite::None}) {
     if (!suite_available(suite)) continue;
     CipherState cipher;
     cipher.init(key, suite);
@@ -267,7 +267,7 @@ void bench_micro() {
         if (!authentic) std::cout << "  aead open failed, measurement invalid\n";
         const double mib = static_cast<double>(size) / (1024.0 * 1024.0) / (seal_ns / 1e9);
         const std::string name =
-            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : suite == CipherSuite::AuthOnly ? "mac-only/"
+            std::string(suite == CipherSuite::Aes256Gcm ? "aead-aes/" : suite == CipherSuite::Aegis128L ? "aead-aegis/" : suite == CipherSuite::AuthOnly ? "mac-only/"
                         : suite == CipherSuite::None ? "plain/" : "aead/") + std::to_string(size);
         record("micro", name, "seal", seal_ns, "ns");
         record("micro", name, "open", open_ns, "ns");

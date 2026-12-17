@@ -1,6 +1,9 @@
 #pragma once
 
 #include <array>
+#include <chrono>
+#include <map>
+#include <optional>
 
 #include "zephyr/core/result.hpp"
 #include "zephyr/core/types.hpp"
@@ -25,6 +28,9 @@ public:
     static constexpr std::size_t kFinishSize = 96;
     // Bit of the offer byte: the initiator mixes a pre-shared key into the keys.
     static constexpr std::uint8_t kPskFlag = 0x80;
+    // Bit of the offer byte: the initiator would take a session ticket. Older peers ignore it.
+    static constexpr std::uint8_t kTicketFlag = 0x40;
+    using Secret = std::array<Byte, 32>;
 
     // psk: a key both ends hold beforehand (null: none). It is mixed into the session keys, so a peer without it cannot
     // derive them even with the right identity, and the offer says a key is used: both ends must agree, or the
@@ -50,6 +56,9 @@ public:
     const PublicKey& peer_identity() const noexcept { return peer_identity_; }
     const SessionKeys& keys() const noexcept { return keys_; }
     CipherSuite suite() const noexcept { return suite_; }
+    bool ticket_requested() const noexcept { return (offered_ & kTicketFlag) != 0; }
+    // What a later session can be resumed from: known to both ends, and independent of the session keys.
+    Secret resumption_secret() const noexcept;
 
 private:
     bool derive_keys();
@@ -64,11 +73,87 @@ private:
     std::array<Byte, 32> psk_{};
     bool has_psk_ = false;
     KeyPolicy key_policy_;
-    std::uint8_t offered_ = 0;  // suites offered by the initiator (bits 0-3), and the PSK flag (kPskFlag)
+    std::uint8_t offered_ = 0;  // suites offered by the initiator (bits 0-4), and the PSK flag (kPskFlag)
     std::uint8_t own_suites_ = 0;
     CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
     PublicKey peer_identity_{};
     SessionKeys keys_{};
+};
+
+// Session tickets, responder side. A ticket holds the resumption secret and the initiator's identity, sealed under a
+// key only this object knows, so the responder keeps no state per ticket issued. It is good once, until it expires, and
+// dies with the object (a restarted node refuses the tickets of the previous one). Not thread-safe.
+class TicketKeeper {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kTicketSize = 24 + 16 + 88;  // nonce, tag, sealed contents
+    using Ticket = std::array<Byte, kTicketSize>;
+
+    struct Contents {
+        Handshake::Secret secret{};
+        PublicKey initiator{};
+        std::uint64_t expires = 0;  // milliseconds of Clock
+        std::array<Byte, 16> id{};
+    };
+
+    TicketKeeper();
+    TicketKeeper(const TicketKeeper&) = delete;
+    TicketKeeper& operator=(const TicketKeeper&) = delete;
+    ~TicketKeeper();
+
+    Ticket issue(const Handshake::Secret& secret, const PublicKey& initiator, Clock::time_point expires) const;
+    // Empty when the ticket is not one of ours, was altered, or has expired.
+    std::optional<Contents> read(const Byte* ticket, Clock::time_point now) const;
+    // Marks the ticket used; false when it already was, or when too many are remembered to tell.
+    bool spend(const Contents& contents, Clock::time_point now);
+
+private:
+    static constexpr std::size_t kMaxSpent = 65536;
+    Handshake::Secret key_{};
+    std::map<std::array<Byte, 16>, std::uint64_t> spent_;
+};
+
+// The handshake of a resumed session: a fresh X25519 exchange, authenticated by the resumption secret in place of the two
+// signatures. One round trip, no data before it ends (nothing here can be replayed into the application), and forward
+// secret: the ticket key alone opens no traffic.
+class Resumption {
+public:
+    static constexpr std::size_t kInitSize = 32 + 1 + 1 + TicketKeeper::kTicketSize + 16;
+    static constexpr std::size_t kResponseSize = 32 + 1 + 16;
+
+    // Initiator. offered: the suite mask.
+    Resumption(const Handshake::Secret& secret, const TicketKeeper::Ticket& ticket, std::uint8_t offered,
+               const KeyPolicy& policy);
+    // Responder, for an init whose ticket TicketKeeper::read accepted.
+    explicit Resumption(const Handshake::Secret& secret);
+    Resumption(const Resumption&) = delete;
+    Resumption& operator=(const Resumption&) = delete;
+    ~Resumption();
+
+    static const Byte* ticket_of(const Byte* init) noexcept { return init + 34; }
+    // True when the init was made by someone who holds the secret. Changes nothing.
+    bool authentic(BufferView init) const noexcept;
+
+    const std::array<Byte, kInitSize>& init() const noexcept { return init_; }
+    Result<std::array<Byte, kResponseSize>> respond(BufferView init, std::uint8_t own_suites);
+    Result<void> finish(BufferView response);
+
+    const SessionKeys& keys() const noexcept { return keys_; }
+    CipherSuite suite() const noexcept { return suite_; }
+    const KeyPolicy& key_policy() const noexcept { return key_policy_; }
+    const Handshake::Secret& next_secret() const noexcept { return next_secret_; }
+
+private:
+    bool derive(const std::array<Byte, 32>& remote, bool initiator, std::array<Byte, 16>& confirmation);
+
+    Handshake::Secret secret_{};
+    std::array<Byte, 32> ephemeral_secret_{};
+    std::array<Byte, 32> responder_{};
+    std::array<Byte, kInitSize> init_{};
+    CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
+    KeyPolicy key_policy_;
+    SessionKeys keys_{};
+    Handshake::Secret next_secret_{};
 };
 
 // A fresh key exchange inside an established session: new ephemeral X25519 keys, signed by both identities, give new keys

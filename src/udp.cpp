@@ -34,7 +34,7 @@ void store_be32(Byte* out, std::uint32_t v) {
 
 bool is_handshake(PacketKind kind) {
     return kind == PacketKind::HandshakeInit || kind == PacketKind::HandshakeResponse ||
-           kind == PacketKind::HandshakeFinish;
+           kind == PacketKind::HandshakeFinish || kind == PacketKind::ResumeInit || kind == PacketKind::ResumeResponse;
 }
 
 // May a packet of new data go out? With congestion control: fewer packets in flight than the window, and room left in
@@ -131,9 +131,10 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
         Scope scope(*this, loop_outbox_);
         Peer* peer = find_udp_peer(from);
 
-        if (header->kind == PacketKind::HandshakeInit) {
+        if (header->kind == PacketKind::HandshakeInit || header->kind == PacketKind::ResumeInit) {
+            const std::size_t expected = header->kind == PacketKind::HandshakeInit ? Handshake::kInitSize : Resumption::kInitSize;
             const auto responder = [&]() -> Peer* {
-                if (header->length != Handshake::kInitSize) return nullptr;
+                if (header->length != expected) return nullptr;
                 if (peer == nullptr) {
                     if (pending_handshakes() >= config_.max_pending_handshakes) return nullptr;
                     Peer& created = create_peer(Transport::Udp, from, false);
@@ -142,7 +143,7 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                 }
                 if (peer->phase == Peer::Phase::Established) return nullptr;
                 if (peer->initiator) {
-                    if (!peer->handshake || peer->keys_ready) return nullptr;
+                    if (header->kind == PacketKind::ResumeInit || !peer->handshake || peer->keys_ready) return nullptr;
                     const auto& ours = peer->handshake->ephemeral_public();
                     if (std::memcmp(ours.data(), data + kHeaderSize, ours.size()) <= 0) return nullptr;
                     peer->initiator = false;
@@ -164,13 +165,16 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
     // The receive state is the loop thread's own, and the loop alone reaps peers: open without the lock.
     if (sealed != nullptr) {
         const Opened opened = open_sealed(*sealed, *header, data, nullptr);
-        std::lock_guard lock(mutex_);
-        Scope scope(*this, loop_outbox_);
-        rx_from_ = from;
-        on_opened(*sealed, *header, opened, data + kHeaderSize, nullptr);
-        if (opened == Opened::Ok && !(sealed->remote == from) && sealed->phase == Peer::Phase::Established) {
-            path_seen(*sealed, from);
+        {
+            std::lock_guard lock(mutex_);
+            Scope scope(*this, loop_outbox_);
+            rx_from_ = from;
+            on_opened(*sealed, *header, opened, data + kHeaderSize, nullptr);
+            if (opened == Opened::Ok && !(sealed->remote == from) && sealed->phase == Peer::Phase::Established) {
+                path_seen(*sealed, from);
+            }
         }
+        if (rx_pending_.peer != nullptr) deliver_pending();
     }
     execute(loop_outbox_);
 }

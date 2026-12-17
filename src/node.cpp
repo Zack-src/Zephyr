@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "node_impl.hpp"
+#include "zephyr/pipeline/compression.hpp"
 #include "zephyr/core/endian.hpp"
 
 #ifdef __linux__
@@ -148,6 +149,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.key_exchanges = get(key_exchanges);
     out.key_exchange_failures = get(key_exchange_failures);
     out.nat_keepalives = get(nat_keepalives);
+    out.sessions_resumed = sessions_resumed.load(std::memory_order_relaxed);
     out.migrations = get(migrations);
     out.mtu_probes = get(mtu_probes);
     out.path_challenges = get(path_challenges);
@@ -443,6 +445,15 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
 
 void NodeImpl::emit(Event&& event) {
     std::lock_guard lock(events_mutex_);
+    events_.push_back(std::move(event));
+    events_pending_.store(true, std::memory_order_relaxed);
+}
+
+// close_peer sets the phase before it emits Disconnected, so checking it under events_mutex_ keeps a message from
+// landing behind the end of its session.
+void NodeImpl::emit_message(const Peer& peer, Event&& event) {
+    std::lock_guard lock(events_mutex_);
+    if (peer.phase != Peer::Phase::Established) return;
     events_.push_back(std::move(event));
     events_pending_.store(true, std::memory_order_relaxed);
 }
@@ -824,6 +835,7 @@ void NodeImpl::establish(Peer& peer) {
     peer.phase = Peer::Phase::Established;
     peer.handshake.reset();
     peer.handshake_packet.clear();
+    if (peer.resumed) bump(stats_.sessions_resumed);
     peer.last_rx = now_;
     if (peer.handshake_rtt) seed_rtt(peer, *peer.handshake_rtt);
     init_mtu(peer);
