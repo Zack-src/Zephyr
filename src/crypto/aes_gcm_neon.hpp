@@ -6,7 +6,11 @@
 
 using __m128i = uint8x16_t;
 
+#if defined(_MSC_VER)
+#define ZEPHYR_NEON_INLINE __forceinline
+#else
 #define ZEPHYR_NEON_INLINE ZEPHYR_AES_TARGET inline __attribute__((always_inline))
+#endif
 
 ZEPHYR_NEON_INLINE __m128i _mm_setzero_si128() { return vdupq_n_u8(0); }
 ZEPHYR_NEON_INLINE __m128i _mm_xor_si128(__m128i a, __m128i b) { return veorq_u8(a, b); }
@@ -53,9 +57,13 @@ ZEPHYR_NEON_INLINE __m128i neon_broadcast32(__m128i a) {
 }
 template <int Selector>
 ZEPHYR_NEON_INLINE __m128i neon_clmul(__m128i a, __m128i b) {
-    const poly64_t x = static_cast<poly64_t>(vgetq_lane_u64(vreinterpretq_u64_u8(a), Selector & 1));
-    const poly64_t y = static_cast<poly64_t>(vgetq_lane_u64(vreinterpretq_u64_u8(b), (Selector >> 4) & 1));
-    return vreinterpretq_u8_p128(vmull_p64(x, y));
+    const std::uint64_t x = vgetq_lane_u64(vreinterpretq_u64_u8(a), Selector & 1);
+    const std::uint64_t y = vgetq_lane_u64(vreinterpretq_u64_u8(b), (Selector >> 4) & 1);
+#if defined(_MSC_VER)
+    return vmull_p64(vcreate_u64(x), vcreate_u64(y));  // MSVC has one type for all 128-bit vectors
+#else
+    return vreinterpretq_u8_p128(vmull_p64(static_cast<poly64_t>(x), static_cast<poly64_t>(y)));
+#endif
 }
 
 #define _mm_slli_si128(a, n) neon_slli_bytes<(n)>(a)

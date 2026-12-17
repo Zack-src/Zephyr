@@ -14,6 +14,14 @@
 #else
 #include <cpuid.h>
 #endif
+#elif defined(_M_ARM64) && defined(_MSC_VER) && !defined(__clang__)
+#define ZEPHYR_AES_ARM 1
+#include <arm64_neon.h>
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #elif defined(__aarch64__) && !defined(_MSC_VER) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
     (defined(__linux__) || defined(__APPLE__))
 #define ZEPHYR_AES_ARM 1
@@ -291,11 +299,133 @@ ZEPHYR_VAES_TARGET __m128i keystream_wide(const Context& context, __m128i counte
     _mm256_zeroupper();
     return counter;
 }
+#ifdef ZEPHYR_AES_AVX512
+// 512-bit path: four blocks per register. Compiled in only with ZEPHYR_AES_AVX512 (CMake: -DZEPHYR_AVX512=ON), and used
+// only where the CPU and the system support it. Same output as the other two paths; shorter runs and tails go to them.
+#if defined(_MSC_VER)
+#define ZEPHYR_AVX512_TARGET
+#else
+#define ZEPHYR_AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx2,vaes,vpclmulqdq,aes,pclmul,ssse3,sse4.1")))
+#endif
+
+constexpr std::size_t k512Minimum = 512;
+
+bool detect_512() {
+    if (!wide_supported()) return false;
+    unsigned ebx7 = 0;
+#if defined(_MSC_VER)
+    int regs[4];
+    __cpuidex(regs, 7, 0);
+    ebx7 = static_cast<unsigned>(regs[1]);
+    const unsigned long long xcr0 = _xgetbv(0);
+#else
+    unsigned eax = 0;
+    unsigned ecx = 0;
+    unsigned edx = 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx7, &ecx, &edx)) return false;
+    unsigned xcr0_low = 0;
+    unsigned xcr0_high = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_low), "=d"(xcr0_high) : "c"(0));
+    const unsigned long long xcr0 = xcr0_low;
+#endif
+    // The system must also save the mask registers and all of the 512-bit state.
+    if ((xcr0 & 0xE6) != 0xE6) return false;
+    constexpr unsigned kAvx512f = 1U << 16;
+    constexpr unsigned kAvx512bw = 1U << 30;
+    return (ebx7 & (kAvx512f | kAvx512bw)) == (kAvx512f | kAvx512bw);
+}
+
+inline bool use_512() {
+    static const bool supported = detect_512();
+    return supported && use_wide();
+}
+
+ZEPHYR_AVX512_TARGET inline __m512i reverse4(__m512i value) {
+    const __m512i mask = _mm512_broadcast_i32x4(_mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+    return _mm512_shuffle_epi8(value, mask);
+}
+
+ZEPHYR_AVX512_TARGET inline __m128i fold_four(__m512i value) {
+    const __m256i halves = _mm256_xor_si256(_mm512_castsi512_si256(value), _mm512_extracti64x4_epi64(value, 1));
+    return _mm_xor_si128(_mm256_castsi256_si128(halves), _mm256_extracti128_si256(halves, 1));
+}
+
+// `groups` runs of 128 bytes, one reduction per run.
+ZEPHYR_AVX512_TARGET __m128i absorb_512(const Context& context, __m128i state, const Byte* data, std::size_t groups) {
+    __m512i h0 = _mm512_loadu_si512(&context.power[4]);
+    __m512i h1 = _mm512_loadu_si512(&context.power[0]);
+    h0 = _mm512_shuffle_i64x2(h0, h0, 0x1B);  // H^8, H^7, H^6, H^5
+    h1 = _mm512_shuffle_i64x2(h1, h1, 0x1B);  // H^4, H^3, H^2, H^1
+    for (; groups != 0; --groups, data += 128) {
+        const __m512i first = _mm512_inserti32x4(_mm512_setzero_si512(), state, 0);
+        const __m512i d0 = _mm512_xor_si512(reverse4(_mm512_loadu_si512(data)), first);
+        const __m512i d1 = reverse4(_mm512_loadu_si512(data + 64));
+#define ZEPHYR_CLMUL_512(selector) \
+    fold_four(_mm512_xor_si512(_mm512_clmulepi64_epi128(d0, h0, selector), _mm512_clmulepi64_epi128(d1, h1, selector)))
+        const __m128i p0 = ZEPHYR_CLMUL_512(0x00);
+        const __m128i p3 = ZEPHYR_CLMUL_512(0x11);
+        const __m128i middle = _mm_xor_si128(ZEPHYR_CLMUL_512(0x10), ZEPHYR_CLMUL_512(0x01));
+#undef ZEPHYR_CLMUL_512
+        state = reduce(_mm_xor_si128(p0, _mm_slli_si128(middle, 8)), _mm_xor_si128(p3, _mm_srli_si128(middle, 8)));
+    }
+    _mm256_zeroupper();
+    return state;
+}
+
+// Counter mode over `groups` runs of 256 bytes; returns the counter of the block after them.
+ZEPHYR_AVX512_TARGET __m128i keystream_512(const Context& context, __m128i counter, const Byte* in, std::size_t groups,
+                                           Byte* out) {
+    const __m512i four = _mm512_broadcast_i32x4(_mm_set_epi32(0, 0, 0, 4));
+    __m512i counters = _mm512_add_epi32(_mm512_broadcast_i32x4(counter),
+                                        _mm512_set_epi32(0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0));
+    for (; groups != 0; --groups, in += 256, out += 256) {
+        __m512i b0 = reverse4(counters);
+        counters = _mm512_add_epi32(counters, four);
+        __m512i b1 = reverse4(counters);
+        counters = _mm512_add_epi32(counters, four);
+        __m512i b2 = reverse4(counters);
+        counters = _mm512_add_epi32(counters, four);
+        __m512i b3 = reverse4(counters);
+        counters = _mm512_add_epi32(counters, four);
+        __m512i key = _mm512_broadcast_i32x4(context.round_key[0]);
+        b0 = _mm512_xor_si512(b0, key);
+        b1 = _mm512_xor_si512(b1, key);
+        b2 = _mm512_xor_si512(b2, key);
+        b3 = _mm512_xor_si512(b3, key);
+        for (int round = 1; round < 14; ++round) {
+            key = _mm512_broadcast_i32x4(context.round_key[round]);
+            b0 = _mm512_aesenc_epi128(b0, key);
+            b1 = _mm512_aesenc_epi128(b1, key);
+            b2 = _mm512_aesenc_epi128(b2, key);
+            b3 = _mm512_aesenc_epi128(b3, key);
+        }
+        key = _mm512_broadcast_i32x4(context.round_key[14]);
+        b0 = _mm512_aesenclast_epi128(b0, key);
+        b1 = _mm512_aesenclast_epi128(b1, key);
+        b2 = _mm512_aesenclast_epi128(b2, key);
+        b3 = _mm512_aesenclast_epi128(b3, key);
+        _mm512_storeu_si512(out, _mm512_xor_si512(b0, _mm512_loadu_si512(in)));
+        _mm512_storeu_si512(out + 64, _mm512_xor_si512(b1, _mm512_loadu_si512(in + 64)));
+        _mm512_storeu_si512(out + 128, _mm512_xor_si512(b2, _mm512_loadu_si512(in + 128)));
+        _mm512_storeu_si512(out + 192, _mm512_xor_si512(b3, _mm512_loadu_si512(in + 192)));
+    }
+    counter = _mm512_castsi512_si128(counters);
+    _mm256_zeroupper();
+    return counter;
+}
+#endif  // ZEPHYR_AES_AVX512
 #endif  // ZEPHYR_AES_X86
 
 // Absorbs size bytes, zero-padding the last block; four blocks share one reduction.
 ZEPHYR_AES_TARGET __m128i absorb(const Context& context, __m128i state, const Byte* data, std::size_t size) {
 #ifdef ZEPHYR_AES_X86
+#ifdef ZEPHYR_AES_AVX512
+    if (size >= k512Minimum && use_512()) {
+        state = absorb_512(context, state, data, size / 128);
+        data += size & ~std::size_t{127};
+        size &= 127;
+    }
+#endif
     if (size >= kWideMinimum && use_wide()) {
         state = absorb_wide(context, state, data, size / 128);
         data += size & ~std::size_t{127};
@@ -339,6 +469,14 @@ ZEPHYR_AES_TARGET void apply_keystream(const Context& context, __m128i counter, 
                                        Byte* out) {
     const __m128i one = _mm_set_epi32(0, 0, 0, 1);
 #ifdef ZEPHYR_AES_X86
+#ifdef ZEPHYR_AES_AVX512
+    if (size >= k512Minimum && use_512()) {
+        counter = keystream_512(context, counter, in, size / 256, out);
+        in += size & ~std::size_t{255};
+        out += size & ~std::size_t{255};
+        size &= 255;
+    }
+#endif
     if (size >= kWideMinimum && use_wide()) {
         counter = keystream_wide(context, counter, in, size / 128, out);
         in += size & ~std::size_t{127};
@@ -420,7 +558,9 @@ ZEPHYR_AES_TARGET __m128i compute_tag(const Context& context, const Nonce& nonce
 
 #ifdef ZEPHYR_AES_ARM
 bool detect() {
-#if defined(__APPLE__)
+#if defined(_MSC_VER)
+    return IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0;
+#elif defined(__APPLE__)
     return true;  // every 64-bit Apple CPU has AES and PMULL
 #else
     const unsigned long caps = getauxval(AT_HWCAP);

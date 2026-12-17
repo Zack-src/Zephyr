@@ -85,6 +85,11 @@ bool set_wide_aes(bool enabled) noexcept;
 
 unsigned rekey_shift() noexcept;
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padding after the aligned AES context: intended
+#endif
+
 // The key of one epoch of one direction. Immutable once initialized, so a sealer outside the node lock can use it.
 class CipherState {
 public:
@@ -238,6 +243,10 @@ private:
     bool per_message_ = false;
     bool previous_ = false;
 };
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 class ReplayWindow {
 public:
