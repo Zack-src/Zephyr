@@ -10,9 +10,9 @@ Aucune dépendance à installer : [Monocypher](https://monocypher.org) (X25519, 
 |---|---|
 | CMake (>= 3.22) | `cmake -S . -B build/cmake && cmake --build build/cmake --config Release` puis `ctest --test-dir build/cmake -C Release` |
 | make (Linux, macOS, MinGW) | `make -j` · `make test` · `make BUILD=debug` · `make install PREFIX=/usr/local` |
-| Visual Studio 2022 | ouvrir `Zephyr.sln` (x64, Debug/Release), ou `msbuild Zephyr.sln -p:Configuration=Release -p:Platform=x64` |
+| Visual Studio 2022 | `cmake -S . -B build/vs -G "Visual Studio 17 2022" -A x64` puis ouvrir `build/vs/Zephyr.sln`, ou `cmake --build build/vs --config Release` |
 
-Les binaires atterrissent dans `build/cmake`, `build/make/<mode>/bin` ou `build/vs/x64/<config>/bin`. Les avertissements sont traités en erreurs (`-Wall -Wextra -Werror`, `/W4 /WX`).
+Les binaires atterrissent dans `build/cmake`, `build/make/<mode>/bin` ou `build/vs`. Les avertissements sont traités en erreurs (`-Wall -Wextra -Werror`, `/W4 /WX`).
 
 Utilisation depuis un autre projet CMake :
 
@@ -223,4 +223,4 @@ dépannage) : `docs/TEST_REEL.md`. Ce qui reste à faire : `docs/ROADMAP.md`.
 - IPv6 : `NodeConfig::enable_ipv6` (désactivé par défaut). Les sockets TCP et UDP deviennent double pile : `bind_address` `0.0.0.0` (le défaut) veut alors dire `::`, un pair IPv4 apparaît comme un `Endpoint` IPv4 (jamais `::ffff:a.b.c.d`). Les adresses IPv6 s'écrivent `[adresse]:port`. `connect("nom:port")` essaie toutes les adresses d'un nom, IPv6 d'abord : en UDP toutes à la fois (la première poignée de main qui aboutit gagne, `connect_candidates`), en TCP à la suite. Rendez-vous, relais et STUN prennent des adresses IPv6 (format de fil avec un octet de famille). Les sondes ont `--ipv6`. Pas encore d'adresse locale IPv6 dans le hole punching manuel de bout en bout sur un vrai réseau : à essayer, voir `docs/TEST_REEL.md`.
 - UDP : messages limités à 64 fragments pleins (~84 Kio). Paquets jusqu'à la MTU du chemin (1 472 octets sur Ethernet IPv4, 1 400 pour un relais) : la découverte est activée par défaut (`NodeConfig::mtu_discovery`). Contrôle de congestion sans pacing par défaut : une montée en charge envoie des rafales (voir `docs/PROTOCOL.md`, section 5), et sur une file d'attente très courte le débit fiable reste sous celui de la fenêtre fixe. QUIC n'est pas implémenté. Le relais ne transporte que de l'UDP et plafonne le débit par IP (5 000 datagrammes/s par défaut).
 - Le hole punching suppose que les deux pairs connaissent leurs adresses publiques respectives (via STUN puis un canal de signalisation à fournir par l'application) et appellent `connect` en même temps.
-- L'API est à base de callbacks ; pas d'adaptation coroutines pour l'instant.
+- L'API de `Node` est à base de callbacks ; l'adaptation coroutines est à part, dans `zephyr/extras/coro.hpp`.
