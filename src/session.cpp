@@ -318,7 +318,7 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
     }
 
     const std::size_t size = header.length - kTagSize;
-    peer.last_rx = now_;
+    peer.last_rx = now();
     if (peer.phase == Peer::Phase::Handshaking && (peer.initiator || peer.resumed)) {
         establish(peer);
         issue_ticket(peer);
@@ -434,7 +434,7 @@ void NodeImpl::retire_old_keys(Peer& peer) {
 void NodeImpl::send_fresh(Peer& peer, PacketKind kind, const Byte* body, std::size_t size) {
     peer.fresh.packet.assign(body, body + size);
     peer.fresh.packet_kind = kind;
-    peer.fresh.sent = now_;
+    peer.fresh.sent = now();
     send_sealed(peer, kind, 0, body, size);
 }
 
@@ -444,7 +444,7 @@ void NodeImpl::finish_fresh_keys(Peer& peer) {
     fresh.packet.clear();
     fresh.phase = Phase::Idle;
     if (!peer.initiator) fresh.wanted = false;
-    fresh.started = now_;
+    fresh.started = now();
 }
 
 // Gives up on an exchange before the sending keys changed (or after, for a responder that never heard back).
@@ -456,7 +456,7 @@ void NodeImpl::abandon_fresh_keys(Peer& peer, bool failed) {
     peer.fresh.rekey.reset();
     peer.fresh.packet.clear();
     peer.fresh.phase = Phase::Idle;
-    peer.fresh.started = now_;  // try again after another interval, not at once
+    peer.fresh.started = now();  // try again after another interval, not at once
     if (failed) bump(stats_.key_exchange_failures);
 }
 
@@ -466,7 +466,7 @@ bool NodeImpl::start_fresh_keys(Peer& peer) {
         // Only the connecting side starts it: ask, and ask again until it happens (see fresh_keys_tick).
         peer.fresh.wanted = true;
         peer.fresh.attempts = 0;
-        peer.fresh.asked = now_;
+        peer.fresh.asked = now();
         send_sealed(peer, PacketKind::RekeyRequest, 0, nullptr, 0);
         return true;
     }
@@ -500,12 +500,12 @@ void NodeImpl::prepare_next_keys(Peer& peer, std::uint64_t from) {
     next.expected = from;
     next.start = from;
     peer.alt = Peer::Alt::Next;
-    peer.alt_since = now_;
+    peer.alt_since = now();
 }
 
 void NodeImpl::switch_sending_keys(Peer& peer, std::uint64_t from) {
     peer.tx.renew(peer.fresh.rekey->keys().send, from);
-    peer.epoch_started = now_;
+    peer.epoch_started = now();
     ++peer.fresh.count;
     bump(stats_.key_exchanges);
 }
@@ -714,7 +714,7 @@ void NodeImpl::deliver_pending() {
     }
     if (!pending.eliciting) return;
     // A packet out of order, or a piece received before, asks for an ack at once: the sender may be repairing a loss.
-    std::lock_guard lock(mutex_);
+    SendLock sending(peer.send_mutex);
     Scope scope(*this, loop_outbox_);
     if (peer.phase == Peer::Phase::Established) schedule_ack(peer, !pending.expected || duplicate);
 }
@@ -979,14 +979,14 @@ std::uint64_t NodeImpl::encode_sealed(Peer& peer, PacketKind kind, std::uint8_t 
     header.length = static_cast<std::uint32_t>(body_size + kTagSize);
     const std::uint64_t epoch = peer.tx.epoch();
     // Rotation by time: after the interval, the first packet starts a new epoch (the old key is wiped at once).
-    if (peer.rekey_every.count() > 0 && now_ - peer.epoch_started >= peer.rekey_every) [[unlikely]] peer.tx.rotate();
+    if (peer.rekey_every.count() > 0 && now() - peer.epoch_started >= peer.rekey_every) [[unlikely]] peer.tx.rotate();
     header.sequence = peer.tx.next_sequence(sequence_units(header.length));
     if (peer.tx.epoch() != epoch) [[unlikely]] {
         bump(stats_.key_updates, peer.tx.epoch() - epoch);
-        peer.epoch_started = now_;
+        peer.epoch_started = now();
     }
     encode_header(header, frame);
-    peer.last_tx = now_;
+    peer.last_tx = now();
     return header.sequence;
 }
 

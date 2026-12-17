@@ -84,17 +84,14 @@ void NodeImpl::read_udp(bool waited) {
 
 void NodeImpl::flush_acks() {
     if (ack_now_.empty()) return;
-    {
-        std::lock_guard lock(mutex_);
+    for (const PeerId id : ack_now_) {
+        const std::shared_ptr<Peer> peer = share_peer(id);
+        if (!peer) continue;
+        SendLock sending(peer->send_mutex);
         Scope scope(*this, loop_outbox_);
-        for (const PeerId id : ack_now_) {
-            Peer* peer = find_peer(id);
-            if (peer != nullptr && peer->phase == Peer::Phase::Established && peer->reliability.ack_now) {
-                send_ack(*peer);
-            }
-        }
-        ack_now_.clear();
+        if (peer->phase == Peer::Phase::Established && peer->reliability.ack_now) send_ack(*peer);
     }
+    ack_now_.clear();
     execute(loop_outbox_);
 }
 
@@ -152,8 +149,12 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                 }
                 return peer;
             }();
-            if (responder != nullptr) on_handshake(*responder, *header, data + kHeaderSize);
+            if (responder != nullptr) {
+                SendLock sending(responder->send_mutex);
+                on_handshake(*responder, *header, data + kHeaderSize);
+            }
         } else if (peer != nullptr) {
+            SendLock sending(peer->send_mutex);
             if (header->length <= kHandshakeMaxBody) on_handshake(*peer, *header, data + kHeaderSize);
         }
     }
@@ -165,8 +166,21 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
     // The receive state is the loop thread's own, and the loop alone reaps peers: open without the lock.
     if (sealed != nullptr) {
         const Opened opened = open_sealed(*sealed, *header, data, nullptr);
-        {
+        // Data and acks of an established session, from where it lives, only touch that session: its lock is enough.
+        // Everything else (the first packet, control packets, a new address, a failure) goes through mutex_.
+        const bool plain_traffic = opened == Opened::Ok && !sealed->promoted && sealed->remote == from &&
+                                   sealed->phase == Peer::Phase::Established &&
+                                   (header->kind == PacketKind::Data || header->kind == PacketKind::Ack);
+        if (plain_traffic) {
+            SendLock sending(sealed->send_mutex);
+            Scope scope(*this, loop_outbox_);
+            if (sealed->phase == Peer::Phase::Established) {
+                sealed->last_rx = now();
+                on_packet(*sealed, *header, data + kHeaderSize, header->length - kTagSize);
+            }
+        } else {
             std::lock_guard lock(mutex_);
+            SendLock sending(sealed->send_mutex);
             Scope scope(*this, loop_outbox_);
             rx_from_ = from;
             on_opened(*sealed, *header, opened, data + kHeaderSize, nullptr);
@@ -577,15 +591,15 @@ void NodeImpl::path_seen(Peer& peer, const Endpoint& from) {
     if (!config_.allow_migration || peer.transport != Transport::Udp) return;
     if (peer.path_probe && peer.path_probe->to == from) {
         // Still validating this address: ask again, not more than every 100 ms (the challenge may have been lost).
-        if (now_ - peer.path_probe->sent < 100ms) return;
-        peer.path_probe->sent = now_;
+        if (now() - peer.path_probe->sent < 100ms) return;
+        peer.path_probe->sent = now();
         send_path_packet(peer, PacketKind::PathChallenge, peer.path_probe->token, from);
         return;
     }
     Peer::PathProbe probe;
     probe.to = from;
     random_bytes(probe.token);
-    probe.sent = now_;
+    probe.sent = now();
     peer.path_probe = probe;
     send_path_packet(peer, PacketKind::PathChallenge, probe.token, from);
 }
@@ -605,7 +619,7 @@ Result<void> NodeImpl::probe_path(PeerHandle handle, const Endpoint& candidate) 
             if (peer->transport != Transport::Udp || !config_.allow_migration || peer->remote == candidate) {
                 return Error::InvalidArgument;
             }
-            now_ = Clock::now();
+            SendLock sending(peer->send_mutex);
             path_seen(*peer, candidate);
             wake();
             return {};
@@ -736,7 +750,7 @@ Byte* NodeImpl::reserve_slot(Peer& peer) {
         push_batch(peer);
     }
     if (!out.buffer) out.buffer = pool_.acquire(kMaxFragments * kMaxDatagram);
-    mark_staged(peer, deferring_);
+    mark_staged(peer, deferring());
     return out.buffer.data() + out.used;
 }
 
@@ -770,7 +784,7 @@ Byte* NodeImpl::begin_frame(Peer& peer, const frames::Message& message) {
     if (stage.any_message) bump(stats_.messages_packed);
     stage.any_message = true;
     if (message.flags & frames::flags::kToEnd) stage.to_end = true;
-    mark_staged(peer, deferring_);
+    mark_staged(peer, deferring());
     return payload;
 }
 
@@ -783,9 +797,9 @@ void NodeImpl::close_packet(Peer& peer) {
     bool ack = false;
     if (rel.ack_pending && !rel.received.empty() && !stage.to_end) {
         std::uint64_t delay = 0;
-        if (now_ > rel.largest_received_at) {
+        if (now() > rel.largest_received_at) {
             delay = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(now_ - rel.largest_received_at).count());
+                std::chrono::duration_cast<std::chrono::microseconds>(now() - rel.largest_received_at).count());
         }
         const std::size_t size = frames::ack_size(rel.received.data(), rel.received.size(), delay);
         if (size <= packet_room(peer)) {
@@ -810,13 +824,13 @@ void NodeImpl::close_packet(Peer& peer) {
     batch_stage(peer, kHeaderSize + stage.open_size + kTagSize, stage.open_size, number, true);
     if (!stage.eliciting) return;
 
-    SentPacket& packet = rel.sent.launch(number, now_);
+    SentPacket& packet = rel.sent.launch(number, now());
     packet.chunks.swap(stage.chunks);
     stage.chunks.clear();
     for (const std::uint64_t id : packet.chunks) {
         if (!rel.retired(id)) rel.chunk(id).carrier = packet.index;
     }
-    rel.last_eliciting = now_;
+    rel.last_eliciting = now();
     stage.launched = true;
 }
 
@@ -847,8 +861,8 @@ void NodeImpl::push_batch(Peer& peer) {
     out.to = peer.send_override ? *peer.send_override : peer.remote;
     out.generation = io_generation_;
     account(out);
-    if (outbox_ != nullptr) {
-        outbox_->datagrams.push_back(std::move(out));
+    if (Context* c = context()) {
+        c->outbox->datagrams.push_back(std::move(out));
     } else {
         transmit(out);
     }
@@ -873,64 +887,88 @@ void NodeImpl::flush_peer(Peer& peer) {
 
 void NodeImpl::mark_staged(Peer& peer, bool deferred) {
     Staging& stage = peer.stage;
-    if (deferred) {
+    Context* c = context();
+    if (deferred || c == nullptr) {
         if (stage.deferred) return;
         stage.deferred = true;
-        deferred_peers_.push_back(peer.id);
+        {
+            std::lock_guard lock(deferred_mutex_);
+            deferred_peers_.push_back(peer.id);
+        }
         if (!on_loop_thread()) wake();
         return;
     }
     if (stage.listed) return;
     stage.listed = true;
-    staged_.push_back(&peer);
+    c->staged.push_back(&peer);
 }
 
 void NodeImpl::flush_staged() {
+    Context* c = context();
     // flush_peer stages nothing new, so the list does not grow while it is walked.
-    for (Peer* peer : staged_) {
+    for (Peer* peer : c->staged) {
+        SendLock sending(peer->send_mutex);
         peer->stage.listed = false;
         flush_peer(*peer);
     }
-    staged_.clear();
+    c->staged.clear();
 }
 
 // The loop sends Deferred packets at its next pass. During a flood of Deferred messages that would close a small
 // packet at every pass, so a packet less than half full stays open for up to kDeferredCoalesce after the previous
 // drain of that peer (the closed packets go out at once). The first Deferred send after a quiet period goes out at
-// the next pass, as before; flush() always sends everything.
+// the next pass, as before; flush() always sends everything. Called with mutex_ held.
 void NodeImpl::drain_deferred(bool coalesce) {
+    std::vector<PeerId> waiting;
+    {
+        std::lock_guard lock(deferred_mutex_);
+        waiting.swap(deferred_peers_);
+    }
     std::size_t kept = 0;
-    for (const PeerId id : deferred_peers_) {
+    for (const PeerId id : waiting) {
         Peer* peer = find_peer(id);
-        if (peer == nullptr || !peer->stage.deferred) continue;
+        if (peer == nullptr) continue;
+        SendLock sending(peer->send_mutex);
         Staging& stage = peer->stage;
+        if (!stage.deferred) continue;
         if (coalesce && stage.open && stage.open_size < payload_limit(*peer) / 2 &&
-            now_ - stage.drained_at < kDeferredCoalesce) {
+            now() - stage.drained_at < kDeferredCoalesce) {
             if (stage.out.count != 0) {
                 // The open packet moves to a fresh buffer, so the closed ones can leave.
                 const std::size_t bytes = kHeaderSize + stage.open_size;
-                std::memcpy(udp_tx_.data(), stage.out.buffer.data() + stage.out.used, bytes);
+                std::array<Byte, 2048> held;
+                std::memcpy(held.data(), stage.out.buffer.data() + stage.out.used, bytes);
                 stage.open = false;
                 push_batch(*peer);
                 stage.out.buffer = pool_.acquire(kMaxFragments * kMaxDatagram);
-                std::memcpy(stage.out.buffer.data(), udp_tx_.data(), bytes);
+                std::memcpy(stage.out.buffer.data(), held.data(), bytes);
                 stage.open = true;
             }
-            deferred_peers_[kept++] = id;
+            waiting[kept++] = id;
             continue;
         }
         stage.deferred = false;
-        stage.drained_at = now_;
+        stage.drained_at = now();
         flush_peer(*peer);
     }
-    deferred_peers_.resize(kept);
+    if (kept != 0) {
+        std::lock_guard lock(deferred_mutex_);
+        deferred_peers_.insert(deferred_peers_.end(), waiting.begin(), waiting.begin() + static_cast<std::ptrdiff_t>(kept));
+    }
 }
 
 Clock::time_point NodeImpl::deferred_deadline() const {
+    std::vector<PeerId> waiting;
+    {
+        std::lock_guard lock(deferred_mutex_);
+        if (deferred_peers_.empty()) return Clock::time_point::max();
+        waiting = deferred_peers_;
+    }
     Clock::time_point next = Clock::time_point::max();
-    for (const PeerId id : deferred_peers_) {
-        if (const Peer* peer = find_peer(id); peer != nullptr && peer->stage.deferred) {
-            next = std::min(next, peer->stage.drained_at + kDeferredCoalesce);
+    for (const PeerId id : waiting) {
+        if (const Peer* peer = find_peer(id)) {
+            SendLock sending(peer->send_mutex);
+            if (peer->stage.deferred) next = std::min(next, peer->stage.drained_at + kDeferredCoalesce);
         }
     }
     return next;
@@ -991,6 +1029,7 @@ void NodeImpl::account(OutBatch& batch) {
         batch.lossy = true;
         bump(stats_.send_calls, batch.count);
         std::uniform_real_distribution<double> dice(0.0, 1.0);
+        std::lock_guard rng(loss_mutex_);
         for (std::size_t i = 0; i < batch.count; ++i) batch.frames[i].drop = loss > 0.0 && dice(loss_rng_) < loss;
         return;
     }
@@ -1110,10 +1149,10 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         frame_flags |= frames::flags::kSequenced;
     }
 
-    deferring_ = has_flag(flags, SendFlags::Deferred);
+    set_deferring(has_flag(flags, SendFlags::Deferred));
     if (!reliable) {
         send_unreliable(peer, source, frame_flags, channel);
-        deferring_ = false;
+        set_deferring(false);
         return {};
     }
 
@@ -1133,7 +1172,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         count = piece_count(size, head, piece);
     }
     if (rel.chunks.size() + count > kMaxChunks || rel.stored_bytes + size > kMaxStoredBytes) {
-        deferring_ = false;
+        set_deferring(false);
         return Error::WouldBlock;
     }
 
@@ -1158,7 +1197,7 @@ Result<void> NodeImpl::send_udp(Peer& peer, const MessageSource& source, std::si
         if (rel.lanes) rel.lanes->push(channel, first_chunk + i);
     }
     fill(peer);
-    deferring_ = false;
+    set_deferring(false);
     return {};
 }
 
@@ -1253,7 +1292,10 @@ void NodeImpl::fill(Peer& peer) {
         const bool resend = !rel.resend.empty();
         if (!resend && !rel.unsent()) return;
         std::uint8_t lane = 0;
-        if (!resend && rel.lanes) lane = rel.lanes->pick(lane_table_);
+        if (!resend && rel.lanes) {
+            std::shared_lock table(lane_mutex_);
+            lane = rel.lanes->pick(lane_table_);
+        }
         const std::uint64_t id = resend ? rel.resend.front() : rel.lanes ? rel.lanes->front(lane) : rel.next_unsent;
         OutChunk& chunk = rel.chunk(id);
         const std::size_t need = frames::message_overhead(chunk.flags, chunk.length) + chunk.length;
@@ -1264,7 +1306,7 @@ void NodeImpl::fill(Peer& peer) {
         if (!(stage.open && stage.eliciting)) {
             // New data and retransmissions both wait for room in the window; only a probe may go past it.
             const bool room = window_open(rel) || (resend && !rel.cc.enabled() && rel.sent.can_launch(kSentRing - 1));
-            if (room && !rel.cc.pace(now_, rel.srtt)) {
+            if (room && !rel.cc.pace(now(), rel.srtt)) {
                 rel.cc.mark_limited();
                 return;
             }
@@ -1285,7 +1327,7 @@ void NodeImpl::fill(Peer& peer) {
         message.length = chunk.length;
         Byte* payload = begin_frame(peer, message);
         if (chunk.length != 0) std::memcpy(payload, chunk.data, chunk.length);
-        if (chunk.carrier == OutChunk::kUnsent) chunk.first_sent = now_;
+        if (chunk.carrier == OutChunk::kUnsent) chunk.first_sent = now();
         chunk.carrier = OutChunk::kInOpenPacket;
         stage.chunks.push_back(id);
         stage.eliciting = true;
@@ -1293,6 +1335,7 @@ void NodeImpl::fill(Peer& peer) {
             chunk.queued = false;
             rel.resend.pop_front();
         } else if (rel.lanes) {
+            std::shared_lock table(lane_mutex_);
             rel.lanes->pop(lane, chunk.length, lane_table_);
         } else {
             ++rel.next_unsent;
@@ -1336,7 +1379,7 @@ bool NodeImpl::record_received(Peer& peer, std::uint64_t number) {
     Reliability& rel = peer.reliability;
     auto& ranges = rel.received;
     const bool expected = ranges.empty() ? number == 0 : number == ranges[0].high + 1;
-    if (ranges.empty() || number > ranges[0].high) rel.largest_received_at = now_;
+    if (ranges.empty() || number > ranges[0].high) rel.largest_received_at = now();
 
     // ranges is descending: find the first range that starts at or below number.
     std::size_t i = 0;
@@ -1381,7 +1424,7 @@ void NodeImpl::schedule_ack(Peer& peer, bool immediate) {
     ++rel.unacked;
     if (!rel.ack_pending) {
         rel.ack_pending = true;
-        rel.ack_deadline = now_ + kAckDelay;
+        rel.ack_deadline = now() + kAckDelay;
     }
     if (immediate || rel.unacked >= kAckEvery) {
         if (!rx_batch_) {
@@ -1489,7 +1532,7 @@ void NodeImpl::on_ack(Peer& peer, const frames::Ack& ack) {
     if (peer.transport != Transport::Udp) return violation(peer);
     Reliability& rel = peer.reliability;
     SentWindow& sent = rel.sent;
-    const auto now = now_;
+    const auto now = this->now();
     bump(stats_.acks_received);
 
     std::uint64_t largest = rel.largest_acked;
@@ -1589,7 +1632,8 @@ void NodeImpl::probe(Peer& peer, Clock::time_point now) {
     Reliability& rel = peer.reliability;
     if (!rel.chunks.empty() && rel.chunks.front().carrier != OutChunk::kUnsent &&
         now - rel.chunks.front().first_sent > config_.idle_timeout) {
-        return close_peer(peer, Error::Timeout);
+        rel.expired = true;  // closing needs mutex_: run_reliability_timers does it
+        return;
     }
     const auto outstanding = [&](const SentPacket& packet) {
         return std::any_of(packet.chunks.begin(), packet.chunks.end(),

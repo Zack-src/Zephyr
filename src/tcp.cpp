@@ -178,7 +178,7 @@ void NodeImpl::complete_tx(Peer& peer, TxTicket& ticket) {
 }
 
 void NodeImpl::request_flush(Peer& peer) {
-    if (outbox_ != nullptr) outbox_->flushes.push_back(peer.shared_from_this());
+    if (Context* c = context()) c->outbox->flushes.push_back(peer.shared_from_this());
 }
 
 void NodeImpl::consume_tx(Peer& peer, std::size_t bytes) {
@@ -283,8 +283,8 @@ void NodeImpl::finish_tcp(TcpSend& job, const MessageSource& source, SendFlags f
         request_flush(peer);
     } else if (has_flag(flags, SendFlags::Deferred)) {
         if (!on_loop_thread()) wake();
-    } else if (job.idle && now_ - peer.last_direct_flush >= kDirectFlushSpacing) {
-        peer.last_direct_flush = now_;
+    } else if (job.idle && now() - peer.last_direct_flush >= kDirectFlushSpacing) {
+        peer.last_direct_flush = now();
         request_flush(peer);
     } else if (!on_loop_thread()) {
         wake();
