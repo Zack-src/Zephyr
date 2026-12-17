@@ -40,8 +40,6 @@ réduit à 1 280. Ces lignes restent à refaire sur de vraies connexions (opéra
 
 ### Rendez-vous et relais
 
-- Simuler des NAT avec des namespaces (les tests actuels utilisent de faux NAT en mémoire). M, Sonnet. Seulement si le
-  réseau de la machine le permet.
 - Relais : le client du relais tourne dans son propre thread, joint par loopback, ce qui ajoute deux sauts UDP par sens
   (≈ 60 µs par aller-retour, voir PROTOCOL section 9). Le passer dans le thread réseau du nœud. Seulement si ce coût
   compte face au détour réel par le relais. M, Sonnet.
