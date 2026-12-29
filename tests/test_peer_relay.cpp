@@ -327,6 +327,7 @@ ZTEST(the_forwarding_rate_of_a_source_is_limited) {
 
 ZTEST(a_direct_session_moves_onto_a_tunnel_and_back_without_losing_a_message) {
     std::atomic<int> migrations{0};  // before the nodes: their callbacks may run until they are destroyed
+    std::atomic<int> c_migrations{0};
     Triangle t;
     ZCHECK(t.open());
     // A and C also have a direct session (here the path exists; in life it is the one that stops working).
@@ -334,6 +335,7 @@ ZTEST(a_direct_session_moves_onto_a_tunnel_and_back_without_losing_a_message) {
     ZCHECK(direct);
     ZCHECK(ztest::wait_until([&] { return t.a.node.peer_identity(direct.value()).has_value(); }));
     t.a.node.on_peer_migrated([&](PeerHandle, const Endpoint&, const Endpoint&) { ++migrations; });
+    t.c.node.on_peer_migrated([&](PeerHandle, const Endpoint&, const Endpoint&) { ++c_migrations; });
 
     const auto path = t.a.relay.endpoint_for(t.a_to_b, t.c.node.public_key());
     ZCHECK(path);
@@ -362,11 +364,15 @@ ZTEST(a_direct_session_moves_onto_a_tunnel_and_back_without_losing_a_message) {
         for (int i = 0; i < 50; ++i) ZCHECK_EQ(t.c.received[static_cast<std::size_t>(i)].second, "m" + std::to_string(i));
     }
 
-    // And back to the direct address.
-    const auto through = t.b.relay.stats().forwarded;
+    // And back to the direct address, once C has followed onto the tunnel.
+    ZCHECK(ztest::wait_until([&] { return c_migrations.load() == 1; }));
     ZCHECK(t.a.node.probe_path(direct.value(), loopback(t.c.node.port())));
     ZCHECK(ztest::wait_until([&] { return migrations.load() == 2; }));
     ZCHECK(!t.a.relay.is_tunneled(direct.value()));
+    // Once both ends are back, the mediator carries nothing of this session any more.
+    ZCHECK(ztest::wait_until([&] { return c_migrations.load() == 2; }));
+    std::this_thread::sleep_for(100ms);
+    const auto through = t.b.relay.stats().forwarded;
     ZCHECK(t.a.node.send_to(direct.value(), bytes_of("direct again"), SendFlags::Reliable));
     ZCHECK(ztest::wait_until([&] { return t.c.last() == "direct again"; }));
     std::this_thread::sleep_for(100ms);

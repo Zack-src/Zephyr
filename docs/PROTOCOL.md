@@ -272,7 +272,8 @@ A UDP session follows its peer to a new address (`find_migrating_peer` in the no
 3. Only the `PathResponse` that comes back from that address moves the session. `on_peer_migrated` fires.
 
 Replayed packets are refused by the window before any key is tried. Forged packets fail authentication. A spoofed source
-cannot answer the challenge. The challenge is padded to the session's datagram size, so a session does not move to a path
+cannot answer the challenge. For one second after a migration, traffic from the address just left is not challenged
+(packets sent before the peer moved would take the session back there); a `PathChallenge` from it still is. The challenge is padded to the session's datagram size, so a session does not move to a path
 that cannot carry its datagrams. Sessions never shrink their datagrams.
 
 If both peers move at once, neither can reach the other's new address by itself. The application learns the new

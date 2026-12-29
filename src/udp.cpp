@@ -10,6 +10,7 @@ namespace zephyr::detail {
 
 namespace {
 
+constexpr auto kLeftPathQuiet = std::chrono::seconds(1);  // see handle_datagram
 constexpr std::uint32_t kStunCookie = 0x2112A442;
 constexpr std::uint16_t kStunBindingRequest = 0x0001;
 constexpr std::uint16_t kStunBindingSuccess = 0x0101;
@@ -185,7 +186,11 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
             rx_from_ = from;
             on_opened(*sealed, *header, opened, data + kHeaderSize, nullptr);
             if (opened == Opened::Ok && !(sealed->remote == from) && sealed->phase == Peer::Phase::Established) {
-                path_seen(*sealed, from);
+                // Packets still on their way over the path just left must not take the session back to it. A challenge is
+                // not one of those: it is how the peer says that it is using that path.
+                const bool straggler = header->kind != PacketKind::PathChallenge && from == sealed->left_path &&
+                                       now() - sealed->left_at < kLeftPathQuiet;
+                if (!straggler) path_seen(*sealed, from);
             }
         }
         if (rx_pending_.peer != nullptr) deliver_pending();
@@ -679,6 +684,8 @@ void NodeImpl::migrate(Peer& peer, const Endpoint& to) {
         udp_peers_[to] = peer.id;
         peer.remote = to;
     }
+    peer.left_path = previous;
+    peer.left_at = now();
     bump(stats_.migrations);
     Event event;
     event.kind = Event::Kind::Migrated;

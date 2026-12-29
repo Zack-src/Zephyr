@@ -379,6 +379,9 @@ struct Peer : std::enable_shared_from_this<Peer> {
         Clock::time_point sent{};
     };
     std::optional<PathProbe> path_probe;
+    // The address the last migration left, and when: what still arrives from there was sent before the peer moved.
+    Endpoint left_path{};
+    Clock::time_point left_at{};
     // Path MTU discovery (B5): the datagram size this session sends, and the search for a larger one.
     std::atomic<std::uint32_t> mtu{static_cast<std::uint32_t>(kBaseDatagram)};
     std::atomic<std::uint64_t> refused{0};  // datagrams the socket refused (send buffer full)
