@@ -106,6 +106,10 @@ namespace Zephyr
             public int EnableIpv6, EnableCompression, MtuDiscovery, AllowMigration, EnableLanes;
             public IntPtr IdentitySeed;
             public uint IdleTimeoutMs, HandshakeTimeoutMs, MaxPendingEvents, Reserved1;
+            // zephyr_config_default writes the whole C struct: every field must be declared here.
+            public int AllowAuthenticatedOnly, AllowUnprotected;
+            public IntPtr PreSharedKey;
+            public uint RekeyIntervalMs, FreshKeysIntervalMs;
         }
 
         [StructLayout(LayoutKind.Sequential)]
