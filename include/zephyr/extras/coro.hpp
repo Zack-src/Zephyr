@@ -359,6 +359,10 @@ struct ConnectorState {
     std::mutex mutex;
     std::map<PeerHandle, Waiter> waiters;
     std::vector<PeerHandle> connected;  // established before anybody waited for them
+    // A connection can also fail before its waiter is registered: the failures that arrive while a connect is being
+    // started are kept, or that coroutine would never be resumed.
+    int starting = 0;
+    std::vector<std::pair<Endpoint, Error>> early_failures;
 
     void established(PeerHandle peer) {
         Waiter waiter{};
@@ -382,7 +386,10 @@ struct ConnectorState {
             std::lock_guard lock(mutex);
             auto it = waiters.begin();
             while (it != waiters.end() && !(it->second.endpoint == endpoint)) ++it;
-            if (it == waiters.end()) return;
+            if (it == waiters.end()) {
+                if (starting > 0) early_failures.emplace_back(endpoint, error);
+                return;
+            }
             waiter = it->second;
             waiters.erase(it);
         }
@@ -422,21 +429,37 @@ public:
 
         bool await_ready() const noexcept { return false; }
         bool await_suspend(std::coroutine_handle<> handle) {
+            {
+                std::lock_guard lock(state.mutex);
+                ++state.starting;
+            }
+            // Without the lock: the node's callbacks take it, and connect() takes the node's.
             auto started = node.connect(endpoint, options);
-            if (!started) {
-                result = started.error();
-                return false;
-            }
-            const PeerHandle peer = started.value();
             std::lock_guard lock(state.mutex);
-            if (const auto it = std::find(state.connected.begin(), state.connected.end(), peer);
-                it != state.connected.end()) {
-                state.connected.erase(it);
-                result = peer;
-                return false;
-            }
-            state.waiters.emplace(peer, detail_coro::ConnectorState::Waiter{handle, &result, endpoint});
-            return true;
+            const bool wait = [&] {
+                if (!started) {
+                    result = started.error();
+                    return false;
+                }
+                const PeerHandle peer = started.value();
+                if (const auto it = std::find(state.connected.begin(), state.connected.end(), peer);
+                    it != state.connected.end()) {
+                    state.connected.erase(it);
+                    result = peer;
+                    return false;
+                }
+                for (auto it = state.early_failures.begin(); it != state.early_failures.end(); ++it) {
+                    if (it->first == endpoint) {
+                        result = it->second;
+                        state.early_failures.erase(it);
+                        return false;
+                    }
+                }
+                state.waiters.emplace(peer, detail_coro::ConnectorState::Waiter{handle, &result, endpoint});
+                return true;
+            }();
+            if (--state.starting == 0) state.early_failures.clear();
+            return wait;
         }
         Result<PeerHandle> await_resume() { return std::move(result); }
     };
