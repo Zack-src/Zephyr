@@ -13,6 +13,7 @@ jobs:
   linux-make:
     name: Linux, Makefile (g++)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build everything
@@ -23,6 +24,7 @@ jobs:
   linux-cmake:
     name: Linux, CMake (${{ matrix.compiler }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +41,7 @@ jobs:
   sanitizers:
     name: Linux, ASan and UBSan
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build the tests
@@ -55,6 +58,7 @@ jobs:
   thread-sanitizer:
     name: Linux, TSan
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     # One test (udp_burst_behind_a_hole_is_acknowledged_once_per_receive_batch) counts acks and is sensitive to TSan's
     # slowdown; the job reports races, which is what it is for.
     continue-on-error: true
@@ -77,6 +81,7 @@ jobs:
   windows:
     name: Windows, MSVC
     runs-on: windows-2022
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Configure
@@ -89,6 +94,7 @@ jobs:
   bindings:
     name: Bindings (C, Python, C#, Rust)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build the shared library of the C API
@@ -108,6 +114,7 @@ jobs:
   macos:
     name: macOS, Makefile (clang)
     runs-on: macos-15
+    timeout-minutes: 30
     # Builds and passes the suite since 2026-12-01; stays non-blocking until it has proved stable.
     continue-on-error: true
     steps:
@@ -120,6 +127,7 @@ jobs:
   fuzzers:
     name: libFuzzer (clang), one minute per target
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Configure
