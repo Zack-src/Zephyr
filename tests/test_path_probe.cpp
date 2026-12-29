@@ -54,12 +54,10 @@ public:
     }
     Endpoint a_public() { return newest(public_a_); }
     Endpoint b_public() { return newest(public_b_); }
-    void move_a() {
+    // Both under one lock: a datagram forwarded between two moves would come from a new address and be followed.
+    void move_both() {
         std::lock_guard lock(mutex_);
         public_a_.push_back(std::make_unique<net::Socket>(bound_socket()));
-    }
-    void move_b() {
-        std::lock_guard lock(mutex_);
         public_b_.push_back(std::make_unique<net::Socket>(bound_socket()));
     }
     std::uint64_t dropped_to_dead() const { return dropped_.load(); }
@@ -163,8 +161,7 @@ ZTEST(probe_path_recovers_a_session_when_both_peers_moved_at_once) {
     // Both move at once: every address the peers know is dead.
     const Endpoint old_a = world.a_public();
     const Endpoint old_b = world.b_public();
-    world.move_a();
-    world.move_b();
+    world.move_both();
     const Endpoint new_a = world.a_public();
     const Endpoint new_b = world.b_public();
     ZCHECK(!(old_a == new_a) && !(old_b == new_b));
