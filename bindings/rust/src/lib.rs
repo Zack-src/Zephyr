@@ -40,6 +40,12 @@ pub mod ffi {
         pub handshake_timeout_ms: u32,
         pub max_pending_events: u32,
         pub reserved1: u32,
+        // zephyr_config_default writes the whole C struct: every field must be declared here.
+        pub allow_authenticated_only: i32,
+        pub allow_unprotected: i32,
+        pub pre_shared_key: *const u8,
+        pub rekey_interval_ms: u32,
+        pub fresh_keys_interval_ms: u32,
     }
 
     #[repr(C)]
