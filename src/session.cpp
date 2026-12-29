@@ -476,7 +476,8 @@ bool NodeImpl::start_fresh_keys(Peer& peer) {
         if (peer.fresh.phase == Phase::Switched) peer.fresh.wanted = true;
         return true;
     }
-    retire_old_keys(peer);
+    // Not retire_old_keys: this may run on the thread that called rekey(), and the receiving keys belong to the loop
+    // thread, which reads them without a lock. prepare_next_keys reuses the old generation's slot when the reply comes.
     peer.fresh.wanted = false;
     peer.fresh.rekey.emplace(Handshake::Role::Initiator, identity_, peer.identity,
                              static_cast<unsigned>(peer.fresh.count + 1));
