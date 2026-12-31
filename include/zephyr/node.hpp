@@ -149,6 +149,12 @@ struct NodeConfig {
     // The network thread polls for this long before it sleeps, to catch a send or a packet without a wakeup (costs
     // one core while idle). 0 turns it off.
     std::chrono::microseconds spin_before_sleep{0};
+    // How many other nodes this one keeps a direct session with, whichever end opened it. 0: no limit. Nodes are told
+    // apart by identity, so one that comes back before its old session timed out is not refused; with a limit, a node
+    // may hold two sessions at most, and the older one ends when a third comes. Past the limit connect() returns
+    // Error::TooManyPeers, and a node that calls this one gets on_error with the same error once it has proved who it is.
+    // Sessions through a peer (PeerRelay, Mesh) are not direct and do not count; sessions through a relay server do.
+    std::size_t max_peers = 0;
     std::size_t max_pending_handshakes = 256;
     // From this many pending handshakes on (never more than half of max_pending_handshakes), an unknown UDP address must
     // first prove that it receives what is sent to it: it is asked, without anything being kept, to send its first packet
@@ -464,6 +470,10 @@ public:
     // result.peer with hole_punch and expected_key = result.peer_key, at result.start_at.
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room,
                                         const RendezvousOptions& options = {});
+
+    // Declares that the sessions with this address go through another peer (PeerRelay does it for its own endpoints):
+    // they do not count in NodeConfig::max_peers.
+    void set_indirect(const Endpoint& endpoint, bool indirect = true);
 
     std::uint16_t port() const noexcept;
     const PublicKey& public_key() const noexcept;

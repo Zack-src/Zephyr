@@ -33,6 +33,8 @@ enum class Error : std::uint8_t {
     RendezvousPeerMismatch,
     InvitationRejected,
     PeerNotAllowed,
+    TooManyPeers,
+    NetworkFull,
 };
 
 constexpr std::string_view to_string(Error error) noexcept {
@@ -62,6 +64,8 @@ constexpr std::string_view to_string(Error error) noexcept {
         case Error::RendezvousPeerMismatch: return "the room holds a different key than the expected peer's";
         case Error::InvitationRejected: return "the server refused the invitation (missing, invalid, expired or revoked)";
         case Error::PeerNotAllowed: return "the invitation does not allow meeting that peer";
+        case Error::TooManyPeers: return "too many peers: this node, or the one it called, takes no other";
+        case Error::NetworkFull: return "the network has all the members it takes";
     }
     return "unknown";
 }

@@ -76,6 +76,8 @@ enum {
     ZEPHYR_ERR_RENDEZVOUS_PEER_MISMATCH = 22,
     ZEPHYR_ERR_INVITATION_REJECTED = 23,
     ZEPHYR_ERR_PEER_NOT_ALLOWED = 24,
+    ZEPHYR_ERR_TOO_MANY_PEERS = 25,
+    ZEPHYR_ERR_NETWORK_FULL = 26,
     ZEPHYR_ERR_UNKNOWN = 255
 };
 
@@ -126,7 +128,7 @@ typedef struct zephyr_config {
     uint32_t idle_timeout_ms;
     uint32_t handshake_timeout_ms;
     uint32_t max_pending_events; /* queued for zephyr_node_poll_event; past it the oldest are dropped */
-    uint32_t reserved1;
+    uint32_t max_peers;          /* direct sessions with different nodes, at most (0: no limit); see NodeConfig::max_peers */
     /* Security (added later: a caller built against an older header leaves these at their defaults, all off). */
     int32_t allow_authenticated_only; /* accept or ask for ZEPHYR_PROTECTION_AUTHENTICATED (data readable, any change detected) */
     int32_t allow_unprotected;        /* accept or ask for ZEPHYR_PROTECTION_NONE (plain bytes, nothing checked) */

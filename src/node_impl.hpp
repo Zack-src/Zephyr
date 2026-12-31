@@ -700,6 +700,7 @@ public:
     std::uint16_t port() const noexcept { return port_; }
     const PublicKey& public_key() const noexcept { return identity_.public_key(); }
     const Identity& identity() const noexcept { return identity_; }
+    void set_indirect(const Endpoint& endpoint, bool indirect);
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;
     Result<void> probe_path(PeerHandle handle, const Endpoint& candidate);
@@ -830,6 +831,9 @@ private:
         return it == peers_.end() ? nullptr : it->second;
     }
     std::size_t pending_handshakes() const;
+    // NodeConfig::max_peers (mutex_ held).
+    bool room_for_attempt(const ConnectOptions& options) const;
+    bool refuse_if_full(Peer& peer);
     // Admission of a new inbound handshake (mutex_ held).
     bool handshakes_crowded(std::size_t pending) const noexcept;
     bool source_has_room(const Endpoint& from) const;
@@ -870,6 +874,7 @@ private:
     };
     std::map<std::pair<Endpoint, Transport>, HeldTicket> held_tickets_;
     TicketKeeper ticket_keeper_;
+    std::set<Endpoint> indirect_;  // Node::set_indirect
     std::array<Byte, 32> cookie_secret_{};  // of the handshake cookies, drawn by the constructor
     // Fresh key exchange inside a session (see Rekey). The initiator starts it; the responder asks.
     bool start_fresh_keys(Peer& peer);

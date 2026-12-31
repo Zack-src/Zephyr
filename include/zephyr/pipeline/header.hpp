@@ -20,7 +20,7 @@ enum class PacketKind : std::uint8_t {
     Data,
     Ack,
     Ping,
-    Close,
+    Close,         // sealed; body: empty, or one byte, a CloseReason
     ClockRequest,  // body: t0 (8 bytes, little endian, microseconds of the sender's clock)
     ClockReply,    // body: t0, t1 (receipt), t2 (reply), 24 bytes; not ack-eliciting, like Ping
     PathChallenge,  // body: 8 random bytes then zeros up to the session datagram size; asks the address it is sent to to prove
@@ -38,6 +38,11 @@ enum class PacketKind : std::uint8_t {
     ResumeResponse,  // clear: Resumption::kResponseSize bytes, or only the echo of the init: the ticket is refused
     Ticket,          // sealed, responder to initiator: a session ticket, only when the handshake offer asked for one
     HandshakeRetry,  // clear, UDP only: Handshake::kRetrySize bytes; the init must come again with this address cookie
+};
+
+// Why a session is refused or ended, when the other end should know more than that it is over.
+enum class CloseReason : std::uint8_t {
+    TooManyPeers = 1,  // NodeConfig::max_peers
 };
 
 // Header flags. On TCP a Data frame is one message and only kCompressed is used. On UDP a Data or Ack packet is a list

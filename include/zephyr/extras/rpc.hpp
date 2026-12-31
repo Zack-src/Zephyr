@@ -112,7 +112,7 @@ public:
             complete(id, std::vector<Byte>(data.begin() + 6, data.end()), peer);
         } else if (kind == kError && data.size() >= 7) {
             // The byte is the peer's: a code that is not an error (0) or not one of ours must not pass for success.
-            const bool known = data[6] != 0 && data[6] <= static_cast<Byte>(Error::PeerNotAllowed);
+            const bool known = data[6] != 0 && data[6] <= static_cast<Byte>(Error::NetworkFull);
             complete(id, known ? static_cast<Error>(data[6]) : Error::ProtocolViolation, peer);
         }
         expire();

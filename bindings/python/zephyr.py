@@ -55,7 +55,7 @@ class _Config(ctypes.Structure):
         ("mtu_discovery", ctypes.c_int32), ("allow_migration", ctypes.c_int32), ("enable_lanes", ctypes.c_int32),
         ("identity_seed", ctypes.POINTER(ctypes.c_uint8)), ("idle_timeout_ms", ctypes.c_uint32),
         ("handshake_timeout_ms", ctypes.c_uint32), ("max_pending_events", ctypes.c_uint32),
-        ("reserved1", ctypes.c_uint32), ("allow_authenticated_only", ctypes.c_int32),
+        ("max_peers", ctypes.c_uint32), ("allow_authenticated_only", ctypes.c_int32),
         ("allow_unprotected", ctypes.c_int32), ("pre_shared_key", ctypes.POINTER(ctypes.c_uint8)),
         ("rekey_interval_ms", ctypes.c_uint32), ("fresh_keys_interval_ms", ctypes.c_uint32),
     ]
@@ -271,7 +271,7 @@ class Node:
                  handshake_timeout_ms: int = 0, max_pending_events: int = 0,
                  allow_authenticated_only: bool = False, allow_unprotected: bool = False,
                  pre_shared_key: Optional[bytes] = None, rekey_interval_ms: int = 0,
-                 fresh_keys_interval_ms: int = 0):
+                 fresh_keys_interval_ms: int = 0, max_peers: int = 0):
         lib = _lib()
         config = _Config()
         lib.zephyr_config_default(ctypes.byref(config))
@@ -299,6 +299,7 @@ class Node:
             config.pre_shared_key = ctypes.cast(self._psk, ctypes.POINTER(ctypes.c_uint8))
         config.rekey_interval_ms = rekey_interval_ms
         config.fresh_keys_interval_ms = fresh_keys_interval_ms
+        config.max_peers = max_peers
         self._handle = lib.zephyr_node_create(ctypes.byref(config))
         if not self._handle:
             raise ZephyrError(1, "creating a node")

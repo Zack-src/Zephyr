@@ -142,6 +142,7 @@ void NodeImpl::on_resume_response(Peer& peer, BufferView body) {
     const auto finished = peer.resumption->finish(body);
     if (!finished) return close_peer(peer, finished.error());
     install_resumed_keys(peer);
+    if (refuse_if_full(peer)) return;
     send_sealed(peer, PacketKind::Ping, 0, nullptr, 0);
     establish(peer);
 }
@@ -279,6 +280,7 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
                                  peer.handshake->suite() == CipherSuite::Aegis128L);
             peer.keys_ready = true;
             peer.epoch_started = peer.fresh.started = now;
+            if (refuse_if_full(peer)) return;
             send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
             establish(peer);
             issue_ticket(peer);
@@ -363,7 +365,12 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
 
     const std::size_t size = header.length - kTagSize;
     peer.last_rx = now();
+    const auto close_error = [&] {
+        return size == 1 && body[0] == static_cast<Byte>(CloseReason::TooManyPeers) ? Error::TooManyPeers : Error::Closed;
+    };
     if (peer.phase == Peer::Phase::Handshaking && (peer.initiator || peer.resumed)) {
+        if (header.kind == PacketKind::Close) return close_peer(peer, close_error());  // refused: never a session
+        if (refuse_if_full(peer)) return;
         establish(peer);
         issue_ticket(peer);
     }
@@ -390,7 +397,7 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
             on_packet(peer, header, body, size);
             return;
         case PacketKind::Close:
-            close_peer(peer, Error::Closed);
+            close_peer(peer, close_error());
             return;
         case PacketKind::ClockRequest:
             if (!stream) record_received(peer, header.sequence);

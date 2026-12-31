@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 #include "node_impl.hpp"
 #include "source_key.hpp"
@@ -86,6 +87,8 @@ Result<RendezvousResult> Node::rendezvous(const Endpoint& server, std::string_vi
                                           const RendezvousOptions& options) {
     return impl_->rendezvous(server, room, options);
 }
+
+void Node::set_indirect(const Endpoint& endpoint, bool indirect) { impl_->set_indirect(endpoint, indirect); }
 
 std::uint16_t Node::port() const noexcept { return impl_->port(); }
 const PublicKey& Node::public_key() const noexcept { return impl_->public_key(); }
@@ -805,6 +808,65 @@ bool NodeImpl::source_has_room(const Endpoint& from) const {
     return static_cast<std::size_t>(held) < config_.max_pending_handshakes_per_source;
 }
 
+void NodeImpl::set_indirect(const Endpoint& endpoint, bool indirect) {
+    std::lock_guard lock(mutex_);
+    if (indirect) {
+        indirect_.insert(endpoint);
+    } else if (std::none_of(peers_.begin(), peers_.end(), [&](const auto& entry) { return entry.second->remote == endpoint; })) {
+        indirect_.erase(endpoint);  // a session still ending there must not start to count
+    }
+}
+
+// Whether connect() may start one more attempt: every node with a session counts once, and so does every attempt under
+// way (a group of addresses is one attempt), unless it is for a node that is already counted.
+bool NodeImpl::room_for_attempt(const ConnectOptions& options) const {
+    if (config_.max_peers == 0) return true;
+    std::set<PublicKey> nodes;
+    std::set<std::uint32_t> groups;
+    std::size_t attempts = 0;
+    for (const auto& [id, peer] : peers_) {
+        if (peer->phase == Peer::Phase::Established && !indirect_.contains(peer->remote)) nodes.insert(peer->identity);
+    }
+    for (const auto& [id, peer] : peers_) {
+        if (peer->phase == Peer::Phase::Established || peer->phase == Peer::Phase::Closing ||
+            !(peer->initiator || peer->wanted) || indirect_.contains(peer->remote)) {
+            continue;
+        }
+        if (peer->expected_key && nodes.contains(*peer->expected_key)) continue;
+        if (peer->group == 0 || groups.insert(peer->group).second) ++attempts;
+    }
+    if (options.expected_key && nodes.contains(*options.expected_key)) return true;
+    return nodes.size() + attempts < config_.max_peers;
+}
+
+// Called when a handshake is complete, before the session is announced to either end. True: the node has all the peers it
+// takes, and the other end was told so.
+bool NodeImpl::refuse_if_full(Peer& peer) {
+    if (config_.max_peers == 0 || indirect_.contains(peer.remote)) return false;
+    std::set<PublicKey> nodes;
+    Peer* oldest = nullptr;
+    std::size_t same = 0;
+    for (const auto& [id, other] : peers_) {
+        if (id == peer.id || other->phase != Peer::Phase::Established || indirect_.contains(other->remote)) continue;
+        nodes.insert(other->identity);
+        if (other->identity != peer.identity) continue;
+        ++same;
+        if (oldest == nullptr || other->id < oldest->id) oldest = other.get();
+    }
+    if (same == 0 && nodes.size() >= config_.max_peers) {
+        const Byte reason = static_cast<Byte>(CloseReason::TooManyPeers);
+        send_sealed(peer, PacketKind::Close, 0, &reason, 1);
+        if (peer.transport == Transport::Tcp) {
+            peer.final_flush = true;
+            request_flush(peer);
+        }
+        close_peer(peer, Error::TooManyPeers);
+        return true;
+    }
+    if (same >= 2) close_peer(*oldest, Error::Closed);
+    return false;
+}
+
 void NodeImpl::close_peer(Peer& peer, Error reason) {
     if (peer.phase == Peer::Phase::Closing) return;
     SendLock sending;
@@ -1037,6 +1099,7 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
         Scope scope(*this, box);
         result = [&]() -> Result<PeerHandle> {
             if (!running_) return Error::NotRunning;
+            if (!room_for_attempt(options)) return Error::TooManyPeers;
             const std::uint32_t group = next_group_++;
             std::optional<PeerHandle> first;
             Result<PeerHandle> failure = Error::ConnectFailed;
@@ -1145,6 +1208,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                         close_peer(*existing, Error::HandshakeFailed);
                         existing = nullptr;
                     }
+                    if (!indirect_.contains(endpoint) && !room_for_attempt(options)) return Error::TooManyPeers;
                     if (existing == nullptr) return start_udp(endpoint, options, 0);
                     existing->wanted = true;
                     existing->punch = options.hole_punch;
@@ -1156,9 +1220,11 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     if (options.fresh_keys_interval.count() > 0) existing->fresh_every = options.fresh_keys_interval;
                     return PeerHandle{existing->id};
                 }
+                if (!indirect_.contains(endpoint) && !room_for_attempt(options)) return Error::TooManyPeers;
                 return start_udp(endpoint, options, 0);
             }
 
+            if (!room_for_attempt(options)) return Error::TooManyPeers;
             return start_tcp(endpoint, options, 0);
         }();
     }

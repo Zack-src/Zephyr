@@ -54,6 +54,17 @@ class ZephyrBindingTest(unittest.TestCase):
         with self.assertRaises(zephyr.ZephyrError):
             a.connect_secure(f"127.0.0.1:{b.port}", zephyr.UDP, zephyr.UNPROTECTED)  # not allowed on this node
 
+    def test_max_peers_refuses_one_more_node(self):
+        full = zephyr.Node(bind_address="127.0.0.1", max_peers=1)
+        first, second = zephyr.Node(bind_address="127.0.0.1"), zephyr.Node(bind_address="127.0.0.1")
+        for node in (full, first, second):
+            self.addCleanup(node.close)
+            node.start()
+        first.connect(f"127.0.0.1:{full.port}", zephyr.UDP)
+        full.wait_for(zephyr.EVENT_CONNECTED)
+        second.connect(f"127.0.0.1:{full.port}", zephyr.UDP)
+        self.assertEqual(second.wait_for(zephyr.EVENT_ERROR).status, 25)  # ZEPHYR_ERR_TOO_MANY_PEERS
+
     def test_udp_session_messages_and_stats(self):
         a, b = self.make_pair()
         peer = a.connect(f"127.0.0.1:{b.port}", zephyr.UDP, expected_key=b.public_key)

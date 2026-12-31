@@ -39,7 +39,7 @@ pub mod ffi {
         pub idle_timeout_ms: u32,
         pub handshake_timeout_ms: u32,
         pub max_pending_events: u32,
-        pub reserved1: u32,
+        pub max_peers: u32,
         // zephyr_config_default writes the whole C struct: every field must be declared here.
         pub allow_authenticated_only: i32,
         pub allow_unprotected: i32,

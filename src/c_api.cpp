@@ -47,6 +47,8 @@ int32_t status_of(Error error) {
         case Error::RendezvousPeerMismatch: return ZEPHYR_ERR_RENDEZVOUS_PEER_MISMATCH;
         case Error::InvitationRejected: return ZEPHYR_ERR_INVITATION_REJECTED;
         case Error::PeerNotAllowed: return ZEPHYR_ERR_PEER_NOT_ALLOWED;
+        case Error::TooManyPeers: return ZEPHYR_ERR_TOO_MANY_PEERS;
+        case Error::NetworkFull: return ZEPHYR_ERR_NETWORK_FULL;
     }
     return ZEPHYR_ERR_UNKNOWN;
 }
@@ -175,7 +177,7 @@ const char* zephyr_status_string(int32_t status) {
         case ZEPHYR_ERR_UNKNOWN: return "unknown error";
         default: break;
     }
-    if (status > ZEPHYR_OK && status <= ZEPHYR_ERR_PEER_NOT_ALLOWED) {
+    if (status > ZEPHYR_OK && status <= ZEPHYR_ERR_NETWORK_FULL) {
         // The names of the C++ errors, by the same numbers as the Error enum.
         static const std::string texts[] = {"invalid argument",
                                             "node not running",
@@ -248,6 +250,7 @@ zephyr_node* zephyr_node_create(const zephyr_config* config) {
             std::memcpy(psk.data(), defaults.pre_shared_key, psk.size());
             node_config.pre_shared_key = psk;
         }
+        node_config.max_peers = defaults.max_peers;
         node_config.rekey_interval = std::chrono::milliseconds(defaults.rekey_interval_ms);
         node_config.fresh_keys_interval = std::chrono::milliseconds(defaults.fresh_keys_interval_ms);
         if (defaults.idle_timeout_ms != 0) node_config.idle_timeout = std::chrono::milliseconds(defaults.idle_timeout_ms);
