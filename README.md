@@ -141,7 +141,7 @@ Les paquets qui échouent à l'authentification sont comptés (`NodeStats::decry
 
 ### Format de trame
 
-Version 8 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames, la version 6 la découverte du MTU, la version 7 les niveaux de protection, la clé partagée et la politique de clés dans la poignée de main). L'en-tête ne change pas de forme.
+Version 9 du protocole, incompatible avec les versions précédentes (la version 3 a ajouté la négociation de suite, la version 4 le rekeying par époques et les unités de séquence des grandes trames TCP, la version 5 les paquets UDP à plusieurs trames, la version 6 la découverte du MTU, la version 7 les niveaux de protection, la clé partagée et la politique de clés dans la poignée de main, la version 9 les identités scellées, les cookies d'adresse et les inscriptions au rendez-vous liées à leur serveur). L'en-tête ne change pas de forme.
 
 `magic(2) version(1) kind(1) flags(1) canal(1) longueur(4) séquence(8)` + corps chiffré + tag AEAD (16).
 
