@@ -238,6 +238,10 @@ struct RendezvousServer::Impl {
             ++stats.replays;
             return;
         }
+        if (nonces.size() >= config.max_nonces) {
+            ++stats.nonces_full;
+            return;
+        }
         // A cookie is valid for at most two periods: past that, the replay is refused by the cookie.
         nonces.emplace(message->nonce, now + 2 * config.cookie_period + std::chrono::seconds(1));
 

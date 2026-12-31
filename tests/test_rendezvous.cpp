@@ -1046,3 +1046,18 @@ ZTEST(rendezvous_node_reports_a_rejection) {
     give_up = true;
     ZCHECK(waiting.get().error() == Error::Closed);
 }
+
+ZTEST(rendezvous_server_remembers_a_bounded_number_of_nonces) {
+    RendezvousConfig config;
+    config.max_nonces = 3;
+    RendezvousServer server(config);
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    std::vector<RendezvousDatagram> answer;
+    for (int i = 0; i < 5; ++i) (void)register_in(server, alice, "r", address(1, 1111), t0, answer);
+    ZCHECK_EQ(server.stats().nonces_full, 2u);
+    // Once the old ones are forgotten, there is room again.
+    server.expire(t0 + 2min);
+    (void)register_in(server, alice, "r", address(1, 1111), t0 + 2min, answer);
+    ZCHECK_EQ(server.stats().nonces_full, 2u);
+}

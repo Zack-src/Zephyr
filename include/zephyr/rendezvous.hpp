@@ -45,6 +45,9 @@ struct RendezvousConfig {
     double rate_per_second = 10.0;
     double burst = 20.0;
     std::size_t max_sources = 100'000;  // rate-limit entries; past it, datagrams from new addresses are dropped
+    // Nonces remembered against replays (each for two cookie periods). Past it a registration is ignored, never an old
+    // nonce forgotten early; clients repeat theirs.
+    std::size_t max_nonces = 200'000;
     // Validity of a cookie: the period it was issued in and the next one.
     std::chrono::milliseconds cookie_period{std::chrono::seconds(30)};
     // Introduced peers are told to connect this long after they receive the introduction.
@@ -76,6 +79,7 @@ struct RendezvousStats {
     std::uint64_t bad_signature = 0;
     std::uint64_t wrong_server = 0;   // registrations signed for another server (RendezvousConfig::public_addresses)
     std::uint64_t replays = 0;        // registrations whose nonce was already used
+    std::uint64_t nonces_full = 0;    // registrations ignored because max_nonces was reached
     std::uint64_t registered = 0;     // rooms created
     std::uint64_t refreshed = 0;
     std::uint64_t introductions = 0;  // pairs introduced
