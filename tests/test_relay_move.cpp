@@ -1,6 +1,7 @@
 // A relayed session follows a node that changed network (roadmap F10): the relay tells the new address that it is not
 // registered, and the node registers again at once instead of at its next refresh.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "platform/net.hpp"
+#include "relay_client.hpp"
 #include "test.hpp"
 #include "zephyr/core/endian.hpp"
 #include "zephyr/relay.hpp"
@@ -160,4 +162,44 @@ ZTEST(relayed_session_follows_a_node_that_changed_network_within_a_round_trip) {
         std::lock_guard lock(mutex);
         return at_a.size() == 3 && at_b.size() == 3;
     }));
+}
+
+// Any key registered at the relay can make a listening node open a route to it. A burst of strangers must not take all
+// the routes for ever: silent ones make room for the next peer.
+ZTEST(silent_relay_routes_make_room_for_new_peers) {
+    RelayService relay;
+    ZCHECK(relay.start(0, "127.0.0.1"));
+    net::Socket node = bound_socket();  // stands for the listening node's UDP socket
+    const Identity listener_key;
+    RelayClient listener(listener_key, loopback(relay.port()), net::local_port(node).value(), true);
+    listener.limit_routes(2, 300ms);
+    ZCHECK(listener.start(3000ms));
+
+    const auto reaches_node = [&](const Identity& key) {
+        net::Socket own = bound_socket();
+        RelayClient client(key, loopback(relay.port()), net::local_port(own).value(), false);
+        if (!client.start(3000ms)) return false;
+        const auto route = client.route(listener_key.public_key());
+        if (!route) return false;
+        const std::array<Byte, 4> hello{1, 2, 3, 4};
+        const auto until = std::chrono::steady_clock::now() + 150ms;
+        while (std::chrono::steady_clock::now() < until) {
+            (void)net::send_to(own, hello.data(), hello.size(), route.value());
+            std::this_thread::sleep_for(10ms);
+            std::array<Byte, 64> buffer{};
+            Endpoint from;
+            const auto got = net::recv_from(node, buffer.data(), buffer.size(), from);
+            if (got.status == net::IoStatus::Ok && got.bytes == hello.size()) {
+                while (net::recv_from(node, buffer.data(), buffer.size(), from).status == net::IoStatus::Ok) {}
+                return true;
+            }
+        }
+        return false;
+    };
+    const std::array<Identity, 4> keys;
+    ZCHECK(reaches_node(keys[0]));
+    ZCHECK(reaches_node(keys[1]));
+    ZCHECK(!reaches_node(keys[2]));  // both taken, and in use a moment ago
+    std::this_thread::sleep_for(400ms);
+    ZCHECK(reaches_node(keys[3]));
 }

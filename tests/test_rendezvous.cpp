@@ -463,6 +463,52 @@ ZTEST(rendezvous_server_refuses_replayed_registrations) {
     ZCHECK_EQ(server.rooms(), 0u);
 }
 
+ZTEST(rendezvous_server_refuses_a_registration_signed_for_another_server) {
+    RendezvousConfig config;
+    config.public_addresses = {address(100, 9300)};
+    RendezvousServer server(config);
+    const auto now = ServerClock::now();
+    const Identity alice;
+    const Endpoint from = address(66, 9300);
+    const auto attempt = [&](const wire::Cookie& cookie, const Endpoint& signed_for) {
+        return feed(server, wire::encode_register(alice, fresh_nonce(), cookie, "room", std::nullopt, {}, {}, {}, signed_for),
+                    from, now);
+    };
+    const auto challenge = attempt({}, from);
+    ZCHECK_EQ(challenge.size(), 1u);
+    const auto refused = attempt(cookie_of(challenge[0]), from);
+    ZCHECK_EQ(refused.size(), 1u);
+    ZCHECK_EQ(reject_reason(refused[0]), static_cast<Byte>(wire::Reason::WrongServer));
+    ZCHECK_EQ(server.rooms(), 0u);
+    ZCHECK_EQ(server.stats().wrong_server, 1u);
+    ZCHECK_EQ(attempt(cookie_of(challenge[0]), config.public_addresses[0]).size(), 1u);
+    ZCHECK_EQ(server.rooms(), 1u);
+}
+
+// The services end to end, with their address known: what a node signs is what the server expects.
+ZTEST(nodes_register_at_servers_that_know_their_address) {
+    std::uint16_t port = 0;
+    {
+        RendezvousService probe;
+        ZCHECK(probe.start(0, "127.0.0.1"));
+        port = probe.port();
+    }
+    Endpoint at;
+    at.address = {127, 0, 0, 1};
+    at.port = port;
+    RendezvousConfig config;
+    config.public_addresses = {at};
+    RendezvousService server(config);
+    ZCHECK(server.start(port, "127.0.0.1"));
+    Node node;
+    ZCHECK(node.start());
+    RendezvousOptions options;
+    options.timeout = std::chrono::milliseconds(700);
+    ZCHECK_EQ(node.rendezvous(at, "alone", options).error(), Error::Timeout);  // waits in its room, not rejected
+    ZCHECK_EQ(server.stats().registered, 1u);
+    ZCHECK_EQ(server.stats().wrong_server, 0u);
+}
+
 ZTEST(rendezvous_server_refuses_a_registration_for_someone_elses_key) {
     RendezvousServer server;
     const auto t0 = ServerClock::now();

@@ -43,6 +43,10 @@ struct RelayConfig {
     double burst = 10000.0;
     std::size_t max_sources = 100'000;
     std::chrono::milliseconds cookie_period{std::chrono::seconds(30)};
+    // The addresses clients reach this server at (address and port, after any NAT; a host name's addresses). A client signs
+    // the address it registers at: with this list, a registration signed for another server is refused, so a hostile
+    // server cannot use its clients' registrations here. Empty: not checked, since a server cannot tell its public address.
+    std::vector<Endpoint> public_addresses;
 };
 
 struct RelayStats {
@@ -51,6 +55,7 @@ struct RelayStats {
     std::uint64_t malformed = 0;
     std::uint64_t challenges = 0;
     std::uint64_t bad_signature = 0;
+    std::uint64_t wrong_server = 0;  // registrations signed for another server (RelayConfig::public_addresses)
     std::uint64_t registered = 0;  // new registrations
     std::uint64_t refreshed = 0;
     std::uint64_t rejected = 0;  // caps

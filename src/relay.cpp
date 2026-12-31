@@ -145,7 +145,8 @@ struct RelayServer::Impl {
         Signature signature{};
         std::memcpy(given.data(), body, given.size());
         std::memcpy(key.data(), body + given.size(), key.size());
-        std::memcpy(signature.data(), body + given.size() + key.size(), signature.size());
+        const Byte* server = body + given.size() + key.size();
+        std::memcpy(signature.data(), server + wire::kServerSize, signature.size());
 
         // Stateless until the source proves it receives at the address it claims.
         if (!cookie_valid(now, from, key, given)) {
@@ -154,6 +155,13 @@ struct RelayServer::Impl {
             const auto fresh = cookie(bucket(now), from, key);
             challenge.insert(challenge.end(), fresh.begin(), fresh.end());
             out.push_back({from, std::move(challenge)});
+            return;
+        }
+        if (!config.public_addresses.empty() &&
+            std::none_of(config.public_addresses.begin(), config.public_addresses.end(), [&](const Endpoint& own) {
+                return std::memcmp(wire::server_bytes(own).data(), server, wire::kServerSize) == 0;
+            })) {
+            ++stats.wrong_server;
             return;
         }
         if (!verify_signature(key, BufferView(datagram.data(), datagram.size() - signature.size()), signature)) {

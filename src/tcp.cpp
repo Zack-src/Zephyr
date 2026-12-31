@@ -11,15 +11,18 @@ void NodeImpl::accept_tcp() {
     for (int i = 0; i < 32; ++i) {
         auto accepted = net::accept(listener_);
         if (!accepted) return;
-        if (pending_handshakes() >= config_.max_pending_handshakes) continue;
+        const std::size_t pending = pending_handshakes();
+        if (pending >= config_.max_pending_handshakes) continue;
+        if (handshakes_crowded(pending) && !source_has_room(accepted.value().remote)) continue;
 
         net::Socket socket = std::move(accepted.value().socket);
         if (!net::set_nonblocking(socket) || !net::set_nodelay(socket)) continue;
 
         Peer& peer = create_peer(Transport::Tcp, accepted.value().remote, false);
         peer.socket = std::move(socket);
+        peer.address_proven = true;
         peer.phase = Peer::Phase::Handshaking;
-        peer.handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites(), node_psk());
+        start_responder(peer);
     }
 }
 

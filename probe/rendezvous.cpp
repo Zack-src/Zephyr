@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <zephyr/relay.hpp>
 #include <zephyr/rendezvous.hpp>
@@ -35,6 +36,7 @@ struct Options {
     bool quiet = false;
     std::uint16_t relay_port = 0;  // 0 = no relay
     std::uint16_t stun_port = 0;   // 0 = no STUN server
+    std::vector<std::string> public_hosts;
     zephyr::RendezvousConfig config;
     zephyr::RelayConfig relay;
 };
@@ -60,6 +62,9 @@ void usage() {
                  "  --relay-clients N     registered nodes on the relay (default 100000)\n"
                  "  --trust-issuer HEX    require an invitation signed by this issuer key (repeat for several issuers; see\n"
                  "                        zephyr_invite); without it anyone may register\n"
+                 "  --public HOST         the name or address clients reach this machine at (repeat for several: IPv4, IPv6,\n"
+                 "                        local network). Registrations signed for another server are then refused, so a\n"
+                 "                        hostile server cannot replay here what its clients signed. Recommended\n"
                  "  --quiet               no periodic statistics\n"
                  "  --help                show this text\n";
 }
@@ -89,6 +94,10 @@ bool parse(Options& options, int argc, char** argv) {
         }
         const std::string_view value = argv[++i];
         double number = 0.0;
+        if (arg == "--public") {
+            options.public_hosts.emplace_back(value);
+            continue;
+        }
         if (arg == "--trust-issuer") {
             const auto key = zephyr::public_key_from_hex(value);
             if (!key) {
@@ -159,6 +168,20 @@ int main(int argc, char** argv) {
     if (!parse(options, argc, argv)) return 2;
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+
+    for (const std::string& host : options.public_hosts) {
+        const auto known_at = zephyr::Endpoint::parse(zephyr::Endpoint::join(host, options.port));
+        if (!known_at) {
+            std::cerr << "cannot resolve --public " << host << "\n";
+            return 2;
+        }
+        options.config.public_addresses.push_back(*known_at);
+        options.relay.public_addresses.push_back(*known_at);
+        options.relay.public_addresses.back().port = options.relay_port;
+    }
+    if (options.public_hosts.empty()) {
+        std::cout << "note: without --public HOST, registrations signed for another server are not refused\n";
+    }
 
     zephyr::RendezvousService service(options.config);
     if (const auto started = service.start(options.port, options.bind); !started) {

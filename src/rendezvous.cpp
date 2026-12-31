@@ -221,6 +221,15 @@ struct RendezvousServer::Impl {
             push(out, from, std::move(challenge.data()));
             return;
         }
+        if (!config.public_addresses.empty() && std::find(config.public_addresses.begin(), config.public_addresses.end(),
+                                                          message->server) == config.public_addresses.end()) {
+            ++stats.wrong_server;
+            wire::Writer reject(wire::Type::Reject);
+            reject.bytes(message->nonce);
+            reject.u8(static_cast<Byte>(wire::Reason::WrongServer));
+            push(out, from, std::move(reject.data()));
+            return;
+        }
         if (!verify_signature(message->key, BufferView(datagram.data(), message->signed_size), message->signature)) {
             ++stats.bad_signature;
             return;

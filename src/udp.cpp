@@ -2,6 +2,7 @@
 #include <bit>
 #include <cstring>
 
+#include "monocypher.h"
 #include "node_impl.hpp"
 #include "rendezvous_wire.hpp"
 #include "zephyr/core/endian.hpp"
@@ -35,7 +36,8 @@ void store_be32(Byte* out, std::uint32_t v) {
 
 bool is_handshake(PacketKind kind) {
     return kind == PacketKind::HandshakeInit || kind == PacketKind::HandshakeResponse ||
-           kind == PacketKind::HandshakeFinish || kind == PacketKind::ResumeInit || kind == PacketKind::ResumeResponse;
+           kind == PacketKind::HandshakeFinish || kind == PacketKind::ResumeInit || kind == PacketKind::ResumeResponse ||
+           kind == PacketKind::HandshakeRetry;
 }
 
 // May a packet of new data go out? With congestion control: fewer packets in flight than the window, and room left in
@@ -134,9 +136,11 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
             const auto responder = [&]() -> Peer* {
                 if (header->length != expected) return nullptr;
                 if (peer == nullptr) {
-                    if (pending_handshakes() >= config_.max_pending_handshakes) return nullptr;
+                    bool proven = false;
+                    if (!admit_init(*header, data + kHeaderSize, from, proven)) return nullptr;
                     Peer& created = create_peer(Transport::Udp, from, false);
-                    created.handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites(), node_psk());
+                    created.address_proven = proven;
+                    start_responder(created);
                     return &created;
                 }
                 if (peer->phase == Peer::Phase::Established) return nullptr;
@@ -144,9 +148,15 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                     if (header->kind == PacketKind::ResumeInit || !peer->handshake || peer->keys_ready) return nullptr;
                     const auto& ours = peer->handshake->ephemeral_public();
                     if (std::memcmp(ours.data(), data + kHeaderSize, ours.size()) <= 0) return nullptr;
+                    // Simultaneous open: this end answers instead, on the terms connect() was given (its key, its
+                    // protection). An init on other terms cannot be the peer this end is looking for.
+                    const std::uint8_t offer = data[kHeaderSize + ours.size()];
+                    if ((offer & responder_suites(*peer)) == 0 ||
+                        ((offer & Handshake::kPskFlag) != 0) != (key_of(*peer) != nullptr)) {
+                        return nullptr;
+                    }
                     peer->initiator = false;
-                    peer->handshake.emplace(Handshake::Role::Responder, identity_, accepted_suites(), node_psk());
-                    peer->handshake_packet.clear();
+                    start_responder(*peer);
                 }
                 return peer;
             }();
@@ -196,6 +206,55 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
         if (rx_pending_.peer != nullptr) deliver_pending();
     }
     execute(loop_outbox_);
+}
+
+Handshake::Cookie NodeImpl::handshake_cookie(const Endpoint& from, const Byte* ephemeral, std::uint64_t period) const {
+    std::array<Byte, 8 + 1 + 16 + 2 + 32> input{};
+    store_le64(input.data(), period);
+    input[8] = from.v6 ? 6 : 4;
+    if (from.v6) std::memcpy(input.data() + 9, from.address6.data(), from.address6.size());
+    else std::memcpy(input.data() + 9, from.address.data(), from.address.size());
+    store_le16(input.data() + 25, from.port);
+    std::memcpy(input.data() + 27, ephemeral, 32);
+    Handshake::Cookie out{};
+    crypto_blake2b_keyed(out.data(), out.size(), cookie_secret_.data(), cookie_secret_.size(), input.data(), input.size());
+    return out;
+}
+
+// Whether an init from an address without a peer gets a place. Under load it must carry a cookie; without one it is
+// answered from here, nothing is kept, and the answer is smaller than the init.
+bool NodeImpl::admit_init(const PacketHeader& header, const Byte* body, const Endpoint& from, bool& proven) {
+    const std::uint64_t period = static_cast<std::uint64_t>(Clock::now().time_since_epoch() / kCookiePeriod);
+    if (header.kind == PacketKind::HandshakeInit) {
+        const Byte* given = body + Handshake::kCookieAt;
+        proven = crypto_verify16(given, handshake_cookie(from, body, period).data()) == 0 ||
+                 crypto_verify16(given, handshake_cookie(from, body, period - 1).data()) == 0;
+    }
+    const std::size_t pending = pending_handshakes();
+    if (handshakes_crowded(pending) && !proven) {
+        std::array<Byte, kHeaderSize + Handshake::kRetrySize> packet{};
+        PacketHeader answer;
+        std::size_t size = 0;
+        if (header.kind == PacketKind::HandshakeInit) {
+            answer.kind = PacketKind::HandshakeRetry;
+            const auto cookie = handshake_cookie(from, body, period);
+            std::memcpy(packet.data() + kHeaderSize, cookie.data(), cookie.size());
+            size = cookie.size();
+        } else {
+            answer.kind = PacketKind::ResumeResponse;  // the ticket is refused: the full handshake, with a cookie, follows
+        }
+        std::array<Byte, 32> ephemeral{};
+        std::memcpy(ephemeral.data(), body, ephemeral.size());
+        const auto echo = Handshake::echo_of(ephemeral);
+        std::memcpy(packet.data() + kHeaderSize + size, echo.data(), echo.size());
+        size += echo.size();
+        answer.length = static_cast<std::uint32_t>(size);
+        encode_header(answer, packet.data());
+        net::send_to(udp_, packet.data(), kHeaderSize + size, from);
+        bump(stats_.handshake_retries);
+        return false;
+    }
+    return pending < config_.max_pending_handshakes && (!handshakes_crowded(pending) || source_has_room(from));
 }
 
 Result<Endpoint> NodeImpl::discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout) {
@@ -447,7 +506,8 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
                 if (slot.port == 0) slot = address;
             }
             const auto packet =
-                wire::encode_register(identity_, nonce, cookie, room, options.expected_peer, local, local6, options.invitation);
+                wire::encode_register(identity_, nonce, cookie, room, options.expected_peer, local, local6, options.invitation,
+                                      server);
             {
                 std::shared_lock io(io_mutex_);
                 if (!running_) return Error::NotRunning;
@@ -557,7 +617,6 @@ Result<RendezvousResult> NodeImpl::rendezvous(const Endpoint& server, std::strin
 // Nothing is committed: the real open happens afterwards. A token bucket bounds the trial decryptions an attacker's
 // stream of random packets can cost.
 Peer* NodeImpl::find_migrating_peer(const Endpoint& from, const PacketHeader& header, Byte* frame) {
-    (void)from;
     if (!config_.allow_migration || header.length < kTagSize || header.length > kMaxDatagram + kFrameOverhead) {
         return nullptr;
     }
@@ -574,9 +633,16 @@ Peer* NodeImpl::find_migrating_peer(const Endpoint& from, const PacketHeader& he
 
     if (migration_scratch_.size() < header.length) migration_scratch_.resize(kMaxDatagram + kFrameOverhead);
     const std::size_t size = header.length - kTagSize;
+    std::lock_guard lock(mutex_);  // path_probe
     std::shared_lock directory(peers_mutex_);
     for (const auto& entry : peers_) {
         Peer* candidate = entry.second.get();
+        // Without protection any packet opens, so opening one does not say whose it is: such a session only moves to an
+        // address this node chose to probe (probe_path).
+        if (candidate->keys_ready && candidate->rx().keys.suite() == CipherSuite::None &&
+            !(candidate->path_probe && candidate->path_probe->to == from)) {
+            continue;
+        }
         if (candidate->transport != Transport::Udp || candidate->phase != Peer::Phase::Established ||
             !candidate->keys_ready || header.sequence < candidate->rx().start ||
             !candidate->rx().window.accepts(header.sequence)) {

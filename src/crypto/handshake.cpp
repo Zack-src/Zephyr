@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <future>
+#include <initializer_list>
 #include <system_error>
 #include <thread>
 
@@ -12,9 +13,23 @@ namespace zephyr {
 
 namespace {
 
-constexpr char kResponderLabel[] = "zephyr/r";
-constexpr char kInitiatorLabel[] = "zephyr/i";
-constexpr char kKeyLabel[] = "zephyr/keys";
+constexpr char kResponderLabel = 'r';
+constexpr char kInitiatorLabel = 'i';
+
+// BLAKE2b of a label (with its final zero, so no label is the start of another) and some byte strings, keyed when `key`
+// is given.
+void derive(MutableBufferView out, const std::array<Byte, 32>* key, const char* label,
+            std::initializer_list<BufferView> parts) noexcept {
+    crypto_blake2b_ctx context;
+    if (key != nullptr) {
+        crypto_blake2b_keyed_init(&context, out.size(), key->data(), key->size());
+    } else {
+        crypto_blake2b_init(&context, out.size());
+    }
+    crypto_blake2b_update(&context, reinterpret_cast<const Byte*>(label), std::strlen(label) + 1);
+    for (const BufferView part : parts) crypto_blake2b_update(&context, part.data(), part.size());
+    crypto_blake2b_final(&context, out.data());
+}
 
 }  // namespace
 
@@ -29,7 +44,9 @@ Byte encode_policy(const KeyPolicy& policy) noexcept {
 KeyPolicy decode_policy(Byte value) noexcept {
     KeyPolicy policy;
     policy.per_message = (value & 0x80) != 0;
-    if ((value & 0x7F) != 0) policy.shift = static_cast<unsigned>(value & 0x7F) - 1;
+    // The shift is used unchecked in the key schedule (1 << shift, sequence >> shift): a peer-supplied value above 62
+    // is undefined behaviour. Honest peers never send one (encode_policy caps at 62); clamp a hostile one.
+    if ((value & 0x7F) != 0) policy.shift = std::min<unsigned>(static_cast<unsigned>(value & 0x7F) - 1, 62U);
     return policy;
 }
 
@@ -51,92 +68,103 @@ Handshake::Handshake(Role role, const Identity& identity, std::uint8_t offered_s
 Handshake::~Handshake() {
     crypto_wipe(ephemeral_secret_.data(), ephemeral_secret_.size());
     crypto_wipe(psk_.data(), psk_.size());
+    crypto_wipe(master_.data(), master_.size());
+    crypto_wipe(resumption_.data(), resumption_.size());
     crypto_wipe(&keys_, sizeof(keys_));
 }
 
-std::array<Byte, Handshake::kInitSize> Handshake::init() const noexcept {
+Handshake::Echo Handshake::echo_of(const std::array<Byte, 32>& initiator_ephemeral) noexcept {
+    Echo out{};
+    derive(out, nullptr, "zephyr/9 echo", {initiator_ephemeral});
+    return out;
+}
+
+bool Handshake::answers(BufferView body, const std::array<Byte, 32>& initiator_ephemeral) noexcept {
+    if (body.size() < kEchoSize) return false;
+    const Echo expected = echo_of(initiator_ephemeral);
+    return std::memcmp(body.data() + body.size() - kEchoSize, expected.data(), kEchoSize) == 0;
+}
+
+std::array<Byte, Handshake::kInitSize> Handshake::init(const Cookie& cookie) const noexcept {
     std::array<Byte, kInitSize> out{};
     std::memcpy(out.data(), ephemeral_public_.data(), 32);
     out[32] = offered_;
     out[33] = encode_policy(key_policy_);
+    std::memcpy(out.data() + kCookieAt, cookie.data(), cookie.size());
     return out;
 }
 
-std::array<Byte, 75> Handshake::transcript(const char* label) const noexcept {
-    const auto& initiator = role_ == Role::Initiator ? ephemeral_public_ : remote_ephemeral_;
-    const auto& responder = role_ == Role::Initiator ? remote_ephemeral_ : ephemeral_public_;
-    std::array<Byte, 75> out{};
-    std::memcpy(out.data(), label, 8);
-    std::memcpy(out.data() + 8, initiator.data(), 32);
-    std::memcpy(out.data() + 40, responder.data(), 32);
-    out[72] = offered_;
-    out[73] = static_cast<Byte>(suite_);
-    out[74] = encode_policy(key_policy_);
-    if (has_psk_) {
-        // Proof of the pre-shared key: the signed bytes carry a MAC of the transcript under the key, in place of the
-        // responder's ephemeral key (which the MAC covers). A peer with another key signs, or verifies, other bytes,
-        // so the handshake fails here, before either side takes the session for established.
-        std::array<Byte, 32> mac{};
-        crypto_blake2b_keyed(mac.data(), mac.size(), psk_.data(), psk_.size(), out.data(), out.size());
-        std::memcpy(out.data() + 40, mac.data(), 32);
-    }
-    return out;
-}
-
-Handshake::Secret Handshake::resumption_secret() const noexcept {
-    static constexpr char kLabel[] = "zephyr/res";
-    std::array<Byte, sizeof(kLabel) - 1 + 64> input{};
-    const auto& first = role_ == Role::Initiator ? keys_.send : keys_.receive;
-    const auto& second = role_ == Role::Initiator ? keys_.receive : keys_.send;
-    std::memcpy(input.data(), kLabel, sizeof(kLabel) - 1);
-    std::memcpy(input.data() + sizeof(kLabel) - 1, first.data(), 32);
-    std::memcpy(input.data() + sizeof(kLabel) - 1 + 32, second.data(), 32);
-    Secret out{};
-    crypto_blake2b(out.data(), out.size(), input.data(), input.size());
-    crypto_wipe(input.data(), input.size());
-    return out;
-}
-
-bool Handshake::derive_keys() {
+// The secret both ends share after the two ephemeral keys: everything said in clear is in it (the cookie proves an address
+// and is not part of the exchange), and so is the pre-shared key, so an end with another one cannot open what the
+// other seals.
+bool Handshake::derive_master() noexcept {
     std::array<Byte, 32> shared{};
     crypto_x25519(shared.data(), ephemeral_secret_.data(), remote_ephemeral_.data());
-
     const std::array<Byte, 32> zero{};
     if (crypto_verify32(shared.data(), zero.data()) == 0) return false;
 
     const auto& initiator = role_ == Role::Initiator ? ephemeral_public_ : remote_ephemeral_;
     const auto& responder = role_ == Role::Initiator ? remote_ephemeral_ : ephemeral_public_;
-
-    std::array<Byte, sizeof(kKeyLabel) - 1 + 32 * 3 + 3> input{};
-    Byte* cursor = input.data();
-    std::memcpy(cursor, kKeyLabel, sizeof(kKeyLabel) - 1);
-    cursor += sizeof(kKeyLabel) - 1;
-    std::memcpy(cursor, shared.data(), 32);
-    cursor += 32;
-    std::memcpy(cursor, initiator.data(), 32);
-    cursor += 32;
-    std::memcpy(cursor, responder.data(), 32);
-    cursor += 32;
-    cursor[0] = offered_;
-    cursor[1] = static_cast<Byte>(suite_);
-    cursor[2] = encode_policy(key_policy_);
-
-    std::array<Byte, 64> okm{};
-    if (has_psk_) {
-        crypto_blake2b_keyed(okm.data(), okm.size(), psk_.data(), psk_.size(), input.data(), input.size());
-    } else {
-        crypto_blake2b(okm.data(), okm.size(), input.data(), input.size());
-    }
-
-    const Byte* first = okm.data();
-    const Byte* second = okm.data() + 32;
-    std::memcpy(keys_.send.data(), role_ == Role::Initiator ? first : second, 32);
-    std::memcpy(keys_.receive.data(), role_ == Role::Initiator ? second : first, 32);
-
+    const std::array<Byte, 3> terms{offered_, encode_policy(key_policy_), static_cast<Byte>(suite_)};
+    derive(transcript_, nullptr, "zephyr/9 transcript", {initiator, responder, terms});
+    derive(master_, has_psk_ ? &psk_ : nullptr, "zephyr/9 master", {shared, transcript_});
     crypto_wipe(shared.data(), shared.size());
-    crypto_wipe(okm.data(), okm.size());
-    crypto_wipe(input.data(), input.size());
     return true;
+}
+
+void Handshake::derive_session(const PublicKey& initiator, const PublicKey& responder) noexcept {
+    std::array<Byte, 64> okm{};
+    derive(okm, &master_, "zephyr/9 session", {initiator, responder});
+    std::memcpy(keys_.send.data(), okm.data() + (role_ == Role::Initiator ? 0 : 32), 32);
+    std::memcpy(keys_.receive.data(), okm.data() + (role_ == Role::Initiator ? 32 : 0), 32);
+    derive(resumption_, &master_, "zephyr/9 resumption", {initiator, responder});
+    crypto_wipe(okm.data(), okm.size());
+}
+
+// The responder signs before it knows who the initiator is: that field is then zero.
+Handshake::Signed Handshake::signed_bytes(char label, const PublicKey& responder, const PublicKey& initiator) const noexcept {
+    Signed out{};
+    std::memcpy(out.data(), "zephyr9", 7);
+    out[7] = static_cast<Byte>(label);
+    std::memcpy(out.data() + 8, transcript_.data(), 32);
+    std::memcpy(out.data() + 40, responder.data(), 32);
+    std::memcpy(out.data() + 72, initiator.data(), 32);
+    return out;
+}
+
+// identity key || signature, sealed under a key used for this one message.
+Handshake::Sealed Handshake::seal(char label, const Signature& signature) const noexcept {
+    Secret key{};
+    derive(key, &master_, "zephyr/9 identity", {BufferView(reinterpret_cast<const Byte*>(&label), 1)});
+    std::array<Byte, 96> plain{};
+    std::memcpy(plain.data(), identity_->public_key().data(), 32);
+    std::memcpy(plain.data() + 32, signature.data(), 64);
+    const std::array<Byte, 24> nonce{};
+    Sealed out{};
+    crypto_aead_lock(out.data(), out.data() + plain.size(), key.data(), nonce.data(), nullptr, 0, plain.data(), plain.size());
+    crypto_wipe(key.data(), key.size());
+    return out;
+}
+
+bool Handshake::open(char label, const Byte* sealed, PublicKey& identity, Signature& signature) const noexcept {
+    Secret key{};
+    derive(key, &master_, "zephyr/9 identity", {BufferView(reinterpret_cast<const Byte*>(&label), 1)});
+    std::array<Byte, 96> plain{};
+    const std::array<Byte, 24> nonce{};
+    const bool ok = crypto_aead_unlock(plain.data(), sealed + plain.size(), key.data(), nonce.data(), nullptr, 0, sealed,
+                                       plain.size()) == 0;
+    crypto_wipe(key.data(), key.size());
+    if (!ok) return false;
+    std::memcpy(identity.data(), plain.data(), 32);
+    std::memcpy(signature.data(), plain.data() + 32, 64);
+    return true;
+}
+
+Handshake::Secret Handshake::resumption_secret() const noexcept { return resumption_; }
+
+bool Handshake::uses_key(const std::array<Byte, 32>* psk) const noexcept {
+    if (psk == nullptr || !has_psk_) return (psk != nullptr) == has_psk_;
+    return crypto_verify32(psk_.data(), psk->data()) == 0;
 }
 
 Result<std::array<Byte, Handshake::kResponseSize>> Handshake::respond(BufferView init) {
@@ -161,19 +189,20 @@ Result<std::array<Byte, Handshake::kResponseSize>> Handshake::respond(BufferView
     else if ((common & suite_bit(CipherSuite::ChaCha20Poly1305)) != 0) suite_ = CipherSuite::ChaCha20Poly1305;
     else if ((common & suite_bit(CipherSuite::AuthOnly)) != 0) suite_ = CipherSuite::AuthOnly;
     else suite_ = CipherSuite::None;
-    if (!derive_keys()) return Error::HandshakeFailed;
+    if (!derive_master()) return Error::HandshakeFailed;
 
-    const auto signature = identity_->sign(transcript(kResponderLabel));
+    const auto sealed = seal(kResponderLabel, identity_->sign(signed_bytes(kResponderLabel, identity_->public_key(), {})));
+    const Echo echo = echo_of(remote_ephemeral_);
     std::array<Byte, kResponseSize> out{};
     std::memcpy(out.data(), ephemeral_public_.data(), 32);
     out[32] = static_cast<Byte>(suite_);
-    std::memcpy(out.data() + 33, identity_->public_key().data(), 32);
-    std::memcpy(out.data() + 65, signature.data(), 64);
+    std::memcpy(out.data() + 33, sealed.data(), sealed.size());
+    std::memcpy(out.data() + 33 + sealed.size(), echo.data(), echo.size());
     return out;
 }
 
 Result<std::array<Byte, Handshake::kFinishSize>> Handshake::finish_initiator(BufferView response) {
-    if (role_ != Role::Initiator || response.size() != kResponseSize) return Error::HandshakeFailed;
+    if (role_ != Role::Initiator || response.size() != kResponseSize || !answers(response, ephemeral_public_)) return Error::HandshakeFailed;
     std::memcpy(remote_ephemeral_.data(), response.data(), 32);
     has_remote_ = true;
     const Byte chosen = response.data()[32];
@@ -182,13 +211,13 @@ Result<std::array<Byte, Handshake::kFinishSize>> Handshake::finish_initiator(Buf
     }
     suite_ = static_cast<CipherSuite>(chosen);
     if ((offered_ & suite_bit(suite_)) == 0) return Error::HandshakeFailed;
-    std::memcpy(peer_identity_.data(), response.data() + 33, 32);
+    if (!derive_master()) return Error::HandshakeFailed;
     Signature signature{};
-    std::memcpy(signature.data(), response.data() + 65, 64);
+    if (!open(kResponderLabel, response.data() + 33, peer_identity_, signature)) return Error::AuthenticationFailed;
 
-    // The check of the responder's signature is the longest step and needs nothing from the other two, so it runs on
-    // another core while this one derives the keys and signs. Nothing of either leaves this function unless it passes.
-    const auto signed_by_responder = transcript(kResponderLabel);
+    // The check of the responder's signature is the longest step and needs nothing from the rest, so it runs on another
+    // core while this one derives the session keys and signs. Nothing of either leaves this function unless it passes.
+    const auto signed_by_responder = signed_bytes(kResponderLabel, peer_identity_, {});
     const auto check = [this, &signed_by_responder, &signature] {
         return verify_signature(peer_identity_, signed_by_responder, signature);
     };
@@ -200,29 +229,27 @@ Result<std::array<Byte, Handshake::kFinishSize>> Handshake::finish_initiator(Buf
             // No thread to be had: checked below, on this one.
         }
     }
-    const bool derived = derive_keys();
-    const auto own_signature = identity_->sign(transcript(kInitiatorLabel));
+    derive_session(identity_->public_key(), peer_identity_);
+    const auto out = seal(kInitiatorLabel,
+                          identity_->sign(signed_bytes(kInitiatorLabel, peer_identity_, identity_->public_key())));
     if (!(verified.valid() ? verified.get() : check())) {
         crypto_wipe(&keys_, sizeof(keys_));
+        crypto_wipe(resumption_.data(), resumption_.size());
         return Error::AuthenticationFailed;
     }
-    if (!derived) return Error::HandshakeFailed;
-
-    std::array<Byte, kFinishSize> out{};
-    std::memcpy(out.data(), identity_->public_key().data(), 32);
-    std::memcpy(out.data() + 32, own_signature.data(), 64);
     return out;
 }
 
 Result<void> Handshake::finish_responder(BufferView finish) {
     if (role_ != Role::Responder || !has_remote_ || finish.size() != kFinishSize) return Error::HandshakeFailed;
     PublicKey identity{};
-    std::memcpy(identity.data(), finish.data(), 32);
     Signature signature{};
-    std::memcpy(signature.data(), finish.data() + 32, 64);
-
-    if (!verify_signature(identity, transcript(kInitiatorLabel), signature)) return Error::AuthenticationFailed;
+    if (!open(kInitiatorLabel, finish.data(), identity, signature) ||
+        !verify_signature(identity, signed_bytes(kInitiatorLabel, identity_->public_key(), identity), signature)) {
+        return Error::AuthenticationFailed;
+    }
     peer_identity_ = identity;
+    derive_session(identity, identity_->public_key());
     return {};
 }
 
@@ -238,14 +265,18 @@ Rekey::~Rekey() {
     crypto_wipe(&keys_, sizeof(keys_));
 }
 
-// "zephyr/" and a digit, the exchange number, both ephemeral keys (the reply's is zero in the init).
-std::array<Byte, 73> Rekey::signed_bytes(char label, bool with_reply) const noexcept {
-    std::array<Byte, 73> out{};
+// "zephyr/" and a digit, the exchange number, both ephemeral keys (the reply's is zero in the init), both identities:
+// a signature made for one peer is worth nothing in a session with another.
+std::array<Byte, 137> Rekey::signed_bytes(char label, bool with_reply) const noexcept {
+    std::array<Byte, 137> out{};
     std::memcpy(out.data(), "zephyr/", 7);
     out[7] = static_cast<Byte>(label);
     out[8] = static_cast<Byte>(number_);
     std::memcpy(out.data() + 9, initiator_.data(), 32);
     if (with_reply) std::memcpy(out.data() + 41, responder_.data(), 32);
+    const bool initiator = role_ == Handshake::Role::Initiator;
+    std::memcpy(out.data() + 73, (initiator ? identity_->public_key() : peer_identity_).data(), 32);
+    std::memcpy(out.data() + 105, (initiator ? peer_identity_ : identity_->public_key()).data(), 32);
     return out;
 }
 
@@ -467,11 +498,19 @@ Result<std::array<Byte, Resumption::kResponseSize>> Resumption::respond(BufferVi
     std::memcpy(out.data(), responder_.data(), 32);
     out[32] = static_cast<Byte>(suite_);
     std::memcpy(out.data() + 33, confirmation.data(), 16);
+    const auto echo = Handshake::echo_of(remote);
+    std::memcpy(out.data() + 49, echo.data(), echo.size());
     return out;
 }
 
+bool Resumption::answered_by(BufferView body) const noexcept {
+    std::array<Byte, 32> own{};
+    std::memcpy(own.data(), init_.data(), own.size());
+    return Handshake::answers(body, own);
+}
+
 Result<void> Resumption::finish(BufferView response) {
-    if (response.size() != kResponseSize) return Error::HandshakeFailed;
+    if (response.size() != kResponseSize || !answered_by(response)) return Error::HandshakeFailed;
     const Byte chosen = response.data()[32];
     if (chosen != static_cast<Byte>(CipherSuite::ChaCha20Poly1305) && chosen != static_cast<Byte>(CipherSuite::Aes256Gcm) &&
         chosen != static_cast<Byte>(CipherSuite::Aegis128L)) {

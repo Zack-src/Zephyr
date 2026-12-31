@@ -120,6 +120,35 @@ ZTEST(relay_server_answers_unverified_sources_with_a_smaller_challenge_only) {
     ZCHECK_EQ(server.stats().challenges, 1u);
 }
 
+// A hostile relay asks the real one for a cookie under its client's key, has the client sign it, and passes the result on:
+// the signature names the hostile relay's address, so the real one refuses it.
+ZTEST(relay_server_refuses_a_registration_signed_for_another_relay) {
+    RelayConfig config;
+    config.public_addresses = {address(100, 9400), loopback(9400)};
+    RelayServer server(config);
+    const auto t0 = ServerClock::now();
+    const Identity alice;
+    const Endpoint hostile = address(66, 9400);
+    const auto challenge = feed(server, wire::encode_register(alice, wire::Cookie{}, hostile), hostile, t0);
+    ZCHECK_EQ(challenge.size(), 1u);
+    const auto cookie = cookie_of(challenge[0]);
+    const auto relayed = wire::encode_register(alice, cookie, hostile);
+    ZCHECK(feed(server, relayed, hostile, t0).empty());
+    ZCHECK_EQ(server.stats().wrong_server, 1u);
+
+    auto rewritten = relayed;  // naming the real relay instead breaks the signature
+    const auto real = wire::server_bytes(config.public_addresses[0]);
+    std::copy(real.begin(), real.end(), rewritten.begin() + wire::kHeader + wire::kCookieSize + wire::kKeySize);
+    ZCHECK(feed(server, rewritten, hostile, t0).empty());
+    ZCHECK_EQ(server.stats().bad_signature, 1u);
+    ZCHECK_EQ(server.clients(), 0u);
+
+    for (const Endpoint& own : config.public_addresses) {
+        ZCHECK_EQ(feed(server, wire::encode_register(alice, cookie, own), hostile, t0).size(), 1u);
+    }
+    ZCHECK_EQ(server.clients(), 1u);
+}
+
 ZTEST(relay_server_refuses_forged_and_stolen_registrations) {
     RelayServer server;
     const auto t0 = ServerClock::now();

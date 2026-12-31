@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "node_impl.hpp"
+#include "source_key.hpp"
 #include "zephyr/pipeline/compression.hpp"
 #include "zephyr/core/endian.hpp"
 
@@ -149,6 +150,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.key_exchanges = get(key_exchanges);
     out.key_exchange_failures = get(key_exchange_failures);
     out.nat_keepalives = get(nat_keepalives);
+    out.handshake_retries = handshake_retries.load(std::memory_order_relaxed);
     out.sessions_resumed = sessions_resumed.load(std::memory_order_relaxed);
     out.migrations = get(migrations);
     out.mtu_probes = get(mtu_probes);
@@ -198,6 +200,7 @@ NodeImpl::NodeImpl(NodeConfig config)
       identity_(config_.identity ? *config_.identity : Identity()),
       pool_(config_.buffer_size, config_.initial_buffers),
       datagram_pool_(kMaxDatagram + 64, 64, kDatagramPoolCache) {
+    random_bytes(cookie_secret_);
     std::array<Byte, 4> seed{};
     random_bytes(seed);
     std::uint32_t value = 0;
@@ -787,6 +790,21 @@ std::size_t NodeImpl::pending_handshakes() const {
     }));
 }
 
+bool NodeImpl::handshakes_crowded(std::size_t pending) const noexcept {
+    return pending >= std::min(config_.handshake_cookie_threshold, config_.max_pending_handshakes / 2);
+}
+
+// Counts proven addresses only: a flood that spoofs an address must not use up the share of its owner.
+bool NodeImpl::source_has_room(const Endpoint& from) const {
+    const std::uint32_t source = source_key(from);
+    const auto held = std::count_if(peers_.begin(), peers_.end(), [&](const auto& entry) {
+        const Peer& peer = *entry.second;
+        return peer.address_proven && peer.phase != Peer::Phase::Established && peer.phase != Peer::Phase::Closing &&
+               source_key(peer.remote) == source;
+    });
+    return static_cast<std::size_t>(held) < config_.max_pending_handshakes_per_source;
+}
+
 void NodeImpl::close_peer(Peer& peer, Error reason) {
     if (peer.phase == Peer::Phase::Closing) return;
     SendLock sending;
@@ -827,7 +845,7 @@ void NodeImpl::close_peer(Peer& peer, Error reason) {
     } else if (peer.announced) {
         event.kind = Event::Kind::Disconnected;
         emit(std::move(event));
-    } else if (peer.initiator) {
+    } else if (peer.initiator || peer.wanted) {
         event.kind = Event::Kind::Failed;
         emit(std::move(event));
     }
@@ -936,7 +954,11 @@ void NodeImpl::housekeeping(Clock::time_point now) {
                 close_peer(*peer, Error::Timeout);
                 continue;
             }
-            if (peer->transport == Transport::Udp && !peer->handshake_packet.empty()) {
+            // Only the end that wants the session repeats by itself. A responder answers each repeated init instead: the
+            // address of an init is not proven, and repeating to it would make this node an amplifier. (A resumption is
+            // answered only to the holder of a ticket, once per ticket.)
+            const bool repeats = peer->initiator || peer->wanted || peer->resumption != nullptr;
+            if (peer->transport == Transport::Udp && repeats && !peer->handshake_packet.empty()) {
                 const auto interval = peer->punch ? 100ms : 300ms;
                 if (now - peer->last_handshake_tx >= interval) {
                     transmit_datagram(*peer, peer->handshake_packet.data(), peer->handshake_packet.size());
@@ -1030,17 +1052,8 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
                     continue;
                 }
                 if (find_udp_peer(endpoint) != nullptr) continue;  // a duplicate, or already talking to it
-                Peer& peer = create_peer(Transport::Udp, endpoint, true);
-                peer.punch = options.hole_punch;
-                peer.expected_key = options.expected_key;
-                peer.protection = options.protection;
-                peer.psk = options.pre_shared_key;
-                peer.key_policy = key_policy_of(options);
-                if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
-                if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
-                peer.group = group;
-                start_handshake(peer);
-                if (!first) first = PeerHandle{peer.id};
+                const PeerHandle started = start_udp(endpoint, options, group);
+                if (!first) first = started;
             }
             if (!first) return options.transport == Transport::Tcp ? failure : Result<PeerHandle>(Error::AlreadyConnected);
             wake();
@@ -1082,6 +1095,34 @@ Result<PeerHandle> NodeImpl::start_tcp(const Endpoint& endpoint, const ConnectOp
     return PeerHandle{peer.id};
 }
 
+PeerHandle NodeImpl::start_udp(const Endpoint& endpoint, const ConnectOptions& options, std::uint32_t group) {
+    Peer& peer = create_peer(Transport::Udp, endpoint, true);
+    peer.wanted = true;
+    peer.punch = options.hole_punch;
+    peer.expected_key = options.expected_key;
+    peer.protection = options.protection;
+    peer.psk = options.pre_shared_key;
+    peer.key_policy = key_policy_of(options);
+    if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
+    if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
+    peer.group = group;
+    start_handshake(peer);
+    wake();
+    return PeerHandle{peer.id};
+}
+
+// Whether an inbound handshake already answered is what connect() with these options would have led to.
+bool NodeImpl::matches_options(const Peer& peer, const ConnectOptions& options) const noexcept {
+    const std::array<Byte, 32>* psk = options.pre_shared_key ? &*options.pre_shared_key : node_psk();
+    const std::uint8_t suites = suites_for(options.protection, config_.enable_aes_gcm, config_.enable_aegis);
+    if (peer.resumed) {
+        return psk == nullptr && peer.resumption && (suites & suite_bit(peer.resumption->suite())) != 0 &&
+               (!options.expected_key || *options.expected_key == peer.identity);
+    }
+    return peer.handshake && peer.handshake->has_remote_ephemeral() && peer.handshake->uses_key(psk) &&
+           (suites & suite_bit(peer.handshake->suite())) != 0;
+}
+
 Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOptions& options) {
     if (!protection_allowed(options.protection) || !key_policy_fits(options)) return Error::InvalidArgument;
     if (endpoint.v6 && !config_.enable_ipv6) return Error::InvalidArgument;  // this node cannot reach IPv6
@@ -1095,9 +1136,17 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
 
             if (options.transport == Transport::Udp) {
                 if (Peer* existing = find_udp_peer(endpoint)) {
-                    if (existing->phase == Peer::Phase::Established || existing->initiator) {
+                    if (existing->phase == Peer::Phase::Established || existing->initiator || existing->wanted) {
                         return Error::AlreadyConnected;
                     }
+                    if (!matches_options(*existing, options)) {
+                        // The other end came first, on terms that are not the ones asked for here (no key, another
+                        // protection...): that attempt cannot stand for this one.
+                        close_peer(*existing, Error::HandshakeFailed);
+                        existing = nullptr;
+                    }
+                    if (existing == nullptr) return start_udp(endpoint, options, 0);
+                    existing->wanted = true;
                     existing->punch = options.hole_punch;
                     existing->expected_key = options.expected_key;
                     existing->protection = options.protection;
@@ -1107,17 +1156,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     if (options.fresh_keys_interval.count() > 0) existing->fresh_every = options.fresh_keys_interval;
                     return PeerHandle{existing->id};
                 }
-                Peer& peer = create_peer(Transport::Udp, endpoint, true);
-                peer.punch = options.hole_punch;
-                peer.expected_key = options.expected_key;
-                peer.protection = options.protection;
-                peer.psk = options.pre_shared_key;
-                peer.key_policy = key_policy_of(options);
-                if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
-                if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
-                start_handshake(peer);
-                wake();
-                return PeerHandle{peer.id};
+                return start_udp(endpoint, options, 0);
             }
 
             return start_tcp(endpoint, options, 0);

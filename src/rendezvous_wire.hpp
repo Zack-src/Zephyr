@@ -6,11 +6,12 @@
 // socket can carry the three kinds. Integers are big endian. An endpoint is a family byte (4 or 6), the address (4 or 16 bytes) and the port (2).
 //
 //   Register   client -> server  nonce(16) cookie(16) key(32) room_len(1) room(room_len) expect(1) [expect_key(32)]
-//                                invite_len(2) invite(invite_len) local local6 signature(64)  expect is 1 when the client names the key it expects to meet;
+//                                invite_len(2) invite(invite_len) local local6 server signature(64)  expect is 1 when the client names the key it expects to meet;
 //                                local is the sender's own address on its network (port 0 = unknown), for a peer behind
 //                                the same router, which may not reach it through the public address (hairpin NAT);
 //                                local6 is its IPv6 address, the one a dual-stack peer can reach directly; invite is an
-//                                Invitation (zephyr/invitation.hpp), empty when the client has none
+//                                Invitation (zephyr/invitation.hpp), empty when the client has none;
+//                                server is the address the client sends to, which a server that knows its own checks
 //   Challenge  server -> client  nonce(16) cookie(16) observed
 //   Registered server -> client  nonce(16) observed room_ttl_s(2) probe_port(2)
 //   Introduce  server -> client  nonce(16) peer peer_key(32) start_in_ms(4) probe_port(2) peer_local peer_local6
@@ -41,7 +42,7 @@
 
 namespace zephyr::rendezvous_wire {
 
-inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 7};
+inline constexpr std::array<Byte, 4> kMagic = {'Z', 'R', 'V', 8};
 inline constexpr std::size_t kNonceSize = 16;
 inline constexpr std::size_t kCookieSize = 16;
 inline constexpr std::size_t kMaxRoom = 64;
@@ -67,6 +68,7 @@ enum class Reason : Byte {
     KeyMismatch = 3,       // the room's key is not the one this client expects, or it expects another key than yours
     InvitationRejected = 4,  // the server wants an invitation and this one is missing, invalid, expired or revoked
     PeerNotAllowed = 5,      // an invitation does not allow meeting the other key
+    WrongServer = 6,         // the registration was signed for another server address
 };
 
 inline bool is_rendezvous(const Byte* data, std::size_t size) {
@@ -184,6 +186,7 @@ struct Register {
     std::vector<Byte> invite;         // an encoded Invitation, empty when none
     Endpoint local;                   // the sender's address on its own network, port 0 when unknown
     Endpoint local6;                  // its IPv6 address, port 0 when it has none
+    Endpoint server;                  // the server's address, as the sender knows it
     Signature signature{};
     std::size_t signed_size = 0;  // bytes covered by the signature
 };
@@ -192,7 +195,7 @@ struct Register {
 inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& nonce, const Cookie& cookie,
                                          std::string_view room, const std::optional<PublicKey>& expect = std::nullopt,
                                          const Endpoint& local = {}, const Endpoint& local6 = {},
-                                         const std::vector<Byte>& invite = {}) {
+                                         const std::vector<Byte>& invite = {}, const Endpoint& server = {}) {
     Writer out(Type::Register);
     out.bytes(nonce);
     out.bytes(cookie);
@@ -205,6 +208,7 @@ inline std::vector<Byte> encode_register(const Identity& identity, const Nonce& 
     out.bytes(invite.data(), invite.size());
     out.endpoint(local);
     out.endpoint(local6);
+    out.endpoint(server);
     const Signature signature = identity.sign(BufferView(out.data().data(), out.data().size()));
     out.bytes(signature);
     return std::move(out.data());
@@ -231,7 +235,7 @@ inline std::optional<Register> decode_register(Reader& in) {
     if (!in.u16(invite_size) || invite_size > 512) return std::nullopt;
     message.invite.resize(invite_size);
     if (invite_size != 0 && !in.bytes(message.invite.data(), invite_size)) return std::nullopt;
-    if (!in.endpoint(message.local) || !in.endpoint(message.local6)) return std::nullopt;
+    if (!in.endpoint(message.local) || !in.endpoint(message.local6) || !in.endpoint(message.server)) return std::nullopt;
     message.signed_size = in.offset();
     if (!in.bytes(message.signature) || !in.done()) return std::nullopt;
     if (!valid_room(message.room)) return std::nullopt;

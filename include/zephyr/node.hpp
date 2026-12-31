@@ -150,6 +150,13 @@ struct NodeConfig {
     // one core while idle). 0 turns it off.
     std::chrono::microseconds spin_before_sleep{0};
     std::size_t max_pending_handshakes = 256;
+    // From this many pending handshakes on (never more than half of max_pending_handshakes), an unknown UDP address must
+    // first prove that it receives what is sent to it: it is asked, without anything being kept, to send its first packet
+    // again with a cookie. One more round trip for it, and a flood from spoofed addresses cannot take the other places.
+    // 0: always.
+    std::size_t handshake_cookie_threshold = 32;
+    // Under the same load, the pending handshakes one source (an IPv4 address, an IPv6 /64) may hold.
+    std::size_t max_pending_handshakes_per_source = 64;
 
     std::chrono::milliseconds handshake_timeout{10'000};
     std::chrono::milliseconds idle_timeout{30'000};
@@ -237,6 +244,7 @@ struct NodeStats {
     std::uint64_t key_updates = 0;  // sending keys ratcheted to a new epoch (rekeying)
     std::uint64_t key_exchanges = 0;          // fresh key exchanges completed (the sending keys switched)
     std::uint64_t key_exchange_failures = 0;  // fresh key exchanges that failed or timed out
+    std::uint64_t handshake_retries = 0;  // first packets answered with an address cookie (handshake_cookie_threshold)
     std::uint64_t sessions_resumed = 0;  // sessions established from a ticket (NodeConfig::session_resumption), either side
     std::uint64_t migrations = 0;        // sessions that moved to a new address (connection migration), once validated
     std::uint64_t mtu_probes = 0;        // path MTU probes sent

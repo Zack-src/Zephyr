@@ -561,13 +561,14 @@ ZTEST(integrity_limit_follows_the_suite_and_old_protocol_versions_are_refused) {
     // protocol 4 (one message per datagram, no frames) instead of misreading the packets, and one of protocol 5
     // (no path MTU probes: it would close the session on the first one), and one of protocol 6 (a handshake without
     // protection levels, pre-shared key or key policy: its init message has another size), and one of protocol 7 (no
-    // fresh key exchange: it would close the session on the first request).
+    // fresh key exchange: it would close the session on the first request), and one of protocol 8 (identities in clear and
+    // not bound to the session).
     std::array<Byte, kHeaderSize> header{};
     PacketHeader fields;
     encode_header(fields, header.data());
     ZCHECK(decode_header(header).has_value());
-    ZCHECK_EQ(header[2], 8);
-    for (const Byte old : {Byte{3}, Byte{4}, Byte{5}, Byte{6}, Byte{7}}) {
+    ZCHECK_EQ(header[2], 9);
+    for (const Byte old : {Byte{3}, Byte{4}, Byte{5}, Byte{6}, Byte{7}, Byte{8}}) {
         header[2] = old;
         ZCHECK(!decode_header(header).has_value());
     }

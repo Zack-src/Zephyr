@@ -42,6 +42,13 @@ public:
     // Allow routes to be created for peers that write to us first (a node that listens through the relay).
     void accept_incoming(bool value) noexcept { accept_incoming_ = value; }
 
+    // Routes kept at most, and how long one must have been silent to make room when they are all taken.
+    void limit_routes(std::size_t most, std::chrono::milliseconds silence) {
+        std::lock_guard lock(mutex_);
+        max_routes_ = most;
+        route_silence_ = silence;
+    }
+
     std::uint64_t datagrams_out() const noexcept { return out_.load(); }  // node -> relay
     std::uint64_t datagrams_in() const noexcept { return in_.load(); }    // relay -> node
 
@@ -50,6 +57,7 @@ private:
         PublicKey peer{};
         net::Socket socket;
         Endpoint local;
+        std::chrono::steady_clock::time_point used = std::chrono::steady_clock::now();  // last datagram, either way
     };
 
     void run();
@@ -57,6 +65,7 @@ private:
     void send_register();
     Route* find_route(const PublicKey& peer);
     Result<Route*> make_route(const PublicKey& peer);  // mutex_ held
+    void drop_silent_routes();  // loop thread, mutex_ held
     void handle_relay(const Byte* data, std::size_t size);
 
     const Identity& identity_;
@@ -73,6 +82,8 @@ private:
     mutable std::mutex mutex_;  // guards routes_
     std::condition_variable registered_cv_;
     std::vector<std::unique_ptr<Route>> routes_;
+    std::size_t max_routes_ = 256;
+    std::chrono::milliseconds route_silence_{60'000};  // twice the default idle timeout of a session
     bool registered_ = false;
     relay_wire::Cookie cookie_{};
     std::chrono::steady_clock::time_point next_register_{};

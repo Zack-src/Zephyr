@@ -33,8 +33,18 @@ void NodeImpl::start_handshake(Peer& peer) {
         offer |= Handshake::kTicketFlag;
     }
     peer.handshake.emplace(Handshake::Role::Initiator, identity_, offer, psk, peer.key_policy);
-    const auto init = peer.handshake->init();
+    const auto init = peer.handshake->init(peer.cookie);
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
+}
+
+// The suites this end accepts when it answers: those of the connection asked for, or whatever the node allows.
+std::uint8_t NodeImpl::responder_suites(const Peer& peer) const noexcept {
+    return peer.wanted ? suites_for(peer.protection, config_.enable_aes_gcm, config_.enable_aegis) : accepted_suites();
+}
+
+void NodeImpl::start_responder(Peer& peer) {
+    peer.handshake.emplace(Handshake::Role::Responder, identity_, responder_suites(peer), key_of(peer));
+    peer.handshake_packet.clear();
 }
 
 bool NodeImpl::start_resumption(Peer& peer) {
@@ -84,8 +94,10 @@ void NodeImpl::on_resume_init(Peer& peer, BufferView body) {
     if (!peer.handshake || peer.handshake->has_remote_ephemeral()) return violation(peer);
 
     const auto refuse = [&] {
-        const Byte refused = 0;
-        send_plain(peer, PacketKind::ResumeResponse, &refused, 1);
+        std::array<Byte, 32> ephemeral{};
+        std::memcpy(ephemeral.data(), body.data(), ephemeral.size());
+        const auto echo = Handshake::echo_of(ephemeral);
+        send_plain(peer, PacketKind::ResumeResponse, echo.data(), echo.size());
         // Nothing to repeat: the initiator goes on with a full handshake, on this same peer.
         peer.handshake_packet.clear();
     };
@@ -124,7 +136,8 @@ void NodeImpl::on_resume_response(Peer& peer, BufferView body) {
         }
         return;
     }
-    if (body.size() == 1 && body.data()[0] == 0) return start_handshake(peer);  // refused: the full handshake
+    if (!peer.resumption->answered_by(body)) return violation(peer);  // UDP: not from our responder, ignored
+    if (body.size() == Resumption::kRefusalSize) return start_handshake(peer);  // the full handshake
     if (peer.handshake_retransmits == 0) peer.handshake_rtt = Clock::now() - peer.handshake_sent_at;
     const auto finished = peer.resumption->finish(body);
     if (!finished) return close_peer(peer, finished.error());
@@ -168,6 +181,20 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
         case PacketKind::ResumeResponse:
             return on_resume_response(peer, view);
 
+        case PacketKind::HandshakeRetry: {
+            // The responder is busy and wants proof of our address: the same init, with the cookie it made.
+            if (peer.transport == Transport::Tcp) return violation(peer);
+            if (!peer.initiator || peer.phase != Peer::Phase::Handshaking || !peer.handshake || peer.keys_ready ||
+                view.size() != Handshake::kRetrySize || !Handshake::answers(view, peer.handshake->ephemeral_public()) ||
+                std::memcmp(view.data(), peer.cookie.data(), peer.cookie.size()) == 0) {
+                return;
+            }
+            std::memcpy(peer.cookie.data(), view.data(), peer.cookie.size());
+            const auto init = peer.handshake->init(peer.cookie);
+            send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
+            return;
+        }
+
         case PacketKind::HandshakeInit: {
             if (peer.initiator || peer.phase != Peer::Phase::Handshaking || !peer.handshake) return violation(peer);
             if (peer.handshake->has_remote_ephemeral()) {
@@ -176,10 +203,15 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
                 if (same && peer.transport == Transport::Udp && !peer.handshake_packet.empty()) {
                     transmit_datagram(peer, peer.handshake_packet.data(), peer.handshake_packet.size());
                     ++peer.handshake_retransmits;
-                } else {
-                    violation(peer);
+                    return;
                 }
-                return;
+                // Another init from the same address: the first one may have been spoofed, or its sender started over. It
+                // had its chance to finish; an honest initiator, which repeats its init, is not kept waiting longer.
+                if (peer.transport == Transport::Tcp || now - peer.handshake_sent_at < kHandshakeReplaceAfter) {
+                    return violation(peer);
+                }
+                start_responder(peer);
+                peer.created = now;
             }
             const auto response = peer.handshake->respond(view);
             if (!response) return close_peer(peer, Error::HandshakeFailed);
@@ -200,6 +232,8 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
                 }
                 return;
             }
+            // Not made by someone who saw our init: forged from elsewhere, it must not end the attempt.
+            if (!Handshake::answers(view, peer.handshake->ephemeral_public())) return violation(peer);
             if (peer.handshake_retransmits == 0) peer.handshake_rtt = now - peer.handshake_sent_at;
             const auto finish = peer.handshake->finish_initiator(view);
             if (!finish) {
@@ -220,6 +254,7 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
         case PacketKind::HandshakeFinish: {
             if (peer.initiator) return violation(peer);
             if (peer.phase == Peer::Phase::Established) {
+                if (peer.transport == Transport::Tcp) return violation(peer);  // nothing is lost on a stream
                 send_sealed(peer, PacketKind::HandshakeDone, 0, nullptr, 0);
                 return;
             }
@@ -227,7 +262,11 @@ void NodeImpl::on_handshake(Peer& peer, const PacketHeader& header, const Byte* 
                 return violation(peer);
             }
             const auto verified = peer.handshake->finish_responder(view);
-            if (!verified) return close_peer(peer, verified.error());
+            if (!verified) {
+                // A datagram's source is not proven: a forged finish must not end the attempt of an honest initiator.
+                if (peer.transport == Transport::Tcp) close_peer(peer, verified.error());
+                return;
+            }
             peer.identity = peer.handshake->peer_identity();
             if (!is_trusted(peer, peer.identity)) return close_peer(peer, Error::UntrustedPeer);
             if (peer.handshake_retransmits == 0) peer.handshake_rtt = now - peer.handshake_sent_at;

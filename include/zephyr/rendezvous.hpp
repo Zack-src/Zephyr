@@ -60,6 +60,10 @@ struct RendezvousConfig {
     // invitation names one), unexpired and not revoked; and an invitation that names an audience only lets its holder
     // meet that key. A registration without a valid invitation is answered with a Reject.
     std::vector<PublicKey> trusted_issuers;
+    // The addresses clients reach this server at (address and port, after any NAT; a host name's addresses). A client signs
+    // the address it registers at: with this list, a registration signed for another server is refused, so a hostile
+    // server cannot use its clients' registrations here. Empty: not checked, since a server cannot tell its public address.
+    std::vector<Endpoint> public_addresses;
     // Unix seconds, for the invitations' validity. Empty: the system clock. Tests give their own.
     std::function<std::uint64_t()> unix_time;
 };
@@ -70,6 +74,7 @@ struct RendezvousStats {
     std::uint64_t malformed = 0;
     std::uint64_t challenges = 0;     // registrations without a valid cookie, answered with one
     std::uint64_t bad_signature = 0;
+    std::uint64_t wrong_server = 0;   // registrations signed for another server (RendezvousConfig::public_addresses)
     std::uint64_t replays = 0;        // registrations whose nonce was already used
     std::uint64_t registered = 0;     // rooms created
     std::uint64_t refreshed = 0;

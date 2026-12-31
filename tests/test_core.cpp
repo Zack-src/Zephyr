@@ -195,7 +195,69 @@ ZTEST(handshake_rejects_replayed_response_from_another_session) {
     ZCHECK(response);
 
     Handshake second(Handshake::Role::Initiator, alice);
-    ZCHECK(second.finish_initiator(response.value()).error() == Error::AuthenticationFailed);
+    ZCHECK(second.finish_initiator(response.value()).error() == Error::HandshakeFailed);  // no echo of its init
+    auto relabelled = response.value();
+    const auto echo = Handshake::echo_of(second.ephemeral_public());
+    std::copy(echo.begin(), echo.end(), relabelled.end() - static_cast<std::ptrdiff_t>(echo.size()));
+    ZCHECK(second.finish_initiator(relabelled).error() == Error::AuthenticationFailed);
+}
+
+// Somebody in the middle who holds an identity of its own: it may not take the place of one end towards the other (the
+// session would be alice's, with bob believing it is mallory's), nor read who is talking.
+ZTEST(nobody_in_the_middle_can_put_its_identity_on_a_handshake) {
+    const Identity alice;
+    const Identity bob;
+    const Identity mallory;
+    Handshake initiator(Handshake::Role::Initiator, alice);
+    Handshake responder(Handshake::Role::Responder, bob);
+    const auto init = initiator.init();
+    const auto response = responder.respond(init);
+    ZCHECK(response);
+
+    // Mallory answers the same init, and starts one of her own: everything she can sign or seal.
+    Handshake posing(Handshake::Role::Responder, mallory);
+    const auto posed = posing.respond(init);
+    ZCHECK(posed);
+    auto swapped = response.value();  // bob's exchange, mallory's sealed identity
+    std::copy(posed->begin() + 33, posed->begin() + 33 + Handshake::kSealedSize, swapped.begin() + 33);
+    {
+        Handshake own(Handshake::Role::Initiator, mallory);
+        Handshake other(Handshake::Role::Responder, bob);
+        const auto answer = other.respond(own.init());
+        ZCHECK(answer);
+        const auto forged = own.finish_initiator(answer.value());
+        ZCHECK(forged);
+        ZCHECK(responder.finish_responder(forged.value()).error() == Error::AuthenticationFailed);
+    }
+    // The attack on protocol 8: identity and signature in clear, made without knowing the shared secret.
+    std::array<Byte, Handshake::kFinishSize> clear{};
+    std::copy(mallory.public_key().begin(), mallory.public_key().end(), clear.begin());
+    ZCHECK(responder.finish_responder(clear).error() == Error::AuthenticationFailed);
+
+    const auto finish = initiator.finish_initiator(response.value());
+    ZCHECK(finish);
+    const auto shows = [](const auto& message, const PublicKey& key) {
+        return std::search(message.begin(), message.end(), key.begin(), key.end()) != message.end();
+    };
+    ZCHECK(!shows(response.value(), bob.public_key()));
+    ZCHECK(!shows(finish.value(), alice.public_key()));
+    ZCHECK(responder.finish_responder(finish.value()));  // and the failed attempts changed nothing
+    ZCHECK(responder.peer_identity() == alice.public_key());
+    ZCHECK(responder.keys().receive == initiator.keys().send);
+
+    Handshake victim(Handshake::Role::Initiator, alice);
+    Handshake honest(Handshake::Role::Responder, bob);
+    auto mixed = honest.respond(victim.init());
+    ZCHECK(mixed);
+    std::copy(swapped.begin() + 33, swapped.begin() + 33 + Handshake::kSealedSize, mixed.value().begin() + 33);
+    ZCHECK(victim.finish_initiator(mixed.value()).error() == Error::AuthenticationFailed);
+}
+
+// Whatever is sent to an address that proved nothing is smaller than what asked for it.
+ZTEST(no_clear_handshake_answer_is_larger_than_its_question) {
+    static_assert(Handshake::kResponseSize <= Handshake::kInitSize);
+    static_assert(Handshake::kRetrySize <= Handshake::kInitSize);
+    static_assert(Resumption::kResponseSize <= Resumption::kInitSize);
 }
 
 ZTEST(compression_round_trips_and_rejects_garbage) {

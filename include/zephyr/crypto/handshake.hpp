@@ -21,14 +21,27 @@ class Handshake {
 public:
     enum class Role : std::uint8_t { Initiator, Responder };
 
-    // Init: ephemeral key, then the mask of offered cipher suites. Response: ephemeral key, chosen suite id, identity
-    // key, signature. Both the offer and the choice are signed and mixed into the keys, so they cannot be downgraded.
-    static constexpr std::size_t kInitSize = 34;  // ephemeral key, offer byte, key policy byte
-    static constexpr std::size_t kResponseSize = 129;
-    static constexpr std::size_t kFinishSize = 96;
+    // Init: ephemeral key, offer byte (cipher suites and flags), key policy byte, address cookie (zeros until the
+    // responder asks for one), zeros up to the size of the response, so an init from a spoofed address is never answered
+    // with more than it cost.
+    // Response: ephemeral key, chosen suite, sealed(identity key, signature), echo of the init.
+    // Finish: sealed(identity key, signature).
+    // Identities travel sealed under keys only the two ends of the exchange can derive. Each signature covers the
+    // offer, the choice, both ephemeral keys and the identities known so far, and the session keys are derived from both
+    // identities: nobody in the middle can put another identity in the place of one end's (unknown key share).
+    static constexpr std::size_t kSealedSize = 32 + 64 + 16;
+    static constexpr std::size_t kEchoSize = 8;
+    static constexpr std::size_t kResponseSize = 32 + 1 + kSealedSize + kEchoSize;
+    static constexpr std::size_t kCookieAt = 34;
+    static constexpr std::size_t kCookieSize = 16;
+    static constexpr std::size_t kInitSize = kResponseSize;
+    static constexpr std::size_t kFinishSize = kSealedSize;
+    static constexpr std::size_t kRetrySize = kCookieSize + kEchoSize;  // cookie, echo of the init
+    using Cookie = std::array<Byte, kCookieSize>;
+    using Echo = std::array<Byte, kEchoSize>;
     // Bit of the offer byte: the initiator mixes a pre-shared key into the keys.
     static constexpr std::uint8_t kPskFlag = 0x80;
-    // Bit of the offer byte: the initiator would take a session ticket. Older peers ignore it.
+    // Bit of the offer byte: the initiator would take a session ticket.
     static constexpr std::uint8_t kTicketFlag = 0x40;
     using Secret = std::array<Byte, 32>;
 
@@ -45,8 +58,15 @@ public:
     const std::array<Byte, 32>& ephemeral_public() const noexcept { return ephemeral_public_; }
     const std::array<Byte, 32>& remote_ephemeral() const noexcept { return remote_ephemeral_; }
     bool has_remote_ephemeral() const noexcept { return has_remote_; }
+    // Whether this handshake mixes exactly this pre-shared key (null: none).
+    bool uses_key(const std::array<Byte, 32>* psk) const noexcept;
 
-    std::array<Byte, kInitSize> init() const noexcept;
+    // What every clear answer to an init ends with. Only someone who saw the init can make it, so an answer without it
+    // comes from elsewhere and is ignored instead of ending the attempt.
+    static Echo echo_of(const std::array<Byte, 32>& initiator_ephemeral) noexcept;
+    static bool answers(BufferView body, const std::array<Byte, 32>& initiator_ephemeral) noexcept;
+
+    std::array<Byte, kInitSize> init(const Cookie& cookie = {}) const noexcept;
     Result<std::array<Byte, kResponseSize>> respond(BufferView init);
     Result<std::array<Byte, kFinishSize>> finish_initiator(BufferView response);
     Result<void> finish_responder(BufferView finish);
@@ -61,8 +81,14 @@ public:
     Secret resumption_secret() const noexcept;
 
 private:
-    bool derive_keys();
-    std::array<Byte, 75> transcript(const char* label) const noexcept;
+    using Signed = std::array<Byte, 8 + 32 * 3>;
+    using Sealed = std::array<Byte, kSealedSize>;
+
+    bool derive_master() noexcept;
+    void derive_session(const PublicKey& initiator, const PublicKey& responder) noexcept;
+    Signed signed_bytes(char label, const PublicKey& responder, const PublicKey& initiator) const noexcept;
+    Sealed seal(char label, const Signature& signature) const noexcept;
+    bool open(char label, const Byte* sealed, PublicKey& identity, Signature& signature) const noexcept;
 
     Role role_;
     const Identity* identity_;
@@ -73,6 +99,9 @@ private:
     std::array<Byte, 32> psk_{};
     bool has_psk_ = false;
     KeyPolicy key_policy_;
+    std::array<Byte, 32> transcript_{};  // hash of the init and of the clear part of the response
+    Secret master_{};                    // from the exchange, the transcript and the pre-shared key
+    Secret resumption_{};
     std::uint8_t offered_ = 0;  // suites offered by the initiator (bits 0-4), and the PSK flag (kPskFlag)
     std::uint8_t own_suites_ = 0;
     CipherSuite suite_ = CipherSuite::ChaCha20Poly1305;
@@ -119,7 +148,8 @@ private:
 class Resumption {
 public:
     static constexpr std::size_t kInitSize = 32 + 1 + 1 + TicketKeeper::kTicketSize + 16;
-    static constexpr std::size_t kResponseSize = 32 + 1 + 16;
+    static constexpr std::size_t kResponseSize = 32 + 1 + 16 + Handshake::kEchoSize;
+    static constexpr std::size_t kRefusalSize = Handshake::kEchoSize;
 
     // Initiator. offered: the suite mask.
     Resumption(const Handshake::Secret& secret, const TicketKeeper::Ticket& ticket, std::uint8_t offered,
@@ -135,6 +165,8 @@ public:
     bool authentic(BufferView init) const noexcept;
 
     const std::array<Byte, kInitSize>& init() const noexcept { return init_; }
+    // Whether a clear answer was made by someone who saw this init (see Handshake::answers).
+    bool answered_by(BufferView body) const noexcept;
     Result<std::array<Byte, kResponseSize>> respond(BufferView init, std::uint8_t own_suites);
     Result<void> finish(BufferView response);
 
@@ -181,7 +213,7 @@ public:
     Result<void> finish(BufferView reply);
 
 private:
-    std::array<Byte, 73> signed_bytes(char label, bool with_reply) const noexcept;
+    std::array<Byte, 137> signed_bytes(char label, bool with_reply) const noexcept;
     bool derive_keys();
 
     Handshake::Role role_;

@@ -190,7 +190,509 @@ ZTEST(hostile_key_exchange_messages_cannot_hurt_a_session) {
     std::this_thread::sleep_for(50ms);
     ZCHECK(server.peers().size() == 1);
 }
+
+// A HandshakeInit whose key-policy byte decodes to a shift the key schedule cannot use (> 62) must not drive the
+// responder into `1 << shift` / `sequence >> shift` with an out-of-range exponent (undefined behaviour, caught by
+// UBSan). The value is clamped, so the handshake still completes and the session carries data.
+ZTEST(a_hostile_key_policy_shift_is_clamped_and_the_session_works) {
+    Node server;
+    ZCHECK(server.start());
+    std::atomic<int> got{0};
+    server.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) {
+        if (data.size() == 3 && data[0] == 'o') ++got;
+    });
+
+    RawPeer peer(server.port());
+    KeyPolicy policy;
+    policy.shift = 62;  // the initiator's own keys match the responder's clamp (both end at 62)
+    ZCHECK(peer.handshake(policy, 0x7F));  // 0x7F on the wire -> decode_policy would give shift 126 without the clamp
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+
+    // One reliable message, as a single MESSAGE frame, sealed under the agreed keys.
+    frames::Message message;
+    message.flags = frames::flags::kReliable;
+    message.id = 0;
+    message.length = 3;
+    Byte head[32];
+    Byte* payload = frames::write_message(head, message);
+    std::vector<Byte> body(head, payload);
+    const char* text = "ok!";
+    body.insert(body.end(), text, text + 3);
+    peer.send_sealed(PacketKind::Data, frames::flags::kReliable, body);
+
+    ZCHECK(ztest::wait_until([&] { return got.load() == 1; }));
+    ZCHECK_EQ(server.stats().decryption_failures, static_cast<std::uint64_t>(0));
+}
+
+// Before the session has keys, a TCP peer must not be able to make the node reserve a large receive buffer by
+// announcing a huge frame length: such a frame is refused and the connection closed.
+ZTEST(a_pre_handshake_tcp_peer_cannot_force_a_large_allocation) {
+    NodeConfig config;
+    config.bind_address = "127.0.0.1";
+    Node server(config);
+    ZCHECK(server.start());
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ZCHECK(fd >= 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(server.port());
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ZCHECK(::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0);
+
+    // A valid header, kind HandshakeInit, but a length far above kHandshakeMaxBody and never followed by a body.
+    PacketHeader header;
+    header.kind = PacketKind::HandshakeInit;
+    header.length = static_cast<std::uint32_t>(config.max_message_size);  // what the node would have allocated
+    std::array<Byte, kHeaderSize> frame{};
+    encode_header(header, frame.data());
+    ZCHECK(::send(fd, frame.data(), frame.size(), 0) == static_cast<ssize_t>(frame.size()));
+
+    // The node refuses it and closes: recv sees EOF (0) quickly, instead of the connection hanging open while the
+    // node waits for the announced bytes.
+    pollfd pf{fd, POLLIN, 0};
+    const bool readable = ::poll(&pf, 1, 3000) > 0;
+    ZCHECK(readable);
+    char scratch[8];
+    ZCHECK_EQ(::recv(fd, scratch, sizeof(scratch), 0), static_cast<ssize_t>(0));
+    ::close(fd);
+}
+
+namespace {
+
+Endpoint on_loopback(std::uint16_t port) {
+    Endpoint endpoint;
+    endpoint.address = {127, 0, 0, 1};
+    endpoint.port = port;
+    return endpoint;
+}
+
+void put_message(std::vector<Byte>& body, const frames::Message& message, const std::vector<Byte>& payload) {
+    Byte head[32];
+    const Byte* end = frames::write_message(head, message);
+    put(body, head, static_cast<std::size_t>(end - head));
+    put(body, payload.data(), payload.size());
+}
+
+}  // namespace
+
+// connect() to an address that already has an inbound handshake under way must not adopt it when that handshake was
+// answered on other terms: the session would come up without the pre-shared key, or in clear.
+ZTEST(connect_does_not_adopt_an_inbound_handshake_that_lacks_its_key_or_protection) {
+    for (const bool with_key : {true, false}) {
+        NodeConfig config;
+        config.allow_unprotected = true;
+        Node node(config);
+        std::atomic<int> connected{0};
+        node.on_peer_connected([&](PeerHandle) { ++connected; });
+        ZCHECK(node.start());
+
+        RawPeer raw(node.port(), with_key ? supported_suites() : suite_bit(CipherSuite::None));
+        ZCHECK(raw.begin());
+        ConnectOptions options = ConnectOptions{}.udp();
+        if (with_key) options = options.shared_key(std::array<Byte, 32>{1, 2, 3});
+        ZCHECK(node.connect(on_loopback(raw.port()), options));
+        (void)raw.finish();
+        std::this_thread::sleep_for(300ms);
+        ZCHECK_EQ(connected.load(), 0);
+        ZCHECK(node.peers().empty());
+    }
+}
+
+// The same through the simultaneous open: an init that offers less than this end asked for is not answered.
+ZTEST(a_simultaneous_open_cannot_lower_the_protection_asked_for) {
+    NodeConfig config;
+    config.allow_unprotected = true;
+    Node node(config);
+    ZCHECK(node.start());
+    RawPeer raw(node.port());
+    ZCHECK(node.connect(on_loopback(raw.port()), ConnectOptions{}.udp().punch()));
+    Identity identity;
+    for (int i = 0; i < 40; ++i) {  // the smaller ephemeral key keeps the initiator role: one of these wins
+        Handshake other(Handshake::Role::Initiator, identity, suite_bit(CipherSuite::None));
+        raw.send_plain(PacketKind::HandshakeInit, other.init());
+        std::vector<Byte> got;
+        while (raw.receive(got, 10)) {
+            const auto header = decode_header(got);
+            ZCHECK(header && header->kind != PacketKind::HandshakeResponse);
+        }
+    }
+}
+
+// One init from a spoofed address must not be worth a stream of responses sent to that address.
+ZTEST(a_responder_answers_an_init_once_and_does_not_repeat_by_itself) {
+    Node server;
+    ZCHECK(server.start());
+    RawPeer peer(server.port());
+    ZCHECK(peer.begin());
+    std::vector<Byte> extra;
+    ZCHECK(!peer.receive(extra, 1500));
+    ZCHECK(peer.finish());
+}
+
+// Handshake packets are not authenticated and their source can be spoofed: neither a forged finish nor an init sent
+// ahead of the real one may keep an honest peer out.
+ZTEST(spoofed_handshake_packets_do_not_keep_an_honest_peer_out) {
+    Node server;
+    ZCHECK(server.start());
+    {
+        RawPeer peer(server.port());
+        ZCHECK(peer.begin());
+        peer.send_plain(PacketKind::HandshakeFinish, std::vector<Byte>(Handshake::kFinishSize, 7));
+        std::this_thread::sleep_for(100ms);
+        ZCHECK(peer.finish());
+    }
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+    {
+        RawPeer peer(server.port());
+        Identity other;
+        Handshake spoofed(Handshake::Role::Initiator, other);
+        peer.send_plain(PacketKind::HandshakeInit, spoofed.init());
+        std::vector<Byte> answer;
+        ZCHECK(peer.receive(answer));
+        std::this_thread::sleep_for(1200ms);
+        ZCHECK(peer.begin());
+        ZCHECK(peer.finish());
+    }
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 2; }));
+}
+
+// Spoofed inits take a bounded share of the pending handshakes: past it an address must prove that it receives, and an
+// honest peer still gets in. The refusal keeps nothing and is worth less than what caused it.
+ZTEST(a_flood_of_inits_from_silent_addresses_leaves_room_for_an_honest_peer) {
+    for (const Transport transport : {Transport::Udp, Transport::Tcp}) {
+        NodeConfig config;
+        config.max_pending_handshakes = 16;
+        Node server(config);
+        ZCHECK(server.start());
+        std::vector<std::unique_ptr<RawPeer>> flood;
+        int answered = 0;
+        int retried = 0;
+        for (int i = 0; i < 40; ++i) {
+            flood.push_back(std::make_unique<RawPeer>(server.port()));
+            flood.back()->send_init();
+            ZCHECK(flood.back()->receive_answer());
+            flood.back()->retry_cookie() ? ++retried : ++answered;
+        }
+        ZCHECK_EQ(answered, 8);  // half of the places
+        ZCHECK_EQ(retried, 32);
+        ZCHECK_EQ(server.stats().handshake_retries, static_cast<std::uint64_t>(32));
+
+        Node client;
+        std::atomic<bool> connected{false};
+        client.on_peer_connected([&](PeerHandle) { connected = true; });
+        ZCHECK(client.start());
+        ZCHECK(client.connect(on_loopback(server.port()), transport == Transport::Udp ? ConnectOptions{}.udp() : ConnectOptions{}));
+        ZCHECK(ztest::wait_until([&] { return connected.load() && server.peers().size() == 1; }));
+    }
+}
+
+ZTEST(a_handshake_cookie_is_good_for_one_address_and_one_attempt) {
+    NodeConfig config;
+    config.handshake_cookie_threshold = 0;
+    Node server(config);
+    ZCHECK(server.start());
+    RawPeer peer(server.port());
+    peer.send_init();
+    ZCHECK(peer.receive_answer());
+    const auto cookie = peer.retry_cookie();
+    ZCHECK(cookie.has_value());
+    peer.move();  // the same init and cookie from another address
+    peer.send_init(*cookie);
+    ZCHECK(peer.receive_answer());
+    ZCHECK(peer.retry_cookie().has_value());
+    ZCHECK(*peer.retry_cookie() != *cookie);
+
+    RawPeer other(server.port());  // another init with somebody else's cookie
+    other.send_init(*cookie);
+    ZCHECK(other.receive_answer());
+    ZCHECK(other.retry_cookie().has_value());
+    ZCHECK(other.handshake());
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+}
+
+// One machine with a real address cannot hold every place either.
+ZTEST(one_source_holds_a_bounded_number_of_pending_handshakes) {
+    NodeConfig config;
+    config.handshake_cookie_threshold = 0;
+    config.max_pending_handshakes_per_source = 4;
+    Node server(config);
+    ZCHECK(server.start());
+    std::vector<std::unique_ptr<RawPeer>> peers;
+    int answered = 0;
+    for (int i = 0; i < 8; ++i) {
+        peers.push_back(std::make_unique<RawPeer>(server.port()));
+        peers.back()->send_init();
+        ZCHECK(peers.back()->receive_answer());
+        const auto cookie = peers.back()->retry_cookie();
+        ZCHECK(cookie.has_value());
+        peers.back()->send_init(*cookie);
+        if (peers.back()->receive_answer(200)) ++answered;
+    }
+    ZCHECK_EQ(answered, 4);
+}
+
+ZTEST(nodes_connect_and_resume_when_every_address_must_prove_itself) {
+    NodeConfig config;
+    config.handshake_cookie_threshold = 0;
+    config.session_resumption = true;
+    config.pre_shared_key.reset();
+    Node server(config);
+    Node client(config);
+    std::atomic<int> connected{0};
+    client.on_peer_connected([&](PeerHandle) { ++connected; });
+    ZCHECK(server.start());
+    ZCHECK(client.start());
+    for (int round = 1; round <= 3; ++round) {
+        const auto peer = client.connect(on_loopback(server.port()), ConnectOptions{}.udp());
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return connected.load() == round && server.peers().size() == 1; }));
+        std::this_thread::sleep_for(150ms);  // the ticket
+        client.disconnect(peer.value());
+        ZCHECK(ztest::wait_until([&] { return client.peers().empty() && server.peers().empty(); }));
+    }
+    ZCHECK(server.stats().handshake_retries >= 3);
+}
+
+// Anyone who can write the responder's address on a datagram could end a connect(): answers that do not come from
+// somebody who saw the init are ignored.
+ZTEST(forged_answers_do_not_end_a_connection_attempt) {
+    Node client;
+    std::atomic<int> failed{0};
+    std::atomic<int> connected{0};
+    client.on_error([&](const Endpoint&, Error) { ++failed; });
+    client.on_peer_connected([&](PeerHandle) { ++connected; });
+    ZCHECK(client.start());
+    RawPeer raw(client.port());
+    ZCHECK(client.connect(on_loopback(raw.port()), ConnectOptions{}.udp()));
+    std::vector<Byte> init;
+    ZCHECK(raw.receive(init));
+    ZCHECK_EQ(init.size(), kHeaderSize + Handshake::kInitSize);
+
+    raw.send_plain(PacketKind::HandshakeResponse, std::vector<Byte>(Handshake::kResponseSize, 1));
+    raw.send_plain(PacketKind::HandshakeResponse, std::vector<Byte>(3, 1));
+    raw.send_plain(PacketKind::ResumeResponse, std::vector<Byte>(1, 0));
+    raw.send_plain(PacketKind::HandshakeRetry, std::vector<Byte>(Handshake::kRetrySize, 1));
+    std::this_thread::sleep_for(100ms);
+    ZCHECK_EQ(failed.load(), 0);
+
+    Identity identity;
+    Handshake responder(Handshake::Role::Responder, identity);
+    const auto response = responder.respond(BufferView(init).subspan(kHeaderSize));
+    ZCHECK(response);
+    raw.send_plain(PacketKind::HandshakeResponse, response.value());
+    std::vector<Byte> finish;
+    do {
+        ZCHECK(raw.receive(finish));
+    } while (decode_header(finish).value().kind == PacketKind::HandshakeInit);  // repeated meanwhile
+    ZCHECK(responder.finish_responder(BufferView(finish).subspan(kHeaderSize)));
+    ZCHECK(responder.peer_identity() == client.public_key());
+    ZCHECK_EQ(failed.load(), 0);
+}
+
+// Without protection every packet "opens", so a packet from an unknown address proves nothing about whose it is: it
+// must not make the session follow it.
+ZTEST(a_session_without_protection_does_not_follow_a_packet_from_elsewhere) {
+    NodeConfig config;
+    config.allow_unprotected = true;
+    Node server(config);
+    ZCHECK(server.start());
+    RawPeer peer(server.port(), suite_bit(CipherSuite::None));
+    ZCHECK(peer.handshake());
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+
+    peer.move();  // stands for anybody: the packets carry nothing secret
+    peer.send_sealed(PacketKind::Ping, 0, {});
+    std::this_thread::sleep_for(300ms);
+    ZCHECK_EQ(server.stats().path_challenges, static_cast<std::uint64_t>(0));
+    ZCHECK_EQ(server.stats().migrations, static_cast<std::uint64_t>(0));
+}
+
+// One-byte pieces of large messages that never complete: what the node holds for them is bounded, and the session that
+// goes past what any sender may have outstanding ends.
+ZTEST(incomplete_messages_cannot_grow_the_memory_of_a_session) {
+    for (const std::uint8_t extra : {std::uint8_t{0}, frames::flags::kUnordered}) {
+        Node server;
+        ZCHECK(server.start());
+        RawPeer peer(server.port());
+        ZCHECK(peer.handshake());
+        ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+        frames::Message message;
+        message.flags = static_cast<std::uint8_t>(frames::flags::kReliable | frames::flags::kFragment | extra);
+        message.count = static_cast<std::uint16_t>(frames::kMaxPieces);
+        message.length = 1;
+        for (int packet = 0; packet < 100 && !server.peers().empty(); ++packet) {
+            std::vector<Byte> body;
+            for (int i = 0; i < 40; ++i) {
+                message.channel = static_cast<std::uint8_t>(packet);
+                message.id = static_cast<std::uint32_t>(i + 1);
+                put_message(body, message, {1});
+            }
+            peer.send_sealed(PacketKind::Data, 0, body);
+            std::this_thread::sleep_for(2ms);
+        }
+        ZCHECK(ztest::wait_until([&] { return server.peers().empty(); }, 2s));
+    }
+}
+
+// The other side of that limit: all that an honest sender may have outstanding behind one lost message is kept.
+ZTEST(a_full_window_of_messages_behind_a_lost_one_is_delivered) {
+    for (const std::uint8_t extra : {std::uint8_t{0}, frames::flags::kUnordered}) {
+        Node server;
+        std::atomic<std::uint32_t> delivered{0};
+        server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++delivered; });
+        ZCHECK(server.start());
+        RawPeer peer(server.port());
+        ZCHECK(peer.handshake());
+        ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+        frames::Message message;
+        message.flags = static_cast<std::uint8_t>(frames::flags::kReliable | extra);
+        message.length = 1;
+        constexpr std::uint32_t total = 65536;
+        std::uint32_t id = 1;
+        for (int packet = 0; id < total; ++packet) {
+            std::vector<Byte> body;
+            for (int i = 0; i < 100 && id < total; ++i) {
+                message.id = id++;
+                put_message(body, message, {1});
+            }
+            peer.send_sealed(PacketKind::Data, 0, body);
+            if (packet % 4 == 3) std::this_thread::sleep_for(2ms);
+        }
+        std::vector<Byte> first;
+        message.id = 0;
+        put_message(first, message, {1});
+        peer.send_sealed(PacketKind::Data, 0, first);
+        ZCHECK(ztest::wait_until([&] { return delivered.load() == total; }));
+        ZCHECK_EQ(server.peers().size(), static_cast<std::size_t>(1));
+    }
+}
+
+// The three timestamps of a clock reply are the peer's to choose: no value may overflow the estimate.
+ZTEST(hostile_clock_replies_do_not_overflow) {
+    Node server;
+    ZCHECK(server.start());
+    RawPeer peer(server.port());
+    ZCHECK(peer.handshake());
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+    const std::uint64_t values[] = {0, 1, 0x7FFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x4000000000000000ull};
+    for (const std::uint64_t t0 : values) {
+        for (const std::uint64_t t1 : values) {
+            for (const std::uint64_t t2 : values) {
+                std::vector<Byte> body(24);
+                store_le64(body.data(), t0);
+                store_le64(body.data() + 8, t1);
+                store_le64(body.data() + 16, t2);
+                peer.send_sealed(PacketKind::ClockReply, 0, body);
+            }
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    std::this_thread::sleep_for(50ms);
+    const auto clock = server.peer_clock(server.peers().front());
+    ZCHECK(clock);
+    ZCHECK(!clock->synchronized);
+}
+
+// A TCP peer that asks for answers and never reads them: the send queue has a limit for them too.
+ZTEST(a_tcp_peer_that_never_reads_cannot_grow_the_send_queue) {
+    NodeConfig config;
+    config.max_send_queue_bytes = 64 * 1024;
+    Node server(config);
+    ZCHECK(server.start());
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ZCHECK(fd >= 0);
+    const int small = 4096;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(server.port());
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ZCHECK(::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0);
+
+    const auto plain = [&](PacketKind kind, BufferView body) {
+        std::vector<Byte> packet(kHeaderSize + body.size());
+        PacketHeader header;
+        header.kind = kind;
+        header.length = static_cast<std::uint32_t>(body.size());
+        encode_header(header, packet.data());
+        std::copy(body.begin(), body.end(), packet.begin() + kHeaderSize);
+        return ::send(fd, packet.data(), packet.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(packet.size());
+    };
+    Identity identity;
+    Handshake handshake(Handshake::Role::Initiator, identity);
+    ZCHECK(plain(PacketKind::HandshakeInit, handshake.init()));
+    std::array<Byte, kHeaderSize + Handshake::kResponseSize> response{};
+    ZCHECK(::recv(fd, response.data(), response.size(), MSG_WAITALL) == static_cast<ssize_t>(response.size()));
+    const auto finish = handshake.finish_initiator(BufferView(response.data() + kHeaderSize, Handshake::kResponseSize));
+    ZCHECK(finish);
+    ZCHECK(plain(PacketKind::HandshakeFinish, finish.value()));
+    ZCHECK(ztest::wait_until([&] { return server.peers().size() == 1; }));
+
+    SendKeys keys;
+    keys.init(handshake.keys().send, handshake.suite(), {});
+    constexpr std::size_t frame = kHeaderSize + 8 + kTagSize;
+    bool open = true;
+    for (int batch = 0; batch < 4000 && open; ++batch) {
+        std::vector<Byte> out(frame * 100);
+        for (std::size_t i = 0; i < 100; ++i) {
+            Byte* at = out.data() + i * frame;
+            const Byte body[8] = {};
+            PacketHeader header;
+            header.kind = PacketKind::ClockRequest;
+            header.length = 8 + kTagSize;
+            header.sequence = keys.next_sequence(sequence_units(header.length));
+            encode_header(header, at);
+            keys.seal(header.sequence, BufferView(at, kHeaderSize), body, 8, at + kHeaderSize, at + kHeaderSize + 8);
+        }
+        std::size_t done = 0;
+        while (open && done < out.size()) {
+            const ssize_t n = ::send(fd, out.data() + done, out.size() - done, MSG_NOSIGNAL);
+            if (n <= 0) open = false;
+            else done += static_cast<std::size_t>(n);
+        }
+    }
+    ZCHECK(ztest::wait_until([&] { return server.peers().empty(); }, 3s));
+    ::close(fd);
+}
 #endif
+
+// A simultaneous UDP open (both ends connect with hole punching at once) must keep a per-connection pre-shared key
+// when one end flips to the responder role, or the handshake fails against a peer that still offers the key.
+ZTEST(simultaneous_open_keeps_a_per_connection_pre_shared_key) {
+    std::array<Byte, 32> psk{};
+    for (std::size_t i = 0; i < psk.size(); ++i) psk[i] = static_cast<Byte>(i + 1);
+
+    NodeConfig config;
+    config.bind_address = "127.0.0.1";
+    Node a(config);
+    Node b(config);
+    std::atomic<int> up_a{0};
+    std::atomic<int> up_b{0};
+    std::atomic<int> got{0};
+    a.on_peer_connected([&](PeerHandle) { ++up_a; });
+    b.on_peer_connected([&](PeerHandle) { ++up_b; });
+    b.on_message([&](PeerHandle, std::span<const Byte> data, MessageInfo) { if (data.size() == 2) ++got; });
+    ZCHECK(a.start());
+    ZCHECK(b.start());
+
+    Endpoint ea;
+    ea.address = {127, 0, 0, 1};
+    ea.port = a.port();
+    Endpoint eb;
+    eb.address = {127, 0, 0, 1};
+    eb.port = b.port();
+
+    const auto ha = a.connect(eb, ConnectOptions{}.udp().punch().shared_key(psk));
+    const auto hb = b.connect(ea, ConnectOptions{}.udp().punch().shared_key(psk));
+    ZCHECK(ha);
+    ZCHECK(hb);
+
+    ZCHECK(ztest::wait_until([&] { return up_a.load() >= 1 && up_b.load() >= 1; }));
+    const std::array<Byte, 2> message{1, 2};
+    ZCHECK(a.send_to(ha.value(), message, SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return got.load() == 1; }));
+}
 
 // --- Backpressure -----------------------------------------------------------------------------------------------------
 

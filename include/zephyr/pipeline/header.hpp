@@ -9,7 +9,7 @@
 namespace zephyr {
 
 inline constexpr std::uint16_t kMagic = 0x5A50;
-inline constexpr std::uint8_t kProtocolVersion = 8;
+inline constexpr std::uint8_t kProtocolVersion = 9;
 inline constexpr std::size_t kHeaderSize = 18;
 
 enum class PacketKind : std::uint8_t {
@@ -35,8 +35,9 @@ enum class PacketKind : std::uint8_t {
                      // packet sent under the old keys
     RekeyCommitAck,  // UDP only: the same for the other direction, and the commit is acknowledged
     ResumeInit,      // clear: Resumption::kInitSize bytes, in place of HandshakeInit when the initiator holds a ticket
-    ResumeResponse,  // clear: Resumption::kResponseSize bytes, or one zero byte: the ticket is refused
+    ResumeResponse,  // clear: Resumption::kResponseSize bytes, or only the echo of the init: the ticket is refused
     Ticket,          // sealed, responder to initiator: a session ticket, only when the handshake offer asked for one
+    HandshakeRetry,  // clear, UDP only: Handshake::kRetrySize bytes; the init must come again with this address cookie
 };
 
 // Header flags. On TCP a Data frame is one message and only kCompressed is used. On UDP a Data or Ack packet is a list

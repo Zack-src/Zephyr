@@ -89,6 +89,8 @@ inline constexpr std::size_t kMinCompressSize = 128;
 inline constexpr std::size_t kFrameOverhead = 64;
 inline constexpr std::size_t kMaxGather = 16;
 inline constexpr std::size_t kHandshakeMaxBody = 256;
+// Handshake cookies are good for the period they were made in and the next one.
+inline constexpr auto kCookiePeriod = std::chrono::seconds(10);
 inline constexpr std::size_t kUdpReadBudget = 256;
 inline constexpr std::size_t kPipelineChunk = 8;
 inline constexpr std::size_t kDatagramPoolCache = 8192 + kReliableWindow + 1024;
@@ -412,6 +414,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
     } mtu_search;
     std::optional<Endpoint> send_override;
     bool punch = false;
+    bool wanted = false;  // asked for by connect(), whichever end turned out to initiate: its options apply
     std::uint32_t group = 0;  // connect_candidates: attempts of one group end when one of them completes
     bool quiet = false;       // closed without events (a candidate that lost)
     std::atomic<Phase> phase{Phase::Handshaking};
@@ -438,6 +441,8 @@ struct Peer : std::enable_shared_from_this<Peer> {
     std::optional<Clock::duration> handshake_rtt;
 
     std::optional<Handshake> handshake;
+    Handshake::Cookie cookie{};    // initiator: the address cookie the responder asked for
+    bool address_proven = false;  // responder: the source is known to receive at its address (TCP, or a valid cookie)
     std::vector<Byte> handshake_packet;
     // Session resumption: the exchange under way (or just finished, for a repeated message), whether a ticket is owed
     // to the peer, and the secret a ticket of this session stands for.
@@ -570,6 +575,7 @@ std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> key_exchanges{0};
     std::atomic<std::uint64_t> key_exchange_failures{0};
     std::atomic<std::uint64_t> nat_keepalives{0};
+    std::atomic<std::uint64_t> handshake_retries{0};
     std::atomic<std::uint64_t> sessions_resumed{0};
     std::atomic<std::uint64_t> migrations{0};
     std::atomic<std::uint64_t> mtu_probes{0};
@@ -678,6 +684,7 @@ public:
     Result<Endpoint> discover_public_endpoint(const Endpoint& server, std::chrono::milliseconds timeout);
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room, const RendezvousOptions& options);
     Result<PeerHandle> connect_candidates(std::span<const Endpoint> candidates, const ConnectOptions& options);
+    PeerHandle start_udp(const Endpoint& endpoint, const ConnectOptions& options, std::uint32_t group);
     Result<PeerHandle> start_tcp(const Endpoint& endpoint, const ConnectOptions& options, std::uint32_t group);
     bool ipv6_enabled() const noexcept { return config_.enable_ipv6; }
     bool node_loopback_v6() const noexcept { return node_loopback_v6_; }
@@ -823,6 +830,11 @@ private:
         return it == peers_.end() ? nullptr : it->second;
     }
     std::size_t pending_handshakes() const;
+    // Admission of a new inbound handshake (mutex_ held).
+    bool handshakes_crowded(std::size_t pending) const noexcept;
+    bool source_has_room(const Endpoint& from) const;
+    Handshake::Cookie handshake_cookie(const Endpoint& from, const Byte* ephemeral, std::uint64_t period) const;
+    bool admit_init(const PacketHeader& header, const Byte* body, const Endpoint& from, bool& proven);
     void close_peer(Peer& peer, Error reason);
     void reap();
     void announce(Peer& peer);
@@ -840,6 +852,10 @@ private:
     void account(OutBatch& batch);
 
     void start_handshake(Peer& peer);
+    void start_responder(Peer& peer);
+    std::uint8_t responder_suites(const Peer& peer) const noexcept;
+    const std::array<Byte, 32>* key_of(const Peer& peer) const noexcept { return peer.psk ? &*peer.psk : node_psk(); }
+    bool matches_options(const Peer& peer, const ConnectOptions& options) const noexcept;
     // Session resumption (NodeConfig::session_resumption), all under mutex_.
     bool start_resumption(Peer& peer);
     void on_resume_init(Peer& peer, BufferView body);
@@ -854,6 +870,7 @@ private:
     };
     std::map<std::pair<Endpoint, Transport>, HeldTicket> held_tickets_;
     TicketKeeper ticket_keeper_;
+    std::array<Byte, 32> cookie_secret_{};  // of the handshake cookies, drawn by the constructor
     // Fresh key exchange inside a session (see Rekey). The initiator starts it; the responder asks.
     bool start_fresh_keys(Peer& peer);
     void retire_old_keys(Peer& peer);

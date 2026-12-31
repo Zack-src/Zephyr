@@ -8,7 +8,6 @@ namespace wire = relay_wire;
 
 namespace {
 
-constexpr std::size_t kMaxRoutes = 256;
 constexpr auto kRefresh = std::chrono::seconds(10);
 constexpr auto kRetry = std::chrono::milliseconds(200);
 
@@ -89,7 +88,7 @@ bool RelayClient::is_route(const Endpoint& endpoint) const {
 }
 
 Result<RelayClient::Route*> RelayClient::make_route(const PublicKey& peer) {
-    if (routes_.size() >= kMaxRoutes) return Error::WouldBlock;
+    if (routes_.size() >= max_routes_) return Error::WouldBlock;
     auto opened = net::open_udp(node_.v6);  // the routes talk to the node on loopback, in its family
     if (!opened) return opened.error();
     auto route = std::make_unique<Route>();
@@ -105,9 +104,17 @@ Result<RelayClient::Route*> RelayClient::make_route(const PublicKey& peer) {
     return routes_.back().get();
 }
 
+// Anybody registered at the relay can make a listening node open a route. Once they are all taken, those whose session
+// must be over by now make room; otherwise the node could never be reached by a new peer again.
+void RelayClient::drop_silent_routes() {
+    if (routes_.size() < max_routes_) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(routes_, [&](const auto& route) { return now - route->used > route_silence_; });
+}
+
 void RelayClient::send_register() {
     last_register_ = std::chrono::steady_clock::now();
-    const auto packet = wire::encode_register(identity_, cookie_);
+    const auto packet = wire::encode_register(identity_, cookie_, relay_);
     (void)net::send_to(socket_, packet.data(), packet.size(), relay_);
 }
 
@@ -154,6 +161,7 @@ void RelayClient::handle_relay(const Byte* data, std::size_t size) {
                 if (!made) return;
                 route = made.value();
             }
+            route->used = std::chrono::steady_clock::now();
             (void)net::send_to(route->socket, data + wire::kDataHeader, size - wire::kDataHeader, node_);
             ++in_;
             return;
@@ -172,6 +180,7 @@ void RelayClient::run() {
         fds.push_back(net::make_poll(socket_, POLLIN));
         {
             std::lock_guard lock(mutex_);
+            drop_silent_routes();  // here, where no pointer to a route is held
             for (const auto& route : routes_) {
                 fds.push_back(net::make_poll(route->socket, POLLIN));
                 polled.push_back(route.get());
@@ -202,6 +211,7 @@ void RelayClient::run() {
                 {
                     std::lock_guard lock(mutex_);
                     registered = registered_;
+                    route->used = std::chrono::steady_clock::now();
                 }
                 if (!registered) continue;
                 const auto packet = wire::encode_data(route->peer, buffer.data(), got.bytes);
