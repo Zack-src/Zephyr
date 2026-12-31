@@ -700,6 +700,7 @@ public:
     std::uint16_t port() const noexcept { return port_; }
     const PublicKey& public_key() const noexcept { return identity_.public_key(); }
     const Identity& identity() const noexcept { return identity_; }
+    Signature sign(BufferView statement) const { return identity_.sign(statement); }
     void set_indirect(const Endpoint& endpoint, bool indirect);
     std::vector<PeerHandle> peers() const;
     Result<Endpoint> remote_endpoint(PeerHandle handle) const;

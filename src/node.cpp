@@ -88,6 +88,22 @@ Result<RendezvousResult> Node::rendezvous(const Endpoint& server, std::string_vi
     return impl_->rendezvous(server, room, options);
 }
 
+namespace {
+
+std::vector<Byte> labelled(std::span<const std::uint8_t> statement) {
+    static constexpr char kLabel[] = "zephyr9s";  // the handshake signs "zephyr9r" and "zephyr9i"
+    std::vector<Byte> out(sizeof(kLabel) - 1 + statement.size());
+    std::memcpy(out.data(), kLabel, sizeof(kLabel) - 1);
+    if (!statement.empty()) std::memcpy(out.data() + sizeof(kLabel) - 1, statement.data(), statement.size());
+    return out;
+}
+
+}  // namespace
+
+Signature Node::sign(std::span<const std::uint8_t> statement) const { return impl_->sign(labelled(statement)); }
+bool verify_statement(const PublicKey& key, std::span<const std::uint8_t> statement, const Signature& signature) {
+    return verify_signature(key, labelled(statement), signature);
+}
 void Node::set_indirect(const Endpoint& endpoint, bool indirect) { impl_->set_indirect(endpoint, indirect); }
 
 std::uint16_t Node::port() const noexcept { return impl_->port(); }

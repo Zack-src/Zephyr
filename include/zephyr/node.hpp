@@ -385,6 +385,8 @@ struct RendezvousResult {
     std::optional<bool> symmetric_nat;
 };
 
+bool verify_statement(const PublicKey& key, std::span<const std::uint8_t> statement, const Signature& signature);
+
 class Node {
 public:
     using PeerCallback = std::function<void(PeerHandle)>;
@@ -471,6 +473,9 @@ public:
     Result<RendezvousResult> rendezvous(const Endpoint& server, std::string_view room,
                                         const RendezvousOptions& options = {});
 
+    // Signs a statement of the application with the node's identity. What is signed starts with a label of its own, so a
+    // statement can never pass for a handshake or a registration. Check it with verify_statement.
+    Signature sign(std::span<const std::uint8_t> statement) const;
     // Declares that the sessions with this address go through another peer (PeerRelay does it for its own endpoints):
     // they do not count in NodeConfig::max_peers.
     void set_indirect(const Endpoint& endpoint, bool indirect = true);
