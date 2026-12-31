@@ -166,6 +166,25 @@ struct PeerRelay::Impl {
         counters.*field += amount;
     }
 
+    // The application's two questions. One that throws answers "no": it must not end a thread of this library.
+    bool allows(const PublicKey& source, const PublicKey& destination) const {
+        if (!config.may_forward) return true;
+        try {
+            return config.may_forward(source, destination);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::optional<PeerHandle> hop_to(const PublicKey& destination) const {
+        if (!config.next_hop) return std::nullopt;
+        try {
+            return config.next_hop(destination);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
     bool handle(PeerHandle from, std::span<const Byte> data) {
         if (data.size() < 2 || data[0] != kMagic) return false;
         if (data[1] == kRoute) {
@@ -183,7 +202,7 @@ struct PeerRelay::Impl {
         if (data[1] == kForward) {
             forward(from, key, payload, size);
         } else if (data[1] == kDeliver) {
-            if (config.next_hop && config.may_forward && !config.may_forward(key, node.public_key())) {
+            if (config.next_hop && !allows(key, node.public_key())) {
                 count(&PeerRelayStats::refused);
             } else {
                 deliver(from, from, key, payload, size);
@@ -217,14 +236,14 @@ struct PeerRelay::Impl {
         std::memcpy(source.data(), data.data() + 3, source.size());
         std::memcpy(destination.data(), data.data() + 35, destination.size());
         if (source == node.public_key() || source == destination ||
-            (config.may_forward && !config.may_forward(source, destination))) {
+            !allows(source, destination)) {
             return count(&PeerRelayStats::refused);
         }
         const Byte* payload = data.data() + kRouteHeader;
         const std::size_t size = data.size() - kRouteHeader;
         if (destination == node.public_key()) return deliver(PeerHandle{}, from, source, payload, size);
         if (!config.allow_forwarding || data[2] <= 1 || !within_rate(from)) return count(&PeerRelayStats::refused);
-        const auto next = config.next_hop(destination);
+        const auto next = hop_to(destination);
         if (!next || *next == from) return count(&PeerRelayStats::refused);
         const auto out = route_frame(static_cast<Byte>(data[2] - 1), source, destination, payload, size);
         if (node.send_to(*next, out, SendFlags::None, config.channel)) {
@@ -239,7 +258,7 @@ struct PeerRelay::Impl {
     void forward(PeerHandle from, const PublicKey& destination, const Byte* payload, std::size_t size) {
         const auto source = node.peer_identity(from);
         if (!config.allow_forwarding || !source || size == 0 || destination == source.value() ||
-            (config.may_forward && !config.may_forward(source.value(), destination))) {
+            !allows(source.value(), destination)) {
             return count(&PeerRelayStats::refused);
         }
         const auto target = peer_with(destination);
@@ -323,7 +342,7 @@ struct PeerRelay::Impl {
                         route->used = std::chrono::steady_clock::now();
                     }
                     if (!route->via.valid()) {
-                        const auto next = config.next_hop ? config.next_hop(route->peer) : std::nullopt;
+                        const auto next = hop_to(route->peer);
                         if (!next) continue;
                         const auto out = route_frame(config.max_hops, node.public_key(), route->peer, buffer.data(), got.bytes);
                         if (node.send_to(*next, out, SendFlags::None, config.channel)) count(&PeerRelayStats::sent_through);

@@ -584,6 +584,7 @@ std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> congestion_events{0};
     std::atomic<std::uint64_t> send_refused{0};
     std::atomic<std::uint64_t> messages_dropped{0};
+    std::atomic<std::uint64_t> callback_errors{0};
 
     NodeStats load() const noexcept;
 };
@@ -821,6 +822,7 @@ private:
     } rx_inflated_;
     void dispatch_events();
     void invoke(Event& event, const Callbacks& callbacks);
+    static void run_callback(Event& event, const Callbacks& callbacks);
 
     Peer& create_peer(Transport transport, const Endpoint& remote, bool initiator);
     Peer* find_peer(PeerId id) const;
@@ -849,7 +851,7 @@ private:
     void reap();
     void announce(Peer& peer);
     void establish(Peer& peer);
-    bool is_trusted(const Peer& peer, const PublicKey& key) const;
+    bool is_trusted(const Peer& peer, const PublicKey& key);
     void housekeeping(Clock::time_point now);
     void seed_rtt(Peer& peer, Clock::duration sample);
     void request_clock(Peer& peer);

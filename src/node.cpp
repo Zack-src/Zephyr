@@ -181,6 +181,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.congestion_events = get(congestion_events);
     out.send_refused = get(send_refused);
     out.messages_dropped = get(messages_dropped);
+    out.callback_errors = get(callback_errors);
     return out;
 }
 
@@ -512,6 +513,14 @@ void NodeImpl::emit_message(const Peer& peer, Event&& event) {
 
 void NodeImpl::invoke(Event& event, const Callbacks& callbacks) {
     if (orphaned_) return;
+    try {
+        run_callback(event, callbacks);
+    } catch (...) {
+        bump(stats_.callback_errors);
+    }
+}
+
+void NodeImpl::run_callback(Event& event, const Callbacks& callbacks) {
     switch (event.kind) {
         case Event::Kind::Connected:
             if (callbacks.connected) callbacks.connected(event.peer);
@@ -1032,12 +1041,19 @@ void NodeImpl::establish(Peer& peer) {
     }
 }
 
-bool NodeImpl::is_trusted(const Peer& peer, const PublicKey& key) const {
+bool NodeImpl::is_trusted(const Peer& peer, const PublicKey& key) {
     if (peer.expected_key) return *peer.expected_key == key;
     if (std::find(config_.trusted_peers.begin(), config_.trusted_peers.end(), key) != config_.trusted_peers.end()) {
         return true;
     }
-    if (on_authenticate_) return on_authenticate_(key, peer.remote);
+    if (on_authenticate_) {
+        try {
+            return on_authenticate_(key, peer.remote);
+        } catch (...) {
+            bump(stats_.callback_errors);
+            return false;
+        }
+    }
     return config_.security_level == SecurityLevel::Standard;
 }
 

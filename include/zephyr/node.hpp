@@ -266,6 +266,9 @@ struct NodeStats {
     // refusals also reaches on_error as Error::WouldBlock (at most one report per 250 ms), see Node::on_error.
     std::uint64_t send_refused = 0;
     std::uint64_t messages_dropped = 0;  // unreliable messages that found the Manual inbox full (max_pending_events)
+    // Callbacks that threw. The exception is swallowed (it would have ended the program on the network thread); an
+    // on_authenticate that throws refuses the peer.
+    std::uint64_t callback_errors = 0;
 };
 
 // What a peer's reliable UDP path looks like right now (roadmap F3). Meant for adapting quality (frame rate, bitrate)

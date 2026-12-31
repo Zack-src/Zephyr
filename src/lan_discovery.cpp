@@ -147,7 +147,12 @@ struct LanDiscovery::Impl {
             }
             notify = callback;
         }
-        if (is_new && notify) notify(found);
+        if (is_new && notify) {
+            try {
+                notify(found);
+            } catch (...) {  // the application's: it must not end this thread
+            }
+        }
     }
 
     void run() {

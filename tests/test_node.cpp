@@ -701,3 +701,39 @@ ZTEST(a_lingering_disconnect_delivers_what_was_sent_before_it) {
         ZCHECK(ztest::wait_until([&] { return closed.load(); }));
     }
 }
+
+ZTEST(a_callback_that_throws_does_not_end_the_program) {
+    Node server, client;
+    std::atomic<int> received{0};
+    server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) {
+        if (++received == 1) throw std::runtime_error("first message");
+    });
+    std::atomic<bool> connected{false};
+    client.on_peer_connected([&](PeerHandle) {
+        connected = true;
+        throw 42;
+    });
+    ZCHECK(server.start() && client.start());
+    Endpoint to;
+    to.address = {127, 0, 0, 1};
+    to.port = server.port();
+    const auto peer = client.connect(to);
+    ZCHECK(peer);
+    ZCHECK(ztest::wait_until([&] { return connected.load(); }));
+    const std::vector<Byte> message(8, Byte{1});
+    ZCHECK(client.send_to(peer.value(), message, SendFlags::Reliable));
+    ZCHECK(client.send_to(peer.value(), message, SendFlags::Reliable));
+    ZCHECK(ztest::wait_until([&] { return received.load() == 2; }));
+    ZCHECK_EQ(server.stats().callback_errors, static_cast<std::uint64_t>(1));
+    ZCHECK_EQ(client.stats().callback_errors, static_cast<std::uint64_t>(1));
+
+    // A policy callback that throws refuses the peer.
+    Node strict;
+    std::atomic<int> refused{0};
+    strict.on_authenticate([](const PublicKey&, const Endpoint&) -> bool { throw std::runtime_error("policy"); });
+    strict.on_error([&](const Endpoint&, Error e) { refused += e == Error::UntrustedPeer ? 1 : 0; });
+    ZCHECK(strict.start());
+    to.port = server.port();
+    ZCHECK(strict.connect(to));
+    ZCHECK(ztest::wait_until([&] { return refused.load() == 1; }));
+}
