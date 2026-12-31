@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 
 #include "zephyr/node.hpp"
 
@@ -19,7 +20,14 @@ public:
     static constexpr std::size_t kWindow = 8;
     static constexpr std::int64_t kMaxRtt = 10'000'000;  // samples slower than 10 s say nothing
 
+    // t0, t1 and t2 come from the peer. Beyond this (142 years) they are lies, and the arithmetic here, or a caller's
+    // conversion of the offset to nanoseconds, would overflow.
+    static constexpr std::int64_t kMaxTime = std::int64_t{1} << 52;
+
     bool add(std::int64_t t0, std::int64_t t1, std::int64_t t2, std::int64_t t3) noexcept {
+        for (const std::int64_t t : {t0, t1, t2}) {
+            if (t < -kMaxTime || t > kMaxTime) return false;
+        }
         const std::int64_t rtt = (t3 - t0) - (t2 - t1);
         if (rtt < 0 || rtt > kMaxRtt || t2 < t1) return false;
         samples_[next_ % kWindow] = Sample{((t1 - t0) + (t2 - t3)) / 2, rtt};
