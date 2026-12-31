@@ -12,6 +12,12 @@ Every function that reads bytes from the network is a target in `fuzz/targets.hp
 | `stun` | `StunServer::handle` |
 | `invitation` | `Invitation::decode`, `check`, `from_hex`, and the round trip |
 | `endpoint_text` | `Endpoint::parse` on numeric text (a name would be looked up on the network) |
+| `codecs` | delta and snapshot decoding, `BitReader`, quaternions, decompression |
+| `helpers` | `Rpc`, `RouteMonitor` and `Introductions`: sequences of messages from a peer |
+| `transfer` | `FileTransfer`: sequences of messages from a peer that offers files; a file already there must not change and nothing may appear outside the directory |
+| `mesh` | libFuzzer only: a live `Mesh` and a peer that sends it raw messages and properly signed statements of invented members; it must never count more members than its limit |
+| `unauthenticated` | libFuzzer only, POSIX only: unsealed handshake, resumption and probe datagrams to a live node, from changing addresses |
+| `tcp_session` | libFuzzer only, POSIX only: the sealed kinds, compressed messages and raw garbage on a real TCP session |
 | `session_frames` | libFuzzer only, POSIX only: a live node and a raw peer with a real session; the input is sealed with the session keys, so the node sees it after decryption (kind and flags from byte 0, frames from the rest) |
 
 A target must not crash, hang, leak or read out of bounds, whatever it is given. It also checks what it can: a parsed
@@ -49,9 +55,13 @@ mkdir -p corpus/frames && build/fuzz/fuzz/zephyr_fuzz_frames_body corpus/frames 
 ```
 
 One program per target (`zephyr_fuzz_header`, `_frames_body`, `_handshake`, `_rendezvous`, `_relay`, `_stun`, `_invitation`,
-`_endpoint_text`, `_session_frames` on POSIX). A crash leaves a `crash-...` file: copy it into the corpus of the unit test as a regression.
-*Not tried here:* no clang on the machines used so far; the CI workflow builds them (`.github/workflows/ci.yml`) and
-runs each for a minute.
+`_endpoint_text`, `_codecs`, `_helpers`, `_transfer`, `_mesh`; on POSIX `_session_frames`, `_unauthenticated`, `_tcp_session`). A crash leaves a `crash-...` file: copy it into the corpus of the unit test as a regression.
+The CI workflow (`.github/workflows/ci.yml`) builds them and runs each for a minute. The flags matter: without
+`fuzzer-no-link` the library itself is not instrumented and the coverage of the live-node targets stays near zero.
+
+Done once on Linux (clang 19, ASan and UBSan, seeded with the corpora of the unit test): 2 to 15 minutes per target, 350
+million executions in all, no report. After protocol 9, the seven targets it touched again: 1 to 10 minutes each, 66 million
+executions, no report. `mesh`: one minute, 75 thousand executions (every one goes through a live session), no report.
 
 ## What this does not reach
 

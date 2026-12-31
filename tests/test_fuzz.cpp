@@ -260,6 +260,49 @@ std::vector<Input> endpoint_corpus() {
     return out;
 }
 
+// Messages of the helpers of zephyr/extras, each behind its length (fuzz::each_message).
+Input message_list(const std::vector<Input>& messages) {
+    Input out;
+    for (const Input& m : messages) {
+        out.push_back(static_cast<std::uint8_t>(m.size()));
+        out.insert(out.end(), m.begin(), m.end());
+    }
+    return out;
+}
+
+std::vector<Input> transfer_corpus() {
+    const auto offer = [](std::uint8_t id, std::uint8_t size, const std::string& name) {
+        Input m{0xF7, 0, id, 0, 0, 0, size, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0};
+        m.insert(m.end(), name.begin(), name.end());
+        return m;
+    };
+    const Input chunk{0xF7, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x', 'y'};
+    Input finish{0xF7, 5, 1, 0, 0, 0};
+    const std::uint64_t hash = extras::FileTransfer::hash_bytes(BufferView(chunk.data() + 14, 2));
+    for (int i = 0; i < 8; ++i) finish.push_back(static_cast<std::uint8_t>(hash >> (8 * i)));
+    return {message_list({offer(1, 2, "b"), chunk, finish}), message_list({offer(1, 2, "a"), chunk, finish}),
+            message_list({offer(1, 2, "../a"), offer(2, 9, "a.zephyr-part"), {0xF7, 7, 2, 0, 0, 0}})};
+}
+
+std::vector<Input> helpers_corpus() {
+    Input report{0xE8, 1};
+    report.resize(2 + 36, 3);
+    Input introduction{0xE9};
+    introduction.resize(52, 1);
+    return {message_list({{0xD7, 0, 1, 0, 0, 0, 1, 0, 'h', 'i'}, {0xD7, 1, 1, 0, 0, 0, 5}, {0xD7, 2, 1, 0, 0, 0, 0}}),
+            message_list({report, introduction})};
+}
+
+std::vector<Input> codecs_corpus() {
+    const Input base(60, 4);
+    Input next = base;
+    next[30] = 9;
+    Input out = base;
+    const auto delta = extras::delta_encode(base, next);
+    out.insert(out.end(), delta.begin(), delta.end());
+    return {out, message_list({{0, 1, 0, 0, 0, 'a', 'b', 'c'}, {1, 2, 0, 0, 0, 1, 0, 0, 0, 3, 3, 0}})};
+}
+
 std::vector<Input> corpus_of(const std::string& name) {
     if (name == "header") return header_corpus();
     if (name == "frames") return frames_corpus();
@@ -268,6 +311,9 @@ std::vector<Input> corpus_of(const std::string& name) {
     if (name == "relay") return relay_corpus();
     if (name == "stun") return stun_corpus();
     if (name == "invitation") return invitation_corpus();
+    if (name == "transfer") return transfer_corpus();
+    if (name == "helpers") return helpers_corpus();
+    if (name == "codecs") return codecs_corpus();
     return endpoint_corpus();
 }
 
