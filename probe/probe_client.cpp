@@ -869,6 +869,8 @@ public:
             std::lock_guard lock(state_.mutex);
             connected = state_.connected && !state_.disconnected;
             failure = state_.error;
+            // With several candidate addresses the session that worked may not be the handle connect returned.
+            if (connected) peer_ = state_.peer;
         }
         if (!connected) {
             std::string detail(zephyr::to_string(failure));
