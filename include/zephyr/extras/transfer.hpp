@@ -20,9 +20,9 @@
 // destination, in "<destination>.zephyr-part", which takes the destination's name only once it is complete and verified:
 // a peer can neither truncate nor damage a file that is already there. An offer for a destination that exists is refused,
 // unless Config::overwrite lets a verified copy replace it. Resume: if the partial file of an earlier attempt is there
-// and not longer than the offer, the receiver asks for the data from that offset on. End to end: the sender sends a
-// 64-bit FNV-1a hash of the whole file, and the receiver reads its file back and compares it, so a resume over a stale or
-// damaged partial file ends with Error::ProtocolViolation (and removes it: the next attempt starts over) instead of a
+// and not longer than the offer, the receiver asks for the data from that offset on. End to end: both ends compute a
+// 64-bit FNV-1a hash of the whole content as it goes by, the sender sends its own at the end and the receiver compares,
+// so a resume over a stale or damaged partial file ends with Error::ProtocolViolation (and removes it: the next attempt starts over) instead of a
 // silent bad copy. (FNV is a checksum, not authentication: the session already authenticates every message.)
 //
 // The offered name comes from the peer: the on_offer handler decides where the file goes and must not trust it (take
@@ -37,6 +37,8 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -48,6 +50,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -88,7 +91,15 @@ public:
     }
     FileTransfer(const FileTransfer&) = delete;
     FileTransfer& operator=(const FileTransfer&) = delete;
-    ~FileTransfer() { fail_all(Error::Closed); }
+    ~FileTransfer() {
+        {
+            std::lock_guard lock(jobs_mutex_);
+            stopping_ = true;
+        }
+        jobs_ready_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        fail_all(Error::Closed);
+    }
 
     void on_offer(OfferHandler handler) {
         std::lock_guard lock(mutex_);
@@ -108,8 +119,8 @@ public:
         std::error_code ec;
         const auto size = std::filesystem::file_size(file, ec);
         if (ec) return Error::InvalidArgument;
-        const auto hash = hash_file(file);
-        if (!hash) return Error::InvalidArgument;
+        const auto written = std::filesystem::last_write_time(file, ec);
+        if (ec) return Error::InvalidArgument;
         auto in = std::make_shared<std::ifstream>(file, std::ios::binary);
         if (!*in) return Error::InvalidArgument;
         Source source = [in](std::uint64_t offset, Byte* out, std::size_t n) {
@@ -118,7 +129,14 @@ public:
             in->read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n));
             return static_cast<std::size_t>(in->gcount()) == n;
         };
-        return start(peer, file.filename().string(), size, *hash, std::move(source), std::move(done));
+        // The hash is made from what is read while sending: a file rewritten meanwhile would be received torn and pass.
+        auto unchanged = [file, size, written] {
+            std::error_code error;
+            return std::filesystem::file_size(file, error) == size && !error &&
+                   std::filesystem::last_write_time(file, error) == written && !error;
+        };
+        return start(peer, file.filename().string(), size, std::nullopt, std::move(source), std::move(done),
+                     std::move(unchanged));
     }
 
     // Offers bytes that are in memory (the buffer is copied). The receiver stores them under `name` like a file.
@@ -129,12 +147,14 @@ public:
             if (n > 0) std::memcpy(out, copy->data() + offset, n);
             return true;
         };
-        return start(peer, name, copy->size(), hash_bytes(*copy), std::move(source), std::move(done));
+        return start(peer, name, copy->size(), std::nullopt, std::move(source), std::move(done));
     }
 
     // Offers a stream that is not a file: generated data, a pipe, a database cursor. The size and the checksum
     // (hash_bytes over the whole content, or the same FNV-1a computed as the data is produced) must be known up front:
     // the receiver verifies the copy against it. `source` is called from the thread that handles the peer's messages.
+    // (For send() and send_buffer() nothing is read up front. A resumed transfer first reads what the receiver already
+    // has, on a thread of this object, which then runs `source` and the progress callback.)
     Result<std::uint32_t> send_stream(PeerHandle peer, const std::string& name, std::uint64_t size, std::uint64_t hash,
                                       Source source, Completion done = {}) {
         if (!source) return Error::InvalidArgument;
@@ -195,8 +215,12 @@ public:
         {
             std::lock_guard lock(mutex_);
             if (config_.max_bytes_per_second == 0) {
-                for (auto& [id, out] : outgoing_) {
-                    if (out.accepted) pump(id, out, messages, events);
+                std::vector<std::uint32_t> ids;  // a source that fails removes its transfer from the map
+                for (const auto& [id, out] : outgoing_) {
+                    if (out.accepted) ids.push_back(id);
+                }
+                for (const std::uint32_t id : ids) {
+                    if (const auto it = outgoing_.find(id); it != outgoing_.end()) pump(id, it->second, messages, events);
                 }
             } else {
                 // Rounds of one chunk per transfer, so the budget is shared instead of going to the first in the map.
@@ -282,6 +306,7 @@ public:
 
 private:
     static constexpr Byte kMagic = 0xF7;
+    static constexpr std::uint64_t kHashSeed = 0xcbf29ce484222325ull;
     static constexpr const char* kPartSuffix = ".zephyr-part";
     enum : Byte { kOffer, kAccept, kReject, kChunk, kAck, kFinish, kResult, kCancel };
 
@@ -293,7 +318,10 @@ private:
         PeerHandle peer;
         Source read;
         std::uint64_t size = 0;
-        std::uint64_t hash = 0;
+        std::uint64_t hash = kHashSeed;  // of what was read so far, unless the caller gave it
+        bool hash_given = false;
+        bool hashing = false;  // the worker is reading what the receiver already has
+        std::function<bool()> unchanged;  // a file: still the one that was offered?
         std::uint64_t sent = 0;
         std::uint64_t acked = 0;
         bool accepted = false;
@@ -308,6 +336,8 @@ private:
         std::uint64_t received = 0;
         std::uint64_t acked = 0;
         std::uint64_t ack_every = 1;
+        std::uint64_t hash = kHashSeed;  // of the first `received` bytes
+        bool ready = false;              // accepted: the hash of what was already there is known
     };
     using Event = std::function<void()>;
 
@@ -319,13 +349,16 @@ private:
         return message;
     }
 
-    Result<std::uint32_t> start(PeerHandle peer, const std::string& name, std::uint64_t size, std::uint64_t hash,
-                                Source source, Completion done) {
+    Result<std::uint32_t> start(PeerHandle peer, const std::string& name, std::uint64_t size,
+                                std::optional<std::uint64_t> hash, Source source, Completion done,
+                                std::function<bool()> unchanged = {}) {
         Outgoing out;
         out.peer = peer;
         out.read = std::move(source);
         out.size = size;
-        out.hash = hash;
+        out.hash = hash.value_or(kHashSeed);
+        out.hash_given = hash.has_value();
+        out.unchanged = std::move(unchanged);
         out.done = std::move(done);
         std::uint32_t id = 0;
         {
@@ -495,11 +528,109 @@ private:
         in.file.open(part, mode);
         if (!in.file) return refuse();
         in.file.seekp(static_cast<std::streamoff>(have));
+        in.ready = have == 0;
         incoming_[peer].emplace(id, std::move(in));
+        if (have == 0) return accept_incoming(peer, id, 0, size, messages, events);
+        post([this, peer, id, part, have, size] { resume_incoming(peer, id, part, have, size); });
+    }
+
+    void accept_incoming(PeerHandle peer, std::uint32_t id, std::uint64_t have, std::uint64_t size,
+                         std::vector<Out>& messages, std::vector<Event>& events) {
         std::vector<Byte> accept = header(kAccept, id, 8);
         store_le64(accept.data() + 6, have);
         messages.push_back({peer, std::move(accept)});
         if (progress_) events.push_back([cb = progress_, id, have, size] { cb(id, have, size, true); });
+    }
+
+    // Worker thread: the hash of the partial file, then the accept.
+    void resume_incoming(PeerHandle peer, std::uint32_t id, const std::filesystem::path& part, std::uint64_t have,
+                         std::uint64_t size) {
+        auto file = std::make_shared<std::ifstream>(part, std::ios::binary);
+        const auto hash = hash_prefix(
+            [file](std::uint64_t, Byte* out, std::size_t n) {
+                file->read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n));
+                return static_cast<std::size_t>(file->gcount()) == n;
+            },
+            have);
+        std::vector<Out> messages;
+        std::vector<Event> events;
+        {
+            std::lock_guard lock(mutex_);
+            const auto peer_it = incoming_.find(peer);
+            if (peer_it == incoming_.end()) return;  // cancelled meanwhile
+            const auto it = peer_it->second.find(id);
+            if (it == peer_it->second.end() || it->second.ready || it->second.part != part) return;
+            if (hash) {
+                it->second.hash = *hash;
+                it->second.ready = true;
+                accept_incoming(peer, id, have, size, messages, events);
+            } else {
+                messages.push_back({peer, header(kCancel, id, 0)});
+                drop_incoming(peer, id, Error::SocketFailure, events);
+            }
+            enqueue(messages);
+        }
+        flush();
+        run(events);
+    }
+
+    // Worker thread: the hash of what the receiver already has, then the rest is sent.
+    void resume_outgoing(PeerHandle peer, std::uint32_t id, const Source& source, std::uint64_t from) {
+        const auto hash = hash_prefix(source, from);
+        std::vector<Out> messages;
+        std::vector<Event> events;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = outgoing_.find(id);
+            if (it == outgoing_.end()) return;
+            if (hash) {
+                it->second.hash = *hash;
+                begin_sending(id, it->second, messages, events);
+            } else {
+                messages.push_back({peer, header(kCancel, id, 0)});
+                end_outgoing(peer, id, Error::SocketFailure, events);
+            }
+            enqueue(messages);
+        }
+        flush();
+        run(events);
+    }
+
+    // The first `length` bytes of a source. Empty: it failed, or this object is going away.
+    std::optional<std::uint64_t> hash_prefix(const Source& source, std::uint64_t length) const {
+        std::vector<Byte> block(64 * 1024);
+        std::uint64_t hash = kHashSeed;
+        for (std::uint64_t at = 0; at < length;) {
+            const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), length - at));
+            if (stopping_ || !source(at, block.data(), n)) return std::nullopt;
+            hash = hash_bytes(BufferView(block.data(), n), hash);
+            at += n;
+        }
+        return hash;
+    }
+
+    void post(std::function<void()> job) {
+        std::lock_guard lock(jobs_mutex_);
+        jobs_.push_back(std::move(job));
+        if (!worker_.joinable()) worker_ = std::thread([this] { work(); });  // only a resume needs it
+        jobs_ready_.notify_one();
+    }
+
+    void work() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(jobs_mutex_);
+                jobs_ready_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+                if (stopping_) return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            try {
+                job();
+            } catch (...) {  // a source or a callback of the application: it must not end the program
+            }
+        }
     }
 
     // Compared on the native characters, in any case and without the trailing dots and spaces Windows ignores: a
@@ -539,12 +670,20 @@ private:
     void on_accept(PeerHandle peer, std::uint32_t id, BufferView body, std::vector<Out>& messages,
                    std::vector<Event>& events) {
         const auto it = outgoing_.find(id);
-        if (it == outgoing_.end() || it->second.peer != peer || it->second.accepted || body.size() < 8) return;
+        if (it == outgoing_.end() || it->second.peer != peer || it->second.accepted || it->second.hashing || body.size() < 8) {
+            return;
+        }
         Outgoing& out = it->second;
         const std::uint64_t from = load_le64(body.data());
         if (from > out.size) return end_outgoing(peer, id, Error::ProtocolViolation, events);
-        out.accepted = true;
         out.sent = out.acked = from;
+        if (from == 0 || out.hash_given) return begin_sending(id, out, messages, events);
+        out.hashing = true;
+        post([this, peer, id, source = out.read, from] { resume_outgoing(peer, id, source, from); });
+    }
+
+    void begin_sending(std::uint32_t id, Outgoing& out, std::vector<Out>& messages, std::vector<Event>& events) {
+        out.accepted = true;
         pump(id, out, messages, events, config_.max_bytes_per_second ? 0 : ~std::size_t{0});
     }
 
@@ -581,12 +720,18 @@ private:
                 end_outgoing(out.peer, id, Error::SocketFailure, events);
                 return queued;
             }
+            if (!out.hash_given) out.hash = hash_bytes(BufferView(chunk.data() + 14, n), out.hash);
             if (config_.max_bytes_per_second != 0) tokens_ -= static_cast<double>(n);
             out.sent += n;
             ++queued;
             messages.push_back({out.peer, std::move(chunk)});
         }
         if (out.sent == out.size && !out.finished) {
+            if (out.unchanged && !out.unchanged()) {
+                messages.push_back({out.peer, header(kCancel, id, 0)});
+                end_outgoing(out.peer, id, Error::SocketFailure, events);
+                return queued;
+            }
             out.finished = true;
             std::vector<Byte> finish = header(kFinish, id, 8);
             store_le64(finish.data() + 6, out.hash);
@@ -603,7 +748,7 @@ private:
         const auto it = peer_it->second.find(id);
         if (it == peer_it->second.end()) return;
         Incoming& in = it->second;
-        if (body.size() < 8) return;
+        if (body.size() < 8 || !in.ready) return;
         const std::uint64_t offset = load_le64(body.data());
         const BufferView data = body.subspan(8);
         if (offset != in.received || data.size() > in.size - in.received) {
@@ -616,6 +761,7 @@ private:
             return drop_incoming(peer, id, Error::SocketFailure, events);
         }
         in.received += data.size();
+        in.hash = hash_bytes(data, in.hash);
         if (in.received - in.acked >= in.ack_every) {
             in.acked = in.received;
             std::vector<Byte> ack = header(kAck, id, 8);
@@ -643,13 +789,16 @@ private:
         const auto it = peer_it->second.find(id);
         if (it == peer_it->second.end()) return;
         Incoming& in = it->second;
+        if (!in.ready) return;
         const std::uint64_t expected = load_le64(body.data());
         in.file.flush();
+        const bool written = static_cast<bool>(in.file);
         in.file.close();
+        std::error_code size_error;
         const bool complete = in.received == in.size;
-        const auto actual = complete ? hash_file(in.part) : std::nullopt;
+        const bool stored = written && std::filesystem::file_size(in.part, size_error) == in.size && !size_error;
         Error outcome = Error::ProtocolViolation;
-        if (actual && *actual == expected) {
+        if (complete && stored && in.hash == expected) {
             outcome = settle(in);
         } else if (complete) {
             std::error_code ec;
@@ -671,6 +820,11 @@ private:
 
     Node& node_;
     Config config_;
+    std::mutex jobs_mutex_;  // under mutex_ at most, never the other way round
+    std::condition_variable jobs_ready_;
+    std::deque<std::function<void()>> jobs_;
+    std::atomic<bool> stopping_{false};
+    std::thread worker_;
     mutable std::mutex mutex_;
     std::mutex send_mutex_;  // taken before mutex_, by flush()
     std::deque<Out> backlog_;  // under mutex_

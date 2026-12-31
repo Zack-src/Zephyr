@@ -868,3 +868,26 @@ ZTEST(file_transfer_keeps_what_a_full_send_queue_refuses) {
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
+
+// The hash is made as the bytes go by: what an earlier attempt left has to be part of it, on both ends.
+ZTEST(a_resumed_transfer_hashes_what_was_already_there) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    std::vector<Byte> data(3 * 1024 * 1024);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<Byte>(i * 31);
+    for (const std::size_t have : {std::size_t{1}, data.size() / 2, data.size()}) {
+        const std::string name = "resume" + std::to_string(have);
+        {
+            std::ofstream part(pair.dir / "in" / (name + ".zephyr-part"), std::ios::binary);
+            part.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(have));
+        }
+        const int before = pair.received.load();
+        std::atomic<int> result{-1};
+        ZCHECK(pair.sender_files.send_buffer(pair.to_server, name, data, [&](std::uint32_t, Result<void> r) {
+            result = static_cast<int>(r.error());
+        }));
+        ZCHECK(ztest::wait_until([&] { return result.load() >= 0 && pair.received.load() == before + 1; }));
+        ZCHECK_EQ(result.load(), static_cast<int>(Error::None));
+        ZCHECK_EQ(std::filesystem::file_size(pair.dir / "in" / name), data.size());
+    }
+}
