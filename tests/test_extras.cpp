@@ -297,6 +297,20 @@ struct RpcPair {
 
 }  // namespace
 
+// The error byte comes from the peer. A failed response must never carry Error::None: code that tests error() would take
+// it for a success and read a value that is not there.
+ZTEST(rpc_error_replies_with_an_impossible_code_are_still_errors) {
+    RpcPair pair;
+    pair.server_rpc.add_method(1, [](PeerHandle, BufferView) -> Rpc::Response { return Error::None; });
+    pair.server_rpc.add_method(2, [](PeerHandle, BufferView) -> Rpc::Response { return static_cast<Error>(250); });
+    ZCHECK(pair.open());
+    for (const std::uint16_t method : {std::uint16_t{1}, std::uint16_t{2}}) {
+        const auto result = pair.client_rpc.call_blocking(pair.to_server, method, {}, 2000ms);
+        ZCHECK(!result);
+        ZCHECK_EQ(result.error(), Error::ProtocolViolation);
+    }
+}
+
 ZTEST(rpc_calls_return_results_and_errors) {
     RpcPair pair;
     pair.server_rpc.add_method(1, [](PeerHandle, BufferView in) -> Rpc::Response {
