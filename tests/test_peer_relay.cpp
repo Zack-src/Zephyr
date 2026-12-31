@@ -530,3 +530,33 @@ ZTEST(the_path_steward_moves_a_session_onto_a_tunnel_when_the_direct_path_dies_a
     ZCHECK(ztest::wait_until([&] { return t.c.last() == "direct again"; }));
     ZCHECK(migrations.load() >= 2);
 }
+
+// A neighbour that names a new source key in every datagram must not take all the tunnels, nor keep what it took.
+ZTEST(a_neighbour_cannot_fill_every_tunnel_with_made_up_sources) {
+    PeerRelayConfig config;
+    config.accept_tunnels = true;
+    config.max_tunnels = 8;
+    config.max_tunnels_per_peer = 3;
+    config.tunnel_idle_timeout = 300ms;
+    Member victim(config);
+    Node hostile;
+    ZCHECK(victim.start() && hostile.start());
+    ConnectOptions udp;
+    udp.transport = Transport::Udp;  // channels only travel there
+    const auto peer = hostile.connect(loopback(victim.node.port()), udp);
+    ZCHECK(peer);
+    ZCHECK(ztest::wait_until([&] { return static_cast<bool>(hostile.peer_identity(peer.value())); }));
+    for (int i = 0; i < 20; ++i) {
+        std::vector<Byte> frame(2 + 32 + 16, Byte{0});
+        frame[0] = 0xE7;
+        frame[1] = 2;  // deliver
+        frame[2] = static_cast<Byte>(i + 1);
+        ZCHECK(hostile.send_to(peer.value(), frame, SendFlags::Reliable, 250));
+    }
+    ZCHECK(ztest::wait_until([&] {
+        const auto stats = victim.relay.stats();
+        return stats.received_through + stats.dropped == 20;
+    }));
+    ZCHECK_EQ(victim.relay.stats().tunnels, 3u);
+    ZCHECK(ztest::wait_until([&] { return victim.relay.stats().tunnels == 0; }));
+}

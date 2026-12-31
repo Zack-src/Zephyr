@@ -37,6 +37,10 @@ struct PeerRelay::Impl {
         PeerHandle via;    // the mediator; invalid: whatever next_hop says, for each datagram
         net::Socket socket;
         Endpoint local;
+        // Opened by an arriving datagram, on account of the neighbour that brought it: limited, and closed when idle.
+        bool incoming = false;
+        PeerHandle from;
+        std::chrono::steady_clock::time_point used{};
     };
 
     Impl(Node& n, PeerRelayConfig c) : node(n), config(std::move(c)) {}
@@ -104,6 +108,7 @@ struct PeerRelay::Impl {
         auto route = std::make_shared<Route>();
         route->peer = peer;
         route->via = via;
+        route->used = std::chrono::steady_clock::now();
         route->socket = std::move(opened.value());
         if (auto r = net::set_nonblocking(route->socket); !r) return r.error();
         if (auto r = net::bind(route->socket, loopback(0)); !r) return r.error();
@@ -178,7 +183,11 @@ struct PeerRelay::Impl {
         if (data[1] == kForward) {
             forward(from, key, payload, size);
         } else if (data[1] == kDeliver) {
-            deliver(from, key, payload, size);
+            if (config.next_hop && config.may_forward && !config.may_forward(key, node.public_key())) {
+                count(&PeerRelayStats::refused);
+            } else {
+                deliver(from, from, key, payload, size);
+            }
         } else {
             count(&PeerRelayStats::dropped);
         }
@@ -213,7 +222,7 @@ struct PeerRelay::Impl {
         }
         const Byte* payload = data.data() + kRouteHeader;
         const std::size_t size = data.size() - kRouteHeader;
-        if (destination == node.public_key()) return deliver(PeerHandle{}, source, payload, size);
+        if (destination == node.public_key()) return deliver(PeerHandle{}, from, source, payload, size);
         if (!config.allow_forwarding || data[2] <= 1 || !within_rate(from)) return count(&PeerRelayStats::refused);
         const auto next = config.next_hop(destination);
         if (!next || *next == from) return count(&PeerRelayStats::refused);
@@ -246,14 +255,18 @@ struct PeerRelay::Impl {
         }
     }
 
-    void deliver(PeerHandle via, const PublicKey& source, const Byte* payload, std::size_t size) {
+    void deliver(PeerHandle via, PeerHandle from, const PublicKey& source, const Byte* payload, std::size_t size) {
         if (size == 0) return count(&PeerRelayStats::dropped);
         std::shared_ptr<Route> route;
         {
             std::lock_guard lock(mutex);
             route = find(source, via);
             if (!route) {
-                if (!config.accept_tunnels) {
+                const auto held = std::count_if(routes.begin(), routes.end(), [&](const auto& other) {
+                    return other->incoming && other->from == from;
+                });
+                if (!config.accept_tunnels || (config.max_tunnels_per_peer != 0 &&
+                                               static_cast<std::size_t>(held) >= config.max_tunnels_per_peer)) {
                     ++counters.dropped;
                     return;
                 }
@@ -263,7 +276,10 @@ struct PeerRelay::Impl {
                     return;
                 }
                 route = made.value();
+                route->incoming = true;
+                route->from = from;
             }
+            route->used = std::chrono::steady_clock::now();
             ++counters.received_through;
         }
         // To the node from the route's own address: the node sees a UDP peer at that loopback endpoint.
@@ -280,6 +296,10 @@ struct PeerRelay::Impl {
             fds.push_back(net::make_poll(wake_rx, POLLIN));
             {
                 std::lock_guard lock(mutex);
+                if (config.tunnel_idle_timeout.count() > 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    drop([&](const auto& route) { return route.incoming && now - route.used > config.tunnel_idle_timeout; });
+                }
                 polled = routes;
             }
             for (const auto& route : polled) fds.push_back(net::make_poll(route->socket, POLLIN));
@@ -298,6 +318,10 @@ struct PeerRelay::Impl {
                     const auto got = net::recv_from(route->socket, buffer.data(), buffer.size(), from);
                     if (got.status != net::IoStatus::Ok) break;
                     if (!(from == node_endpoint) || got.bytes == 0 || got.bytes > kMaxDatagram) continue;
+                    {
+                        std::lock_guard lock(mutex);
+                        route->used = std::chrono::steady_clock::now();
+                    }
                     if (!route->via.valid()) {
                         const auto next = config.next_hop ? config.next_hop(route->peer) : std::nullopt;
                         if (!next) continue;

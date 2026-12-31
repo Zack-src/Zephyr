@@ -42,6 +42,7 @@
 // datagram.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -64,6 +65,11 @@ struct PeerRelayConfig {
     std::size_t max_forward_per_second = 5000;
     // Tunnels (sessions through a peer) at most, outgoing and incoming together.
     std::size_t max_tunnels = 64;
+    // A tunnel opened by what arrives costs a socket, and the keys it names are only what the neighbour says: how many one
+    // neighbour may have open (0: no limit), and how long one of them may stay without traffic before it is closed (0:
+    // for ever). A live session is never that quiet, its keepalives go through.
+    std::size_t max_tunnels_per_peer = 16;
+    std::chrono::milliseconds tunnel_idle_timeout{60'000};
     // Forwarding over several nodes. Asked for every datagram on its way to a node this one has no session with: which peer
     // is next (none: it is dropped). It must be answered without calling the relay. With it, connect(target) works
     // without naming a mediator, the path may change under a session without the session noticing, and may_forward is also

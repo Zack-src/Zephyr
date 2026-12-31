@@ -125,6 +125,7 @@ struct Mesh::Impl {
         relayed.accept_tunnels = true;
         relayed.max_forward_per_second = config.max_forward_per_second;
         relayed.max_tunnels = config.max_tunnels;
+        relayed.max_tunnels_per_peer = config.max_tunnels;  // a source must be a member (may_forward), so they are bounded
         relayed.may_forward = [this](const PublicKey& from, const PublicKey& to) {
             std::lock_guard lock(mutex);
             return known(from) && known(to);
