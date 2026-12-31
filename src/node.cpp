@@ -1762,7 +1762,7 @@ Result<void> NodeImpl::set_lane(std::uint8_t channel, Lane lane) {
 }
 
 Lane NodeImpl::lane(std::uint8_t channel) const {
-    std::lock_guard lock(mutex_);
+    std::shared_lock lock(lane_mutex_);
     return lane_table_[channel];
 }
 

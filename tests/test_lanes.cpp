@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "clocksync.hpp"
@@ -541,4 +542,17 @@ ZTEST(clock_api_reports_unknown_peers_and_bad_arguments) {
     ZCHECK(!pair.client.sync_clock(pair.to_server, 17));
     ZCHECK(!pair.client.sync_clock(PeerHandle{PeerId{9999}}, 1));
     ZCHECK(!pair.client.peer_clock(PeerHandle{PeerId{9999}}));
+}
+
+// For TSan: the table is read and written from two threads of the application.
+ZTEST(lanes_are_read_while_they_are_changed) {
+    zephyr::NodeConfig config;
+    config.lanes = true;
+    zephyr::Node node(config);
+    std::thread writer([&] {
+        for (int i = 0; i < 2000; ++i) (void)node.set_lane(3, {static_cast<std::uint8_t>(i % 4), 2});
+    });
+    for (int i = 0; i < 2000; ++i) ZCHECK(node.lane(3).priority < 4);
+    writer.join();
+    ZCHECK_EQ(node.lane(3).weight, 2);
 }
