@@ -582,6 +582,7 @@ std::atomic<std::uint64_t> spurious_losses{0};
     std::atomic<std::uint64_t> path_challenges{0};
     std::atomic<std::uint64_t> congestion_events{0};
     std::atomic<std::uint64_t> send_refused{0};
+    std::atomic<std::uint64_t> messages_dropped{0};
 
     NodeStats load() const noexcept;
 };

@@ -134,6 +134,9 @@ struct NodeConfig {
     std::vector<PublicKey> trusted_peers;
 
     DispatchMode dispatch = DispatchMode::NetworkThread;
+    // DispatchMode::Manual: the messages that may wait for poll(). Past it an unreliable message is dropped
+    // (NodeStats::messages_dropped); a reliable one is never lost in silence: its session is closed with
+    // Error::WouldBlock.
     std::size_t max_pending_events = 65536;
 
     std::size_t max_message_size = 16 * 1024 * 1024;
@@ -262,6 +265,7 @@ struct NodeStats {
     // not sent: an unreliable message in them is lost, a reliable one is repaired by retransmission. Each burst of
     // refusals also reaches on_error as Error::WouldBlock (at most one report per 250 ms), see Node::on_error.
     std::uint64_t send_refused = 0;
+    std::uint64_t messages_dropped = 0;  // unreliable messages that found the Manual inbox full (max_pending_events)
 };
 
 // What a peer's reliable UDP path looks like right now (roadmap F3). Meant for adapting quality (frame rate, bitrate)

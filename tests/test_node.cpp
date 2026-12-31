@@ -566,3 +566,35 @@ ZTEST(stop_and_restart_node) {
     ZCHECK(node.start());
     ZCHECK(node.running());
 }
+
+// An application that does not call poll() fast enough: a reliable message that finds no room must not vanish while the
+// session goes on as if nothing happened.
+ZTEST(a_full_manual_inbox_ends_the_session_instead_of_losing_reliable_messages) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        NodeConfig slow;
+        slow.dispatch = DispatchMode::Manual;
+        slow.max_pending_events = 10;
+        Node server(slow), client;
+        std::atomic<int> received{0};
+        std::atomic<int> closed_for_room{0};
+        std::atomic<bool> connected{false};
+        server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++received; });
+        server.on_peer_disconnected([&](PeerHandle, Error e) { closed_for_room += e == Error::WouldBlock ? 1 : 0; });
+        client.on_peer_connected([&](PeerHandle) { connected = true; });
+        ZCHECK(server.start() && client.start());
+        Endpoint to;
+        to.address = {127, 0, 0, 1};
+        to.port = server.port();
+        ConnectOptions options;
+        options.transport = transport;
+        const auto peer = client.connect(to, options);
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return connected.load(); }));
+        const std::vector<Byte> message(32, Byte{1});
+        for (int i = 0; i < 100; ++i) (void)client.send_to(peer.value(), message, SendFlags::Reliable);
+        ZCHECK(ztest::wait_until([&] { return server.stats().messages_delivered >= 10 && server.peers().empty(); }));
+        while (server.poll() != 0) {}
+        ZCHECK(received.load() < 100);
+        ZCHECK_EQ(closed_for_room.load(), 1);
+    }
+}

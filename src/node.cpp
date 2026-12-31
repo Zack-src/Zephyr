@@ -176,6 +176,7 @@ NodeStats AtomicStats::load() const noexcept {
     out.path_challenges = get(path_challenges);
     out.congestion_events = get(congestion_events);
     out.send_refused = get(send_refused);
+    out.messages_dropped = get(messages_dropped);
     return out;
 }
 
@@ -520,12 +521,35 @@ void NodeImpl::dispatch_events() {
     }
 
     if (config_.dispatch == DispatchMode::Manual) {
-        std::lock_guard lock(inbox_mutex_);
-        for (Event& event : dispatching_) {
-            if (event.kind == Event::Kind::Message && inbox_.size() >= config_.max_pending_events) continue;
-            inbox_.push_back(std::move(event));
+        std::vector<PeerId> overrun;  // peers that lost a reliable message: their sessions end
+        {
+            std::lock_guard lock(inbox_mutex_);
+            for (Event& event : dispatching_) {
+                if (event.kind == Event::Kind::Message) {
+                    // Nothing more of such a peer is delivered: the application must not see a hole in a stream.
+                    if (std::find(overrun.begin(), overrun.end(), event.peer.id) != overrun.end()) continue;
+                    if (inbox_.size() >= config_.max_pending_events) {
+                        if (event.info.reliable) {
+                            overrun.push_back(event.peer.id);
+                        } else {
+                            bump(stats_.messages_dropped);
+                        }
+                        continue;
+                    }
+                }
+                inbox_.push_back(std::move(event));
+            }
         }
         dispatching_.clear();
+        if (overrun.empty()) return;
+        {
+            std::lock_guard lock(mutex_);
+            Scope scope(*this, loop_outbox_);
+            for (const PeerId id : overrun) {
+                if (Peer* peer = find_peer(id)) close_peer(*peer, Error::WouldBlock);
+            }
+        }
+        execute(loop_outbox_);
         return;
     }
 
