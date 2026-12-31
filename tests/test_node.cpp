@@ -593,9 +593,12 @@ ZTEST(a_full_manual_inbox_ends_the_session_instead_of_losing_reliable_messages) 
         const std::vector<Byte> message(32, Byte{1});
         for (int i = 0; i < 100; ++i) (void)client.send_to(peer.value(), message, SendFlags::Reliable);
         ZCHECK(ztest::wait_until([&] { return server.stats().messages_delivered >= 10 && server.peers().empty(); }));
-        while (server.poll() != 0) {}
+        // The Disconnected event may reach the inbox a turn of the loop after the peer is gone.
+        ZCHECK(ztest::wait_until([&] {
+            (void)server.poll();
+            return closed_for_room.load() == 1;
+        }));
         ZCHECK(received.load() < 100);
-        ZCHECK_EQ(closed_for_room.load(), 1);
     }
 }
 
