@@ -1042,6 +1042,9 @@ private:
     mutable std::shared_mutex peers_mutex_;
     std::unordered_map<PeerId, std::shared_ptr<Peer>> peers_;
     std::map<Endpoint, PeerId> udp_peers_;
+    // A handshake from an address that has a session: its sender may have restarted on the same port. It runs beside the
+    // session, which it replaces only once complete. One per address.
+    std::map<Endpoint, PeerId> udp_restarts_;
     std::vector<PeerId> dead_;
     std::vector<PeerId> id_scratch_;
     std::mutex loss_mutex_;

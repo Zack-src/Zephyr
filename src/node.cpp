@@ -766,6 +766,7 @@ void NodeImpl::shutdown() {
         closed.swap(peers_);
         udp_peers_.clear();
     }
+    udp_restarts_.clear();
     closed.clear();
     dead_.clear();
     {
@@ -904,6 +905,8 @@ bool NodeImpl::refuse_if_full(Peer& peer) {
     std::size_t same = 0;
     for (const auto& [id, other] : peers_) {
         if (id == peer.id || other->phase != Peer::Phase::Established || indirect_.contains(other->remote)) continue;
+        // The session this one is about to replace (same address: see udp_restarts_) takes no place of its own.
+        if (peer.transport == Transport::Udp && other->transport == Transport::Udp && other->remote == peer.remote) continue;
         nodes.insert(other->identity);
         if (other->identity != peer.identity) continue;
         ++same;
@@ -973,6 +976,10 @@ void NodeImpl::reap() {
     for (const PeerId id : dead_) {
         const auto it = peers_.find(id);
         if (it == peers_.end()) continue;
+        if (const auto restart = udp_restarts_.find(it->second->remote);
+            restart != udp_restarts_.end() && restart->second == id) {
+            udp_restarts_.erase(restart);
+        }
         std::shared_ptr<Peer> doomed;
         {
             std::unique_lock directory(peers_mutex_);
@@ -996,6 +1003,14 @@ void NodeImpl::announce(Peer& peer) {
 }
 
 void NodeImpl::establish(Peer& peer) {
+    if (const auto it = udp_restarts_.find(peer.remote); it != udp_restarts_.end() && it->second == peer.id) {
+        udp_restarts_.erase(it);
+        if (Peer* previous = find_udp_peer(peer.remote); previous != nullptr && previous != &peer) {
+            close_peer(*previous, Error::Closed);
+        }
+        std::unique_lock directory(peers_mutex_);
+        udp_peers_[peer.remote] = peer.id;
+    }
     peer.phase = Peer::Phase::Established;
     peer.handshake.reset();
     peer.handshake_packet.clear();

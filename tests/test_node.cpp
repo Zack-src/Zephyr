@@ -637,3 +637,39 @@ ZTEST(a_node_may_be_destroyed_by_its_own_callback) {
     // The thread it left behind closes its sessions as stop() would.
     ZCHECK(ztest::wait_until([&] { return gone.load(); }));
 }
+
+// A program that died and came back on the same port is not made to wait for its old session to time out. It takes the
+// place of that session, also when the node has no place left.
+ZTEST(a_peer_that_restarted_on_the_same_port_connects_at_once) {
+    NodeConfig single;
+    single.max_peers = 1;
+    Node server(single);
+    std::atomic<int> connected{0};
+    std::atomic<int> disconnected{0};
+    server.on_peer_connected([&](PeerHandle) { ++connected; });
+    server.on_peer_disconnected([&](PeerHandle, Error) { ++disconnected; });
+    ZCHECK(server.start());
+    Endpoint to;
+    to.address = {127, 0, 0, 1};
+    to.port = server.port();
+    ConnectOptions udp;
+    udp.transport = Transport::Udp;
+
+    NodeConfig config;
+    {
+        Node before(config);
+        ZCHECK(before.start());
+        config.port = before.port();
+        ZCHECK(before.connect(to, udp));
+        ZCHECK(ztest::wait_until([&] { return connected.load() == 1; }));
+        before.set_udp_loss_simulation(1.0);  // dies without saying so
+    }
+    Node after(config);
+    std::atomic<bool> up{false};
+    after.on_peer_connected([&](PeerHandle) { up = true; });
+    ZCHECK(after.start());
+    ZCHECK(after.connect(to, udp));
+    ZCHECK(ztest::wait_until([&] { return up.load() && connected.load() == 2; }, std::chrono::seconds(3)));
+    ZCHECK(ztest::wait_until([&] { return disconnected.load() == 1; }));
+    ZCHECK_EQ(server.peers().size(), static_cast<std::size_t>(1));
+}

@@ -130,6 +130,13 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
         std::lock_guard lock(mutex_);
         Scope scope(*this, loop_outbox_);
         Peer* peer = find_udp_peer(from);
+        const bool init = header->kind == PacketKind::HandshakeInit;
+        if (init || header->kind == PacketKind::HandshakeFinish) {
+            if (const auto it = udp_restarts_.find(from); it != udp_restarts_.end()) {
+                Peer* restart = find_peer(it->second);
+                if (restart != nullptr && restart->phase == Peer::Phase::Handshaking) peer = restart;
+            }
+        }
 
         if (header->kind == PacketKind::HandshakeInit || header->kind == PacketKind::ResumeInit) {
             const std::size_t expected = header->kind == PacketKind::HandshakeInit ? Handshake::kInitSize : Resumption::kInitSize;
@@ -143,7 +150,20 @@ void NodeImpl::handle_datagram(Byte* data, std::size_t size, const Endpoint& fro
                     start_responder(created);
                     return &created;
                 }
-                if (peer->phase == Peer::Phase::Established) return nullptr;
+                if (peer->phase == Peer::Phase::Established) {
+                    bool proven = false;
+                    if (!init || !admit_init(*header, data + kHeaderSize, from, proven)) return nullptr;
+                    const PeerId current = peer->id;
+                    Peer& restart = create_peer(Transport::Udp, from, false);
+                    {
+                        std::unique_lock directory(peers_mutex_);
+                        udp_peers_[from] = current;  // the session keeps the address until the new one is proven
+                    }
+                    udp_restarts_[from] = restart.id;
+                    restart.address_proven = proven;
+                    start_responder(restart);
+                    return &restart;
+                }
                 if (peer->initiator) {
                     if (header->kind == PacketKind::ResumeInit || !peer->handshake || peer->keys_ready) return nullptr;
                     const auto& ours = peer->handshake->ephemeral_public();
