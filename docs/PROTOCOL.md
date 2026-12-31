@@ -1,7 +1,8 @@
 # Zephyr protocol and design reference
 
 This document describes how Zephyr works on the wire and why. It is a reference, not a plan: the open work is in
-[ROADMAP.md](ROADMAP.md). Protocol version: **8**.
+[ROADMAP.md](ROADMAP.md). Protocol version: **9**. Versions do not mix: a
+packet of another version is dropped.
 
 Every session is encrypted and mutually authenticated with Ed25519 identities. Keys are pinned by the application
 (`expected_key`, `trusted_peers`) or by a rendezvous server.
@@ -10,17 +11,49 @@ Every session is encrypted and mutually authenticated with Ed25519 identities. K
 
 Three messages, plus a `HandshakeDone` packet. Each side has an Ed25519 identity and makes an ephemeral X25519 key pair.
 
-- The initiator sends a **mask of the cipher suites it offers** (init, 33 B).
-- The responder picks the strongest common suite and returns its id (response, 129 B).
-- The initiator signs the transcript (finish), the responder confirms (done).
+- **Init** (153 B): ephemeral key, **mask of the cipher suites offered** and flags, key policy, address cookie (below),
+  zeros up to the size of the response.
+- **Response** (153 B): ephemeral key, the strongest common suite, `sealed(identity key, signature)`, echo of the init.
+- **Finish** (112 B): `sealed(identity key, signature)`. The responder confirms with `HandshakeDone`.
 - Offer and choice are part of both signed transcripts and of the key derivation. Stripping AES-GCM from the offer, or
   rewriting the choice, makes the handshake fail (`AuthenticationFailed`). An offer without ChaCha20-Poly1305, or with no
   common suite, is refused.
 
+Key schedule (BLAKE2b, each use with its own label):
+
+```
+transcript = H(initiator ephemeral, responder ephemeral, offer, key policy, suite)
+master     = H[pre-shared key or none](X25519 shared point, transcript)
+seal key   = H[master](role)                                  XChaCha20-Poly1305, one message per key
+signature  = Ed25519(role, transcript, responder identity, initiator identity)    the responder signs zeros for the last
+session    = H[master](initiator identity, responder identity)                    one key per direction
+```
+
+**Identities are bound to the session (protocol 9).** Before, identity and signature travelled in clear and the signature
+covered the ephemeral keys only: somebody in the middle could replace the initiator's finish with one of its own, and the
+responder took the initiator's session for the attacker's (an unknown key share; nothing could be read, but what the
+initiator did was attributed to the attacker). Now a finish can only be made by an end that knows the shared point,
+the initiator signs the responder's identity too, and different identities give different session keys. Identities are
+no longer visible to somebody who only listens. Whoever connects still learns the responder's, and an active attacker who
+answers in its place learns nothing about the initiator unless the initiator accepts the attacker's identity. The price
+is about 60 µs per handshake: the shared point must be computed before the signature can be checked.
+
+**Echo.** The response, the retry and the answers to a resumption end with 8 bytes of a hash of the init's ephemeral key.
+Only someone who saw the init can make them. On UDP an answer without it is ignored: writing the responder's address on
+a datagram is not enough to end a connection attempt.
+
+**Address cookie.** A UDP source address is not proven. From `NodeConfig::handshake_cookie_threshold` pending handshakes
+on (32, at most half of `max_pending_handshakes`), an init from an unknown address is answered with a `HandshakeRetry`
+(24 B: cookie and echo) and nothing is kept; the initiator sends the same init again with the cookie. A cookie is a MAC of
+the address, the port and the ephemeral key under a secret of the node, good for 10 to 20 seconds. A `ResumeInit` is
+refused instead, and the full handshake follows. In the same conditions one source (IPv4 address, IPv6 /64) holds at most
+`max_pending_handshakes_per_source` (64) places, on both transports. No answer to an unproven address is larger than the
+packet that caused it. Number of established sessions: not limited by the library.
+
 The initiator can send data after one round trip plus its own step; the responder knows the initiator holds the keys
 after 1.5 round trips.
 
-CPU cost per step (i7-11390H, one core, release, `zephyr_bench --filter micro`): 581 µs for both sides together. A
+CPU cost per step (protocol 8, i7-11390H, one core, release, `zephyr_bench --filter micro`): 581 µs for both sides together. A
 signature costs about 35 µs, a verification about 105 µs. Verification is the largest single cost.
 
 The ephemeral public keys are computed with the constant-time fixed-base multiplication (same bytes as the Montgomery
@@ -30,18 +63,17 @@ and signs. On an i9-13900K (MSVC, release) this took both sides together from ab
 ### Session resumption
 
 Off by default (`NodeConfig::session_resumption`, both ends). The initiator sets bit `0x40` of its offer; a responder
-that sees it sends a `Ticket` packet (128 B, sealed) once the session is established. An older peer ignores the bit and
-so is never sent a packet kind it does not know.
+that sees it sends a `Ticket` packet (128 B, sealed) once the session is established.
 
 - A ticket is the resumption secret, the initiator's identity and an expiry, sealed with XChaCha20-Poly1305 under a key
   drawn when the node is created. The responder keeps nothing per ticket until one is used.
 - The next connection to the same address sends `ResumeInit` (ephemeral key, offer, key policy, ticket, 16-byte MAC under
-  the secret) and gets `ResumeResponse` (ephemeral key, suite, 16-byte confirmation). Keys come from the secret, a fresh
+  the secret) and gets `ResumeResponse` (ephemeral key, suite, 16-byte confirmation, echo). Keys come from the secret, a fresh
   X25519 shared point and both messages. No signatures.
 - The initiator is established after one round trip (the full handshake takes two). The responder is established by the
   initiator's first packet that opens. There is no 0-RTT data: a replayed `ResumeInit` delivers nothing.
 - A ticket is used once on each side. `is_trusted` / `on_authenticate` run again. An unknown, expired or spent ticket is
-  answered by a one-byte refusal and the initiator goes on with the full handshake on the same attempt.
+  answered by a refusal (the echo alone) and the initiator goes on with the full handshake on the same attempt.
 - Not used with a pre-shared key, a protection other than `Encrypted`, hole punching or `connect_candidates`.
 
 ## 2. Cipher suites
@@ -126,7 +158,9 @@ TCP keeps one message per `Data` frame, with `Compressed` only.
   pieces that no newer packet carries go back to a resend queue and are framed into new packets before any new piece.
 - **Windows.** 256 ack-eliciting packets in flight for new data, up to 511 for retransmissions and probes. At most
   65,536 pieces and 16 MiB of reliable messages per peer waiting or in flight; beyond that `send_to` returns
-  `WouldBlock`.
+  `WouldBlock`. The receiver holds its peer to it: a session that makes it keep more than 65,792 pieces (every piece of
+  an incomplete message counts, and every unordered message delivered ahead of a missing one), or 64 MiB of buffers for
+  them, is closed with `ProtocolViolation`.
 - **Loss detection (RACK-style).** A packet is lost when 3 packets sent after it were acknowledged, or when one was and
   it is older than 9/8 of the RTT (loss timer). Thresholds compare send order, so every transmission has its own number
   and an ack names the transmission that arrived: RTT samples are never ambiguous.
@@ -191,8 +225,8 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   key). Each end rotates what it sends on its own schedule.
 - **Pre-shared key.** `NodeConfig::pre_shared_key` (or `ConnectOptions::pre_shared_key` for one connection) is 32 bytes both
   ends hold beforehand. It keys the BLAKE2b that derives the session keys, so the key exchange alone is not enough to
-  read or join a session, and the signed handshake transcript carries a MAC of itself under the key, so a different key
-  fails at the first signature check, before either side is established. Bit 7 of the offer byte says the initiator uses
+  read or join a session. The identities are sealed under it too, so a different key fails at the response, before
+  either side is established. Bit 7 of the offer byte says the initiator uses
   one: an end with a key refuses an offer without the flag and the other way round (`HandshakeFailed`). It works with
   every protection level below.
 - **Protection levels.** A connection chooses what the session does to its data (`ConnectOptions::protection`): `Encrypted`
@@ -202,7 +236,8 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   (`allow_authenticated_only`, `allow_unprotected`, never under `SecurityLevel::Strict`). The offer and the choice are
   signed and mixed into the keys as before, so neither side can be talked down, and a refused level ends the handshake
   (`HandshakeFailed`) instead of falling back to encryption. The handshake authenticates both identities in all three
-  levels. The packet format is the same in every level (the tag field stays 16 bytes). Measured on one core:
+  levels. The terms of `connect()` (key, protection, expected identity) also hold when the other end's init came first or
+  wins the simultaneous open. The packet format is the same in every level (the tag field stays 16 bytes). Measured on one core:
   ChaCha20-Poly1305 650 MiB/s, `AuthOnly` 1,400 MiB/s, hardware AES-GCM 4,900 MiB/s, `None` a copy. On a CPU with AES,
   `Encrypted` is faster than `Authenticated`; `Authenticated` only wins without AES hardware.
 
@@ -242,7 +277,7 @@ variation, recent loss rate, window, packets in flight, delivery rate, and `send
   inside the session, so a key stolen from it (an epoch key, or every message key) opens nothing sent under the next
   keys, and nothing sent before can be read by the keys that follow: they depend on ephemeral secrets that were never on the
   wire. Messages, all sealed with the keys in use:
-  `RekeyInit` (exchange number, ephemeral key, Ed25519 signature) and `RekeyReply` (the same, the signature covering
+  `RekeyInit` (exchange number, ephemeral key, Ed25519 signature, which also covers both identities) and `RekeyReply` (the same, the signature covering
   both ephemeral keys), giving a key per direction, `BLAKE2b("zephyr/rk" || DH || both ephemeral keys || number)`;
   signatures stop anyone holding only session keys from standing in the middle. Only the connecting side starts an
   exchange (`RekeyRequest` asks it to, from the other end). A receiver must know from a packet's sequence number which
@@ -276,6 +311,9 @@ cannot answer the challenge. For one second after a migration, traffic from the 
 (packets sent before the peer moved would take the session back there); a `PathChallenge` from it still is. The challenge is padded to the session's datagram size, so a session does not move to a path
 that cannot carry its datagrams. Sessions never shrink their datagrams.
 
+A session without protection (`Protection::None`) does not follow its peer by itself: any packet opens in it, so opening
+one proves nothing about the sender. It only moves to an address given to `Node::probe_path`.
+
 If both peers move at once, neither can reach the other's new address by itself. The application learns the new
 addresses (for example by meeting again through the rendezvous server) and calls `Node::probe_path(peer, address)`.
 
@@ -296,6 +334,11 @@ below. Their wire formats start with a magic that is neither a Zephyr packet nor
   other's address and key with a common start time (500 ms after the introduction). The server also reports the public
   port seen on a second UDP port, which detects symmetric NAT. Registrations are signed (Ed25519) with a fresh nonce,
   checked against a stateless cookie before any state exists (no amplification), and rate limited per source IP.
+  A registration also names, under the signature, the server address the client sends it to. A server started with
+  `RendezvousConfig::public_addresses` (`zephyr_rendezvous --public HOST`) refuses one signed for another address:
+  without that, a hostile server can pass on here what its clients sign for it and take their place in a room (it cannot
+  complete a handshake as them). The relay does the same (`RelayConfig::public_addresses`). A server cannot tell its public
+  address by itself, so without the list nothing is refused.
   `RendezvousOptions::expected_peer` refuses a room held by another key. Invitations (below) can be required.
 - **Relay** (`include/zephyr/relay.hpp`, `src/relay*.cpp`). Forwards opaque, already encrypted datagrams in a 37-byte
   envelope naming the destination key. It keeps no session state, only a key-to-address table. The client presents each
@@ -327,6 +370,21 @@ below. Their wire formats start with a magic that is neither a Zephyr packet nor
   `WouldBlock` until it is empty (`queued_reliable_sends_are_never_dropped_when_the_peer_store_is_full`). A first
   version put the message back at the front of the shared queue: a peer that stopped answering then starved every
   other peer until its idle timeout (`a_blocked_peer_does_not_hold_up_queued_sends_to_the_others`).
+- **Peer limit** (`NodeConfig::max_peers`). Counted by identity, when a handshake completes: an address proves nothing before
+  that. The refused end gets a sealed `Close` whose one-byte body is the reason (1: too many peers; an empty body is an
+  ordinary close) and never announces a session. Tunnels (`Node::set_indirect`) do not count.
+- **Routed tunnels** (`PeerRelayConfig::next_hop`). Frame `E7 03`, hops left (1), source key (32), destination key (32), then
+  the datagram. Each node asks `next_hop` where to send it, never back to where it came from, and drops it when the hops run
+  out. The keys in the envelope are only claims: the session inside is authenticated end to end and pinned to the key.
+- **Mesh** (`include/zephyr/mesh.hpp`). Channel 251, reliable. `Hello`: network tag (16-byte BLAKE2b of the name), limit, and the keys of
+  all known members. Both ends compute the union of the two lists and accept the link if it fits the lower limit; otherwise the
+  smaller side is told `NetworkFull`. `Record`: the member's age, then its signed statement (key, increasing number, left
+  flag, keys of its direct peers), flooded to every link. The signature covers the network tag. A link is used for routing when
+  both its ends state it; paths are the shortest in hops. Statements repeat every 10 s and expire after 35 s.
+  Two newcomers accepted at once at two ends: among members less than 5 s old the largest key gives way everywhere, whatever the
+  order of arrival, and is sent `Full`. This is cooperative: a member that lies can invent members and fill the network, or let
+  others in through itself, though honest members carry nothing for a key that is not a member. Two groups that merge within
+  those 5 s, or a link slower than that, can leave the two sides with different lists.
 - **STUN** (`include/zephyr/stun_server.hpp`). Binding requests only, rate limited per IP.
 - **Invitations** (`include/zephyr/invitation.hpp`). The issuer's Ed25519 signature over the holder's key, an optional
   audience key, an optional room, a validity window and an id; at most 253 bytes. A rendezvous server configured with
