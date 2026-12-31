@@ -508,6 +508,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
     unsigned compress_failures = 0;
     unsigned compress_skip = 0;
 
+    std::optional<Clock::time_point> close_by;  // disconnect() with a linger: close once drained, or then
     Reliability reliability;
     Unreliable unreliable;
     Staging stage;
@@ -666,6 +667,8 @@ public:
 
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options);
     void disconnect(PeerHandle handle);
+    void disconnect(PeerHandle handle, std::chrono::milliseconds linger);
+    bool drained(const Peer& peer) const;
     Result<void> send(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
     Result<void> send_now(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags, std::uint8_t channel);
     Result<void> enqueue(PeerHandle handle, std::span<const BufferView> parts, std::size_t total, SendFlags flags,

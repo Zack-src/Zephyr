@@ -673,3 +673,31 @@ ZTEST(a_peer_that_restarted_on_the_same_port_connects_at_once) {
     ZCHECK(ztest::wait_until([&] { return disconnected.load() == 1; }));
     ZCHECK_EQ(server.peers().size(), static_cast<std::size_t>(1));
 }
+
+ZTEST(a_lingering_disconnect_delivers_what_was_sent_before_it) {
+    for (const Transport transport : {Transport::Tcp, Transport::Udp}) {
+        Node server, client;
+        std::atomic<int> received{0};
+        std::atomic<bool> connected{false};
+        std::atomic<bool> closed{false};
+        server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { ++received; });
+        client.on_peer_connected([&](PeerHandle) { connected = true; });
+        client.on_peer_disconnected([&](PeerHandle, Error) { closed = true; });
+        ZCHECK(server.start() && client.start());
+        Endpoint to;
+        to.address = {127, 0, 0, 1};
+        to.port = server.port();
+        ConnectOptions options;
+        options.transport = transport;
+        const auto peer = client.connect(to, options);
+        ZCHECK(peer);
+        ZCHECK(ztest::wait_until([&] { return connected.load(); }));
+        const std::size_t size = transport == Transport::Tcp ? 1024 * 1024 : 32 * 1024;
+        const int count = transport == Transport::Tcp ? 16 : 100;
+        const std::vector<Byte> message(size, Byte{1});
+        for (int i = 0; i < count; ++i) ZCHECK(client.send_to(peer.value(), message, SendFlags::Reliable));
+        client.disconnect(peer.value(), std::chrono::seconds(10));
+        ZCHECK(ztest::wait_until([&] { return received.load() == count; }));
+        ZCHECK(ztest::wait_until([&] { return closed.load(); }));
+    }
+}

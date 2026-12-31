@@ -442,6 +442,10 @@ public:
                                          const ConnectOptions& options = {});
     bool is_relayed(PeerHandle peer) const;
     void disconnect(PeerHandle peer);
+    // disconnect() drops what has not left yet. This one closes once every reliable message already given to send_to has
+    // been delivered (TCP: handed to the socket), or after `linger`, whichever comes first. on_peer_disconnected fires
+    // then. stop() does not wait.
+    void disconnect(PeerHandle peer, std::chrono::milliseconds linger);
 
     Result<void> send_to(PeerHandle peer, std::span<const std::uint8_t> data, SendFlags flags = SendFlags::None,
                          std::uint8_t channel = 0);

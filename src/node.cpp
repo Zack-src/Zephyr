@@ -61,6 +61,7 @@ Result<PeerHandle> Node::connect(std::string_view address, const ConnectOptions&
 }
 
 void Node::disconnect(PeerHandle peer) { impl_->disconnect(peer); }
+void Node::disconnect(PeerHandle peer, std::chrono::milliseconds linger) { impl_->disconnect(peer, linger); }
 
 Result<void> Node::send_to(PeerHandle peer, std::span<const std::uint8_t> data, SendFlags flags,
                            std::uint8_t channel) {
@@ -471,6 +472,8 @@ int NodeImpl::poll_timeout(Clock::time_point now) const {
 
     for (const auto& [id, peer] : peers_) {
         if (peer->phase == Peer::Phase::Closing) continue;
+        // A lingering close is looked at often: what frees its last bytes (a TCP flush) need not wake the loop.
+        if (peer->close_by) consider((std::min)(*peer->close_by, now + 5ms));
         if (peer->phase != Peer::Phase::Established) {
             consider(peer->created + config_.handshake_timeout);
             if (peer->transport == Transport::Udp && !peer->handshake_packet.empty()) {
@@ -1078,6 +1081,11 @@ void NodeImpl::housekeeping(Clock::time_point now) {
         SendLock sending;
         if (peer->transport == Transport::Udp) sending = SendLock(peer->send_mutex);
 
+        if (peer->close_by && (now >= *peer->close_by || drained(*peer))) {
+            close_peer(*peer, Error::Closed);
+            continue;
+        }
+
         if (peer->transport == Transport::Tcp && peer->ready_bytes > 0 && peer->phase != Peer::Phase::Connecting) {
             request_flush(*peer);
         }
@@ -1315,6 +1323,29 @@ void NodeImpl::disconnect(PeerHandle handle) {
     }
     execute(box);
     wake();
+}
+
+void NodeImpl::disconnect(PeerHandle handle, std::chrono::milliseconds linger) {
+    bool lingering = false;
+    {
+        std::lock_guard lock(mutex_);
+        Peer* peer = find_peer(handle.id);
+        if (peer == nullptr || peer->phase == Peer::Phase::Closing) return;
+        if (peer->phase == Peer::Phase::Established && linger.count() > 0) {
+            peer->close_by = now() + linger;
+            lingering = true;
+        }
+    }
+    if (!lingering) return disconnect(handle);  // no session yet, or nothing to wait for
+    wake();
+}
+
+// Under mutex_ and, for UDP, the peer's send_mutex: whether everything given to send() has left (and, over UDP, has been
+// acknowledged). Queued and blocked entries are not told apart by peer: another peer's can hold the close back.
+bool NodeImpl::drained(const Peer& peer) const {
+    if (queued_entries_.load() != 0 || blocked_peers_.load() != 0) return false;
+    if (peer.transport == Transport::Tcp) return peer.queued_bytes == 0;
+    return peer.reliability.chunks.empty();
 }
 
 Result<void> NodeImpl::send(PeerHandle handle, std::span<const BufferView> parts, SendFlags flags,
