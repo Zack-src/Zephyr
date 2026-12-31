@@ -39,6 +39,7 @@
 #include <memory>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -150,8 +151,9 @@ public:
                 messages.push_back({it->second.peer, header(kCancel, id, 0)});
                 events.push_back(close_outgoing(it, Error::Closed));
             }
+            enqueue(messages);
         }
-        flush(messages);
+        flush();
         run(events);
     }
 
@@ -178,14 +180,15 @@ public:
                 case kCancel: drop_incoming(peer, id, Error::Closed, events); end_outgoing(peer, id, Error::Closed, events); break;
                 default: break;
             }
+            enqueue(messages);
         }
-        flush(messages);
+        flush();
         run(events);
         return true;
     }
 
-    // Retries sends that the node refused for lack of room (Error::WouldBlock). Call it from a timer if the node is
-    // under heavy pressure; acknowledgements restart a stalled transfer too.
+    // A message the node refuses for lack of room (Error::WouldBlock) is kept and sent later, in order: by this, or by
+    // the next transfer message handled. Call it from a timer on both ends if the node is under heavy pressure.
     void poll() {
         std::vector<Out> messages;
         std::vector<Event> events;
@@ -220,8 +223,9 @@ public:
                     }
                 }
             }
+            enqueue(messages);
         }
-        flush(messages);
+        flush();
         run(events);
     }
 
@@ -340,12 +344,42 @@ private:
         return id;
     }
 
-    void flush(std::vector<Out>& messages) {
-        for (Out& m : messages) {
-            if (const auto sent = node_.send_to(m.peer, m.data, SendFlags::Reliable, config_.channel); !sent) {
-                if (sent.error() != Error::WouldBlock) fail_peer_transfers(m.peer, sent.error());
+    // Under mutex_, in the same critical section that made the messages: the queue keeps the order they were made in.
+    void enqueue(std::vector<Out>& messages) {
+        for (Out& m : messages) backlog_.push_back(std::move(m));
+    }
+
+    // Sends what is queued, without mutex_. One thread at a time, so messages leave in order; a peer whose queue is full
+    // keeps its messages, and the others go on.
+    void flush() {
+        std::vector<std::pair<PeerHandle, Error>> failed;
+        {
+            std::lock_guard sending(send_mutex_);
+            std::vector<PeerHandle> blocked;
+            for (std::size_t i = 0;;) {
+                const Out* next = nullptr;  // stays valid: others only append, and only the holder of send_mutex_ erases
+                {
+                    std::lock_guard lock(mutex_);
+                    if (i >= backlog_.size()) break;
+                    next = &backlog_[i];
+                }
+                if (std::find(blocked.begin(), blocked.end(), next->peer) != blocked.end()) {
+                    ++i;
+                    continue;
+                }
+                const auto sent = node_.send_to(next->peer, next->data, SendFlags::Reliable, config_.channel);
+                if (!sent && sent.error() == Error::WouldBlock) {
+                    blocked.push_back(next->peer);
+                    ++i;
+                    continue;
+                }
+                if (!sent) failed.emplace_back(next->peer, sent.error());
+                std::lock_guard lock(mutex_);
+                backlog_.erase(backlog_.begin() + static_cast<std::ptrdiff_t>(i));
             }
         }
+        // Outside send_mutex_: the callbacks of the failed transfers may start new ones.
+        for (const auto& [peer, error] : failed) fail_peer_transfers(peer, error);
     }
     static void run(std::vector<Event>& events) {
         for (Event& e : events) e();
@@ -638,6 +672,8 @@ private:
     Node& node_;
     Config config_;
     mutable std::mutex mutex_;
+    std::mutex send_mutex_;  // taken before mutex_, by flush()
+    std::deque<Out> backlog_;  // under mutex_
     std::uint32_t next_id_ = 0;
     bool budget_started_ = false;
     std::chrono::steady_clock::time_point budget_time_{};

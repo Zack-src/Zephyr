@@ -826,3 +826,45 @@ ZTEST(several_files_share_a_bandwidth_budget_and_progress_together) {
     ZCHECK(gap < 400ms);
 }
 
+
+// The node takes only a few chunks at a time: what it refuses has to be kept and sent again, not lost.
+ZTEST(file_transfer_keeps_what_a_full_send_queue_refuses) {
+    NodeConfig narrow;
+    narrow.max_send_queue_bytes = 32 * 1024;
+    Node server, client(narrow);
+    FileTransfer::Config config;
+    config.chunk = 4096;
+    config.window = 1024 * 1024;
+    FileTransfer receiving(server), sending(client, config);
+    const fs::path dir = fs::temp_directory_path() / ("zephyr_backlog_" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    std::atomic<int> done{0};
+    std::atomic<int> failed{0};
+    receiving.on_offer([&](PeerHandle, const std::string& name, std::uint64_t) -> std::optional<fs::path> {
+        return dir / fs::path(name).filename();
+    });
+    server.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { receiving.handle(p, d, i); });
+    client.on_message([&](PeerHandle p, std::span<const Byte> d, MessageInfo i) { sending.handle(p, d, i); });
+    ZCHECK(server.start() && client.start());
+    const auto peer = client.connect(loopback(server.port()));
+    ZCHECK(peer);
+    ZCHECK(ztest::wait_until([&] { return static_cast<bool>(client.peer_identity(peer.value())); }));
+
+    const std::vector<Byte> data(1024 * 1024, Byte{7});
+    for (int i = 0; i < 4; ++i) {
+        ZCHECK(sending.send_buffer(peer.value(), "f" + std::to_string(i), data, [&](std::uint32_t, Result<void> r) {
+            if (!r) ++failed;
+            ++done;
+        }));
+    }
+    ZCHECK(ztest::wait_until([&] {
+        sending.poll();
+        receiving.poll();
+        return done.load() == 4;
+    }));
+    ZCHECK_EQ(failed.load(), 0);
+    client.stop();
+    server.stop();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
