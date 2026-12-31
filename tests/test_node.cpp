@@ -598,3 +598,21 @@ ZTEST(a_full_manual_inbox_ends_the_session_instead_of_losing_reliable_messages) 
         ZCHECK_EQ(closed_for_room.load(), 1);
     }
 }
+
+ZTEST(tcp_messages_carry_their_channel) {
+    Node server, client;
+    std::atomic<int> channel{-1};
+    server.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo info) { channel = info.channel; });
+    ZCHECK(server.start() && client.start());
+    Endpoint to;
+    to.address = {127, 0, 0, 1};
+    to.port = server.port();
+    ConnectOptions options;
+    options.transport = Transport::Tcp;
+    const auto peer = client.connect(to, options);
+    ZCHECK(peer);
+    const std::vector<Byte> message(8, Byte{1});
+    ZCHECK(ztest::wait_until([&] { return static_cast<bool>(client.send_to(peer.value(), message, SendFlags::None, 200)); }));
+    ZCHECK(ztest::wait_until([&] { return channel.load() >= 0; }));
+    ZCHECK_EQ(channel.load(), 200);
+}

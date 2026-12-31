@@ -1624,7 +1624,7 @@ Result<void> NodeImpl::send_now(PeerHandle handle, std::span<const BufferView> p
         } else {
             if (attempted) compress_feedback(*peer, packed_size.has_value());
             result = total > config_.max_message_size ? Result<void>(Error::MessageTooLarge)
-                                                      : stage_tcp(*peer, source, packed_size.has_value(), tcp);
+                                                      : stage_tcp(*peer, source, packed_size.has_value(), channel, tcp);
         }
     }
     if (tcp.ticket != nullptr) finish_tcp(tcp, source, flags, box);

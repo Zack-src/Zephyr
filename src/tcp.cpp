@@ -255,7 +255,8 @@ void NodeImpl::drive_flush(Peer& peer, Outbox& box) {
 }
 
 // Under the lock: reserves the frame and its nonce. finish_tcp() seals it once the lock is released.
-Result<void> NodeImpl::stage_tcp(Peer& peer, const MessageSource& source, bool compressed, TcpSend& out) {
+Result<void> NodeImpl::stage_tcp(Peer& peer, const MessageSource& source, bool compressed, std::uint8_t channel,
+                                  TcpSend& out) {
     const std::size_t size = source.size();
     const std::size_t total = kHeaderSize + size + kTagSize;
     if (peer.queued_bytes + total > config_.max_send_queue_bytes) return Error::WouldBlock;
@@ -264,7 +265,7 @@ Result<void> NodeImpl::stage_tcp(Peer& peer, const MessageSource& source, bool c
     out.ticket = &reserve_tx(peer, total);
     out.frame = out.ticket->block->buffer.data() + out.ticket->begin;
     out.size = size;
-    out.sequence = encode_sealed(peer, PacketKind::Data, compressed ? header_flags::kCompressed : 0, 0, out.frame, size);
+    out.sequence = encode_sealed(peer, PacketKind::Data, compressed ? header_flags::kCompressed : 0, channel, out.frame, size);
     out.keys = peer.tx.keys_for(out.sequence);
     out.peer = peer.shared_from_this();
     return {};

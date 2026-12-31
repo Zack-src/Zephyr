@@ -939,7 +939,7 @@ private:
     void request_flush(Peer& peer);
     void drive_flush(Peer& peer, Outbox& box);
     void consume_tx(Peer& peer, std::size_t bytes);
-    Result<void> stage_tcp(Peer& peer, const MessageSource& source, bool compressed, TcpSend& out);
+    Result<void> stage_tcp(Peer& peer, const MessageSource& source, bool compressed, std::uint8_t channel, TcpSend& out);
     void finish_tcp(TcpSend& job, const MessageSource& source, SendFlags flags, Outbox& box);
 
     void read_udp(bool waited);
