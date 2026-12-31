@@ -56,6 +56,10 @@ int main(void) {
     CHECK(strcmp(zephyr_status_string(ZEPHYR_OK), "ok") == 0);
     CHECK(strcmp(zephyr_status_string(ZEPHYR_ERR_TIMEOUT), "timeout") == 0);
     CHECK(strlen(zephyr_status_string(12345)) > 0);
+    for (i = ZEPHYR_ERR_INVALID_ARGUMENT; i <= ZEPHYR_ERR_NETWORK_FULL; ++i) {
+        CHECK(strlen(zephyr_status_string(i)) > 3);
+        CHECK(strcmp(zephyr_status_string(i), "unknown status") != 0);
+    }
 
     for (i = 0; i < 32; ++i) {
         seed_a[i] = (uint8_t)(i + 1);

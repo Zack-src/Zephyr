@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -179,7 +180,7 @@ const char* zephyr_status_string(int32_t status) {
     }
     if (status > ZEPHYR_OK && status <= ZEPHYR_ERR_NETWORK_FULL) {
         // The names of the C++ errors, by the same numbers as the Error enum.
-        static const std::string texts[] = {"invalid argument",
+        static const char* const texts[] = {"invalid argument",
                                             "node not running",
                                             "already running",
                                             "already connected",
@@ -202,8 +203,11 @@ const char* zephyr_status_string(int32_t status) {
                                             "rejected by the rendezvous server",
                                             "the room holds a different key than the expected peer's",
                                             "the server refused the invitation",
-                                            "the invitation does not allow meeting that peer"};
-        return texts[static_cast<std::size_t>(status) - 1].c_str();
+                                            "the invitation does not allow meeting that peer",
+                                            "too many peers",
+                                            "network full"};
+        static_assert(std::size(texts) == ZEPHYR_ERR_NETWORK_FULL, "one text per status");
+        return texts[static_cast<std::size_t>(status) - 1];
     }
     return "unknown status";
 }
