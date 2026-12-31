@@ -16,10 +16,13 @@
 //     files.send(peer, "big.iso", [](std::uint32_t id, Result<void> result) { ... });
 //
 // Flow control: the sender keeps at most `window` bytes not yet acknowledged by the receiver, so a slow receiver (or a
-// slow disk) does not make the sender queue a whole file in memory. Resume: if the destination file already exists and
-// is shorter than the offer, the receiver asks for the data from that offset on; a transfer that was cut starts again
-// where it stopped. End to end: the sender sends a 64-bit FNV-1a hash of the whole file, and the receiver reads its file
-// back and compares it, so a resume over a stale or damaged partial file ends with Error::ProtocolViolation instead of a
+// slow disk) does not make the sender queue a whole file in memory. Where it goes: the data is written beside the
+// destination, in "<destination>.zephyr-part", which takes the destination's name only once it is complete and verified:
+// a peer can neither truncate nor damage a file that is already there. An offer for a destination that exists is refused,
+// unless Config::overwrite lets a verified copy replace it. Resume: if the partial file of an earlier attempt is there
+// and not longer than the offer, the receiver asks for the data from that offset on. End to end: the sender sends a
+// 64-bit FNV-1a hash of the whole file, and the receiver reads its file back and compares it, so a resume over a stale or
+// damaged partial file ends with Error::ProtocolViolation (and removes it: the next attempt starts over) instead of a
 // silent bad copy. (FNV is a checksum, not authentication: the session already authenticates every message.)
 //
 // The offered name comes from the peer: the on_offer handler decides where the file goes and must not trust it (take
@@ -42,6 +45,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +65,10 @@ public:
         // transfer in turn, so several files progress together instead of one after the other. A budget needs poll()
         // called from a timer (every 10 to 50 ms): the acknowledgements alone do not refill it.
         std::uint64_t max_bytes_per_second = 0;
+        // May a received file replace one that is already at its destination? Otherwise such an offer is refused.
+        bool overwrite = false;
+        // Files one peer may be sending to us at a time (each holds an open file); more offers are refused.
+        std::size_t max_incoming_per_peer = 64;
     };
     // Where a transfer's bytes come from: fills `size` bytes of the source starting at `offset` (resume asks for any
     // offset the receiver already has, so it must be able to seek). false: the source failed.
@@ -269,6 +278,7 @@ public:
 
 private:
     static constexpr Byte kMagic = 0xF7;
+    static constexpr const char* kPartSuffix = ".zephyr-part";
     enum : Byte { kOffer, kAccept, kReject, kChunk, kAck, kFinish, kResult, kCancel };
 
     struct Out {
@@ -288,7 +298,8 @@ private:
     };
     struct Incoming {
         std::fstream file;
-        std::filesystem::path path;
+        std::filesystem::path path;  // the destination
+        std::filesystem::path part;  // where the data is until it is verified
         std::uint64_t size = 0;
         std::uint64_t received = 0;
         std::uint64_t acked = 0;
@@ -411,24 +422,43 @@ private:
     void on_offer_message(PeerHandle peer, std::uint32_t id, BufferView body, std::vector<Out>& messages,
                           std::vector<Event>& events) {
         const auto refuse = [&] { messages.push_back({peer, header(kReject, id, 0)}); };
-        if (body.size() < 12 || !offer_ || incoming_[peer].count(id)) return refuse();
+        if (body.size() < 12 || !offer_) return refuse();
+        if (const auto known = incoming_.find(peer); known != incoming_.end()) {
+            if (known->second.count(id) != 0 || known->second.size() >= config_.max_incoming_per_peer) return refuse();
+        }
         const std::uint64_t size = load_le64(body.data());
         const std::uint32_t window = load_le32(body.data() + 8);
         const std::string name(reinterpret_cast<const char*>(body.data() + 12), body.size() - 12);
-        const auto path = offer_(peer, name, size);
+        // The system would stop reading the name at a zero byte: what is checked and what is opened would differ.
+        if (name.find('\0') != std::string::npos) return refuse();
+        std::optional<std::filesystem::path> path;
+        try {
+            path = offer_(peer, name, size);
+        } catch (const std::system_error&) {
+            // std::filesystem throws on a name it cannot convert, and the peer chose the name: it must not end the program.
+        }
         if (!path) return refuse();
 
-        // Resume from what is already on disk when it is a proper prefix candidate; a longer file starts over.
+        // A name that ends like a partial file could be the partial file of another transfer.
+        if (!path->has_filename() || names_part(*path)) return refuse();
         std::error_code ec;
-        std::uint64_t have = std::filesystem::exists(*path, ec) ? std::filesystem::file_size(*path, ec) : 0;
+        const bool taken = std::filesystem::exists(*path, ec);
+        if (ec || (taken && (!config_.overwrite || !std::filesystem::is_regular_file(*path, ec)))) return refuse();
+        std::filesystem::path part = *path;
+        part += kPartSuffix;
+        if (being_received(part)) return refuse();  // two writers would damage each other's data
+
+        // Resume from the partial file when it can be a prefix of the offer; a longer one starts over.
+        std::uint64_t have = std::filesystem::exists(part, ec) ? std::filesystem::file_size(part, ec) : 0;
         if (ec || have > size) have = 0;
         Incoming in;
         in.path = *path;
+        in.part = part;
         in.size = size;
         in.received = in.acked = have;
         in.ack_every = std::max<std::uint64_t>(window / 4, 1);  // the sender's window, not ours
         const auto mode = have > 0 ? (std::ios::in | std::ios::out | std::ios::binary) : (std::ios::out | std::ios::binary | std::ios::trunc);
-        in.file.open(*path, mode);
+        in.file.open(part, mode);
         if (!in.file) return refuse();
         in.file.seekp(static_cast<std::streamoff>(have));
         incoming_[peer].emplace(id, std::move(in));
@@ -436,6 +466,40 @@ private:
         store_le64(accept.data() + 6, have);
         messages.push_back({peer, std::move(accept)});
         if (progress_) events.push_back([cb = progress_, id, have, size] { cb(id, have, size, true); });
+    }
+
+    // Compared on the native characters, in any case and without the trailing dots and spaces Windows ignores: a
+    // conversion to a narrow string can throw.
+    static bool names_part(const std::filesystem::path& path) {
+        const auto& text = path.native();
+        const std::string_view suffix(kPartSuffix);
+        std::size_t end = text.size();
+        while (end > 0 && (text[end - 1] == '.' || text[end - 1] == ' ')) --end;
+        if (end < suffix.size()) return false;
+        for (std::size_t i = 0; i < suffix.size(); ++i) {
+            auto c = text[end - suffix.size() + i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<decltype(c)>(c - 'A' + 'a');
+            if (c != static_cast<decltype(c)>(suffix[i])) return false;
+        }
+        return true;
+    }
+
+    bool being_received(const std::filesystem::path& part) const {
+        for (const auto& [peer, transfers] : incoming_) {
+            for (const auto& [id, in] : transfers) {
+                std::error_code ec;
+                if (in.part == part || std::filesystem::equivalent(in.part, part, ec)) return true;
+            }
+        }
+        return false;
+    }
+
+    // The verified data takes its place. Error::None, or why it could not.
+    Error settle(const Incoming& in) const {
+        std::error_code ec;
+        if (!config_.overwrite && std::filesystem::exists(in.path, ec)) return Error::PeerNotAllowed;  // appeared meanwhile
+        std::filesystem::rename(in.part, in.path, ec);
+        return ec ? Error::SocketFailure : Error::None;
     }
 
     void on_accept(PeerHandle peer, std::uint32_t id, BufferView body, std::vector<Out>& messages,
@@ -549,8 +613,15 @@ private:
         in.file.flush();
         in.file.close();
         const bool complete = in.received == in.size;
-        const auto actual = complete ? hash_file(in.path) : std::nullopt;
-        const bool ok = actual && *actual == expected;
+        const auto actual = complete ? hash_file(in.part) : std::nullopt;
+        Error outcome = Error::ProtocolViolation;
+        if (actual && *actual == expected) {
+            outcome = settle(in);
+        } else if (complete) {
+            std::error_code ec;
+            std::filesystem::remove(in.part, ec);  // all there and wrong: resuming from it would fail for ever
+        }
+        const bool ok = outcome == Error::None;
         std::vector<Byte> result = header(kResult, id, 1);
         result[6] = ok ? 1 : 0;
         messages.push_back({peer, std::move(result)});
@@ -558,8 +629,8 @@ private:
         peer_it->second.erase(it);
         if (peer_it->second.empty()) incoming_.erase(peer_it);
         if (received_) {
-            events.push_back([cb = received_, peer, id, path, ok] {
-                cb(peer, id, path, ok ? Result<void>() : Result<void>(Error::ProtocolViolation));
+            events.push_back([cb = received_, peer, id, path, outcome] {
+                cb(peer, id, path, outcome == Error::None ? Result<void>() : Result<void>(outcome));
             });
         }
     }

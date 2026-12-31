@@ -492,7 +492,8 @@ namespace {
 namespace fs = std::filesystem;
 
 struct TransferPair {
-    explicit TransferPair(FileTransfer::Config config = small_window()) : receiver_files(server), sender_files(client, config) {
+    explicit TransferPair(FileTransfer::Config config = small_window(), bool overwrite = false, std::size_t max_incoming = 64)
+        : receiver_files(server, receiving(overwrite, max_incoming)), sender_files(client, config) {
         dir = fs::temp_directory_path() / ("zephyr_transfer_" + std::to_string(std::random_device{}()));
         fs::create_directories(dir);
         server.on_peer_connected([this](PeerHandle) { server_connected = true; });
@@ -510,6 +511,12 @@ struct TransferPair {
     ~TransferPair() {
         std::error_code ec;
         fs::remove_all(dir, ec);
+    }
+    static FileTransfer::Config receiving(bool overwrite, std::size_t max_incoming) {
+        FileTransfer::Config config;
+        config.overwrite = overwrite;
+        config.max_incoming_per_peer = max_incoming;
+        return config;
     }
     static FileTransfer::Config small_window() {
         FileTransfer::Config config;
@@ -589,7 +596,7 @@ ZTEST(a_cut_transfer_resumes_from_the_partial_file) {
         std::ifstream in(source, std::ios::binary);
         std::vector<char> head(300 * 1000);
         in.read(head.data(), static_cast<std::streamsize>(head.size()));
-        std::ofstream(pair.dir / "in" / "resume.bin", std::ios::binary).write(head.data(), static_cast<std::streamsize>(head.size()));
+        std::ofstream(pair.dir / "in" / "resume.bin.zephyr-part", std::ios::binary).write(head.data(), static_cast<std::streamsize>(head.size()));
     }
     std::atomic<std::uint64_t> first_progress{~0ull};
     pair.receiver_files.on_progress([&](std::uint32_t, std::uint64_t done, std::uint64_t, bool incoming) {
@@ -608,7 +615,7 @@ ZTEST(a_damaged_partial_file_is_caught_by_the_final_check) {
     ZCHECK(pair.open());
     const fs::path source = pair.make_file("bad.bin", 256 * 1024, 3);
     {
-        std::ofstream out(pair.dir / "in" / "bad.bin", std::ios::binary);
+        std::ofstream out(pair.dir / "in" / "bad.bin.zephyr-part", std::ios::binary);
         const std::vector<char> junk(100 * 1024, 'x');  // not a prefix of the source
         out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
     }
@@ -621,6 +628,78 @@ ZTEST(a_damaged_partial_file_is_caught_by_the_final_check) {
     ZCHECK(ztest::wait_until([&] { return done.load() == 1; }, 10s));
     ZCHECK_EQ(error.load(), static_cast<int>(Error::ProtocolViolation));
     ZCHECK_EQ(pair.received_error.load(), static_cast<int>(Error::ProtocolViolation));
+
+    // The bad data is gone, not in the way: the same file arrives at the next attempt.
+    ZCHECK(!fs::exists(pair.dir / "in" / "bad.bin"));
+    ZCHECK(pair.sender_files.send(pair.to_server, source, [&](std::uint32_t, Result<void> r) { if (r) ++done; }));
+    ZCHECK(ztest::wait_until([&] { return done.load() == 2; }, 10s));
+    ZCHECK(same_file(source, pair.dir / "in" / "bad.bin"));
+}
+
+// What a peer offers must never cost the receiver a file it already has, whatever the size, the content or the outcome.
+ZTEST(an_offer_cannot_truncate_or_damage_an_existing_file) {
+    for (const bool overwrite : {false, true}) {
+        TransferPair pair(TransferPair::small_window(), overwrite);
+        ZCHECK(pair.open());
+        const fs::path original = pair.make_file("original.bin", 5000, 1);
+        const fs::path target = pair.dir / "in" / "precious.bin";
+        fs::copy_file(original, target);
+        const auto send = [&](std::size_t size, std::uint64_t hash) {
+            std::atomic<int> error{-1};
+            const std::vector<Byte> data(size, 0x41);
+            const auto source = [&](std::uint64_t, Byte* out, std::size_t n) { std::fill_n(out, n, Byte{0x41}); return true; };
+            ZCHECK(pair.sender_files.send_stream(pair.to_server, "precious.bin", size, hash != 0 ? hash : FileTransfer::hash_bytes(data),
+                                                 source, [&](std::uint32_t, Result<void> r) { error = static_cast<int>(r.error()); }));
+            ZCHECK(ztest::wait_until([&] { return error.load() != -1; }, 10s));
+            return static_cast<Error>(error.load());
+        };
+        for (const std::size_t size : {std::size_t{0}, std::size_t{100}, std::size_t{5000}, std::size_t{9000}}) {
+            ZCHECK_EQ(send(size, 1234), overwrite ? Error::ProtocolViolation : Error::PeerNotAllowed);  // a wrong checksum
+            ZCHECK(same_file(original, target));
+        }
+        // A good copy replaces it only where the application said so.
+        ZCHECK_EQ(send(100, 0), overwrite ? Error::None : Error::PeerNotAllowed);
+        ZCHECK_EQ(fs::file_size(target), static_cast<std::uintmax_t>(overwrite ? 100 : 5000));
+        ZCHECK(!fs::exists(pair.dir / "in" / "precious.bin.zephyr-part"));
+    }
+}
+
+ZTEST(offers_that_clash_or_pile_up_are_refused) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    std::atomic<int> refused{0};
+    pair.client.on_message([&](PeerHandle, std::span<const Byte> d, MessageInfo) { if (d.size() >= 2 && d[1] == 2) ++refused; });
+    const auto offer = [&](std::uint32_t id, const std::string& name) {
+        std::vector<Byte> m(18 + name.size());
+        m[0] = 0xF7;
+        store_le32(m.data() + 2, id);
+        store_le64(m.data() + 6, 1000);
+        std::copy(name.begin(), name.end(), m.begin() + 18);
+        ZCHECK(pair.client.send_to(pair.to_server, m, SendFlags::Reliable));
+    };
+    offer(1, "same.bin");
+    offer(2, "same.bin");              // already being written
+    offer(3, "other.bin.zephyr-part");  // would be another transfer's partial file
+    offer(4, "other.bin.ZEPHYR-PART. ");
+    offer(5, std::string("cut\0short", 9));  // the system would open "cut"
+    ZCHECK(ztest::wait_until([&] { return refused.load() == 4; }));
+    ZCHECK_EQ(pair.receiver_files.active(), static_cast<std::size_t>(1));
+    for (std::uint32_t id = 10; id < 110; ++id) offer(id, std::to_string(id));
+    ZCHECK(ztest::wait_until([&] { return refused.load() == 4 + 100 - 63; }));
+    ZCHECK_EQ(pair.receiver_files.active(), static_cast<std::size_t>(64));
+}
+
+ZTEST(a_name_the_system_cannot_represent_is_refused_not_fatal) {
+    TransferPair pair;
+    ZCHECK(pair.open());
+    pair.receiver_files.on_offer([](PeerHandle, const std::string&, std::uint64_t) -> std::optional<fs::path> {
+        throw std::system_error(std::make_error_code(std::errc::illegal_byte_sequence));  // what fs::path(name) does
+    });
+    std::atomic<int> error{-1};
+    ZCHECK(pair.sender_files.send_buffer(pair.to_server, "x", std::vector<Byte>(10),
+                                         [&](std::uint32_t, Result<void> r) { error = static_cast<int>(r.error()); }));
+    ZCHECK(ztest::wait_until([&] { return error.load() != -1; }, 10s));
+    ZCHECK_EQ(error.load(), static_cast<int>(Error::PeerNotAllowed));
 }
 
 ZTEST(an_offer_without_a_handler_or_a_file_is_refused) {
@@ -642,7 +721,7 @@ ZTEST(an_offer_without_a_handler_or_a_file_is_refused) {
 }
 
 ZTEST(hostile_transfer_messages_do_not_hurt_the_receiver) {
-    TransferPair pair;
+    TransferPair pair(TransferPair::small_window(), false, 4096);  // the noise opens files too: room for the real one
     ZCHECK(pair.open());
     std::mt19937 rng(9);
     for (int i = 0; i < 2000; ++i) {
