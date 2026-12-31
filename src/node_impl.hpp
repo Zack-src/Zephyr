@@ -66,6 +66,13 @@ inline constexpr std::size_t kMaxStoredBytes = 16 * 1024 * 1024;
 // Messages a receiver holds ahead of the next one it can deliver, per channel and ordering: more than a sender can
 // have outstanding.
 inline constexpr std::uint32_t kMaxReceiveAhead = 2 * kMaxChunks;
+// What a session may make its receiver hold: messages ahead of their turn, incomplete ones, and the numbers of the
+// unordered ones already delivered. An honest sender cannot have more than kMaxChunks pieces and kMaxStoredBytes
+// outstanding; the slack covers a message whose first pieces were already acknowledged, and buffers sized for full
+// pieces (at most about three times the bytes of the smallest fragmented messages). A peer that goes past either is
+// not honest, and its session ends: dropping instead would stall it, its packets being acknowledged already.
+inline constexpr std::size_t kMaxHeldPieces = kMaxChunks + 2 * frames::kMaxPieces;
+inline constexpr std::size_t kMaxHeldBytes = 4 * kMaxStoredBytes;
 // Received packet numbers older than this behind the largest are no longer acknowledged: the sender has long since
 // declared them lost by its packet threshold.
 inline constexpr std::uint64_t kAckHistory = 4096;
@@ -91,6 +98,10 @@ inline constexpr auto kTailProbeSlack = 100us;
 inline constexpr auto kInitialRto = 200ms;
 inline constexpr auto kMaxRto = 1000ms;
 inline constexpr auto kAssemblyTimeout = 1000ms;
+// An unauthenticated handshake answered this long ago may be replaced by another one from the same address.
+inline constexpr auto kHandshakeReplaceAfter = 1000ms;
+// Answers to control packets may go this far past NodeConfig::max_send_queue_bytes before a TCP session is closed.
+inline constexpr std::size_t kControlQueueSlack = 64 * 1024;
 inline constexpr auto kDirectFlushSpacing = 50us;
 // How long the loop may keep a Deferred packet less than half full open during a flood (see drain_deferred).
 inline constexpr auto kDeferredCoalesce = 50us;
@@ -302,6 +313,9 @@ struct Reliability {
     unsigned unacked = 0;
     Clock::time_point ack_deadline;
     std::array<std::unique_ptr<ChannelRx>, 256> channels;
+    std::size_t held_pieces = 0;  // see kMaxHeldPieces and kMaxHeldBytes
+    std::size_t held_bytes = 0;
+    bool overrun = false;  // past one of them: deliver_pending closes the session
     ChannelRx& channel(std::uint8_t id) {
         if (!channels[id]) channels[id] = std::make_unique<ChannelRx>();
         return *channels[id];
@@ -956,6 +970,7 @@ private:
     Identity identity_;
     BufferPool pool_;
     BufferPool datagram_pool_;
+    BufferPool assembly_pool_{kMaxDatagram + 64, 0, 64};  // messages in pieces: blocks of about their size
 
     mutable std::recursive_mutex mutex_;
     std::shared_mutex io_mutex_;

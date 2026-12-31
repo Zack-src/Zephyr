@@ -94,7 +94,10 @@ void NodeImpl::process_frames(Peer& peer) {
 
         Byte* frame = peer.rx_buffer.data() + peer.rx_begin;
         const auto header = decode_header(BufferView(frame, kHeaderSize));
-        if (!header || header->length > config_.max_message_size + kFrameOverhead) {
+        // Before the session has keys, the only frames are handshake frames: cap the length at kHandshakeMaxBody so a
+        // pre-auth peer cannot make ensure_rx_space allocate up to max_message_size (a cheap memory-exhaustion vector).
+        const std::size_t limit = peer.keys_ready ? config_.max_message_size + kFrameOverhead : kHandshakeMaxBody;
+        if (!header || header->length > limit) {
             std::lock_guard lock(mutex_);
             Scope scope(*this, loop_outbox_);
             return close_peer(peer, Error::ProtocolViolation);
@@ -141,7 +144,7 @@ void NodeImpl::handle_frame(Peer& peer, Byte* frame, const PacketHeader& header)
         // Before the lock: a thread calling send() does not wait for a large message to be inflated.
         const Byte* body = frame + kHeaderSize;
         const std::size_t original = load_le32(body);
-        if (original <= config_.max_message_size) {
+        if (original <= config_.max_message_size && compression::plausible(size - 4, original)) {
             owned = original <= datagram_pool_.block_size() ? datagram_pool_.acquire(original) : pool_.acquire(original);
             const auto inflated = compression::decompress(BufferView(body + 4, size - 4), MutableBufferView(owned.data(), original));
             const bool ok = inflated && inflated.value() == original;

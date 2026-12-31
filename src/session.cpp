@@ -317,6 +317,11 @@ void NodeImpl::on_opened(Peer& peer, const PacketHeader& header, Opened opened, 
         return;
     }
 
+    // Answers to a peer that asks and never reads: send() stops at the limit, control packets get a little more.
+    if (stream && peer.queued_bytes > config_.max_send_queue_bytes + kControlQueueSlack) {
+        return close_peer(peer, Error::ProtocolViolation);
+    }
+
     const std::size_t size = header.length - kTagSize;
     peer.last_rx = now();
     if (peer.phase == Peer::Phase::Handshaking && (peer.initiator || peer.resumed)) {
@@ -712,6 +717,11 @@ void NodeImpl::deliver_pending() {
     for (const frames::Message& message : rx_messages_) {
         if (peer.phase != Peer::Phase::Established) return;
         on_message(peer, message, pending.sequence, duplicate);
+        if (peer.reliability.overrun) {
+            std::lock_guard lock(mutex_);
+            Scope scope(*this, loop_outbox_);
+            return close_peer(peer, Error::ProtocolViolation);
+        }
     }
     if (!pending.eliciting) return;
     // A packet out of order, or a piece received before, asks for an ack at once: the sender may be repairing a loss.
@@ -728,6 +738,42 @@ std::uint8_t delivery_flags(std::uint8_t frame_flags) {
     if (frame_flags & frames::flags::kCompressed) out |= header_flags::kCompressed;
     if (frame_flags & frames::flags::kReliable) out |= header_flags::kReliable;
     return out;
+}
+
+}  // namespace
+
+namespace {
+
+// Takes room for `pieces` and `bytes` more in what a session holds (kMaxHeldPieces); false, and overrun, past the limit.
+bool hold(Reliability& rel, std::size_t pieces, std::size_t bytes) {
+    if (rel.held_pieces + pieces > kMaxHeldPieces || rel.held_bytes + bytes > kMaxHeldBytes) {
+        rel.overrun = true;
+        return false;
+    }
+    rel.held_pieces += pieces;
+    rel.held_bytes += bytes;
+    return true;
+}
+
+void let_go(Reliability& rel, std::size_t pieces, std::size_t bytes) {
+    rel.held_pieces -= std::min(rel.held_pieces, pieces);
+    rel.held_bytes -= std::min(rel.held_bytes, bytes);
+}
+
+std::uint16_t pieces_of(const frames::Message& message) {
+    return (message.flags & frames::flags::kFragment) != 0 ? message.count : std::uint16_t{1};
+}
+
+std::size_t capacity_for(const frames::Message& message) {
+    const std::size_t pieces = pieces_of(message);
+    return pieces == 1 ? message.length : pieces * kFullPiece;
+}
+
+// The assembly of the message in `table`, made and accounted for if this is its first piece; null past the limit.
+Assembly* assembly_for(Reliability& rel, std::map<std::uint32_t, Assembly>& table, const frames::Message& message) {
+    if (const auto found = table.find(message.id); found != table.end()) return &found->second;
+    if (!hold(rel, pieces_of(message), capacity_for(message))) return nullptr;
+    return &table[message.id];
 }
 
 }  // namespace
@@ -751,7 +797,8 @@ void NodeImpl::on_message(Peer& peer, const frames::Message& message, std::uint6
     const bool fragment = (message.flags & frames::flags::kFragment) != 0;
 
     if (message.flags & frames::flags::kReliable) {
-        ChannelRx& rx = peer.reliability.channel(channel);
+        Reliability& rel = peer.reliability;
+        ChannelRx& rx = rel.channel(channel);
         if (message.flags & frames::flags::kUnordered) {
             const std::uint32_t ahead = message.id - rx.unordered_floor;
             if (static_cast<std::int32_t>(ahead) < 0 || rx.unordered_done.contains(message.id)) {
@@ -762,7 +809,9 @@ void NodeImpl::on_message(Peer& peer, const frames::Message& message, std::uint6
             if (!fragment) {
                 deliver(peer, flags, channel, sequence, message.data, message.length);
             } else {
-                Assembly& assembly = rx.unordered[message.id];
+                Assembly* const slot = assembly_for(rel, rx.unordered, message);
+                if (slot == nullptr) return;
+                Assembly& assembly = *slot;
                 if (!receive_piece(assembly, message, message.flags, sequence)) {
                     duplicate = true;
                     return;
@@ -770,15 +819,17 @@ void NodeImpl::on_message(Peer& peer, const frames::Message& message, std::uint6
                 if (!assembly.complete()) return;
                 Assembly done = std::move(assembly);
                 rx.unordered.erase(message.id);
+                let_go(rel, done.count, done.capacity);
                 if (done.tiled()) deliver(peer, flags, channel, done.sequence, done.buffer.data(), done.size);
             }
             if (message.id == rx.unordered_floor) {
                 ++rx.unordered_floor;
                 while (!rx.unordered_done.empty() && *rx.unordered_done.begin() == rx.unordered_floor) {
                     rx.unordered_done.erase(rx.unordered_done.begin());
+                    let_go(rel, 1, 0);
                     ++rx.unordered_floor;
                 }
-            } else {
+            } else if (hold(rel, 1, 0)) {
                 rx.unordered_done.insert(message.id);
             }
             return;
@@ -792,16 +843,26 @@ void NodeImpl::on_message(Peer& peer, const frames::Message& message, std::uint6
         if (ahead >= kMaxReceiveAhead) return;
         if (ahead == 0 && !fragment) {
             deliver(peer, flags, channel, sequence, message.data, message.length);
+            // Pieces of the same message sent before (no honest sender does both) would never be looked at again.
+            if (const auto stale = rx.ordered.find(message.id); stale != rx.ordered.end()) {
+                let_go(rel, stale->second.count, stale->second.capacity);
+                rx.ordered.erase(stale);
+            }
             ++rx.next;
-        } else if (!receive_piece(rx.ordered[message.id], message, message.flags, sequence)) {
-            duplicate = true;
-            return;
+        } else {
+            Assembly* const slot = assembly_for(rel, rx.ordered, message);
+            if (slot == nullptr) return;
+            if (!receive_piece(*slot, message, message.flags, sequence)) {
+                duplicate = true;
+                return;
+            }
         }
         while (peer.phase == Peer::Phase::Established) {
             const auto next = rx.ordered.find(rx.next);
             if (next == rx.ordered.end() || !next->second.complete()) break;
             Assembly done = std::move(next->second);
             rx.ordered.erase(next);
+            let_go(rel, done.count, done.capacity);
             ++rx.next;
             if (done.tiled()) {
                 deliver(peer, delivery_flags(done.flags), channel, done.sequence, done.buffer.data(), done.size);
@@ -855,7 +916,7 @@ void NodeImpl::on_message(Peer& peer, const frames::Message& message, std::uint6
 bool NodeImpl::receive_piece(Assembly& assembly, const frames::Message& message, std::uint8_t flags,
                              std::uint64_t sequence) {
     const bool fragment = (message.flags & frames::flags::kFragment) != 0;
-    const std::uint16_t count = fragment ? message.count : 1;
+    const std::uint16_t count = pieces_of(message);
     const std::uint16_t index = fragment ? message.index : 0;
     const std::size_t offset = fragment ? message.offset : 0;
     if (assembly.count == 0) {
@@ -864,9 +925,9 @@ bool NodeImpl::receive_piece(Assembly& assembly, const frames::Message& message,
         assembly.channel = message.channel;
         assembly.sequence = sequence;
         assembly.created = Clock::now();
-        assembly.capacity = count == 1 ? message.length : count * kFullPiece;
+        assembly.capacity = capacity_for(message);
         assembly.buffer = assembly.capacity <= datagram_pool_.block_size() ? datagram_pool_.acquire(assembly.capacity)
-                                                                           : pool_.acquire(assembly.capacity);
+                                                                           : assembly_pool_.acquire(assembly.capacity);
         if (count > 1) assembly.bounds.assign(2 * static_cast<std::size_t>(count), 0);
     }
     if (assembly.count != count || assembly.have[index]) return false;
@@ -913,7 +974,7 @@ void NodeImpl::deliver(Peer& peer, std::uint8_t flags, std::uint8_t channel, std
         // UDP: this runs without mutex_ (see deliver_pending).
         if (size < 4) return violation(peer);
         const std::size_t original = load_le32(data);
-        if (original > config_.max_message_size) return violation(peer);
+        if (original > config_.max_message_size || !compression::plausible(size - 4, original)) return violation(peer);
         event.data = original <= datagram_pool_.block_size() ? datagram_pool_.acquire(original) : pool_.acquire(original);
         const auto inflated = compression::decompress(BufferView(data + 4, size - 4), MutableBufferView(event.data.data(), original));
         if (!inflated || inflated.value() != original) {
