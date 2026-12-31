@@ -145,7 +145,7 @@ inline void rendezvous(const std::uint8_t* data, std::size_t size) {
     // The server, fed the input as a datagram, with and without the invitation requirement.
     for (const bool secured : {false, true}) {
         RendezvousConfig config;
-        if (secured) config.trusted_issuers = {fixed_identity(0).public_key()};
+        if (secured) config.trusted_issuers.push_back(fixed_identity(0).public_key());
         RendezvousServer server(config);
         std::vector<RendezvousDatagram> out;
         const auto now = RendezvousServer::Clock::now();
