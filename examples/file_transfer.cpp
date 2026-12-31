@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -63,19 +64,31 @@ int receive(std::uint16_t port, const fs::path& directory) {
                 const std::size_t name_length = data[9] | (data[10] << 8);
                 if (data.size() != 11 + name_length) return;
                 const std::string raw(reinterpret_cast<const char*>(data.data() + 11), name_length);
-                const fs::path name = fs::path(raw).filename();
-                if (name.empty() || name == "." || name == "..") return;
-
-                transfer.path = directory / name;
+                // Anyone who connects may send: the name stays in the directory and never replaces a file.
+                transfer = Incoming{};
+                if (raw.find('\0') != std::string::npos) return;
+                std::string shown;
+                try {
+                    const fs::path name = fs::path(raw).filename();
+                    if (name.empty() || name == "." || name == "..") return;
+                    transfer.path = directory / name;
+                    shown = transfer.path.string();
+                } catch (const std::system_error&) {
+                    return;  // a name this system cannot represent
+                }
+                std::error_code ec;
+                if (fs::exists(transfer.path, ec) || ec) {
+                    std::cout << "refused " << shown << ": already there\n";
+                    return;
+                }
                 transfer.file.open(transfer.path, std::ios::binary | std::ios::trunc);
                 transfer.expected = size;
-                transfer.received = 0;
                 transfer.started = std::chrono::steady_clock::now();
-                std::cout << "receiving " << transfer.path.string() << " (" << size << " bytes)\n";
+                std::cout << "receiving " << shown << " (" << size << " bytes)\n";
                 break;
             }
             case kChunk:
-                if (!transfer.file.is_open()) return;
+                if (!transfer.file.is_open() || data.size() - 1 > transfer.expected - transfer.received) return;
                 transfer.file.write(reinterpret_cast<const char*>(data.data() + 1),
                                     static_cast<std::streamsize>(data.size() - 1));
                 transfer.received += data.size() - 1;
