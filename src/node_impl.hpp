@@ -661,6 +661,7 @@ public:
 
     Result<void> start();
     void stop();
+    bool orphan();  // true: called on the network thread, which now owns this object
     bool running() const noexcept { return running_; }
 
     Result<PeerHandle> connect(const Endpoint& endpoint, const ConnectOptions& options);
@@ -816,7 +817,7 @@ private:
         std::size_t size = 0;
     } rx_inflated_;
     void dispatch_events();
-    static void invoke(Event& event, const Callbacks& callbacks);
+    void invoke(Event& event, const Callbacks& callbacks);
 
     Peer& create_peer(Transport transport, const Endpoint& remote, bool initiator);
     Peer* find_peer(PeerId id) const;
@@ -1017,6 +1018,7 @@ private:
     std::mutex wake_mutex_;
     std::mutex lifecycle_mutex_;
     std::thread thread_;
+    std::atomic<bool> orphaned_{false};  // the Node is gone: the thread deletes this when its loop ends
     std::atomic<std::thread::id> loop_thread_id_{};
     std::atomic<bool> running_{false};
     std::atomic<bool> wake_pending_{false};

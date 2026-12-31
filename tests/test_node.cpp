@@ -616,3 +616,24 @@ ZTEST(tcp_messages_carry_their_channel) {
     ZCHECK(ztest::wait_until([&] { return channel.load() >= 0; }));
     ZCHECK_EQ(channel.load(), 200);
 }
+
+ZTEST(a_node_may_be_destroyed_by_its_own_callback) {
+    Node server;
+    std::atomic<bool> gone{false};
+    server.on_peer_disconnected([&](PeerHandle, Error) { gone = true; });
+    ZCHECK(server.start());
+    auto* client = new Node();
+    std::atomic<bool> destroyed{false};
+    client->on_peer_connected([&, client](PeerHandle) {
+        delete client;
+        destroyed = true;
+    });
+    ZCHECK(client->start());
+    Endpoint to;
+    to.address = {127, 0, 0, 1};
+    to.port = server.port();
+    ZCHECK(client->connect(to));
+    ZCHECK(ztest::wait_until([&] { return destroyed.load(); }));
+    // The thread it left behind closes its sessions as stop() would.
+    ZCHECK(ztest::wait_until([&] { return gone.load(); }));
+}

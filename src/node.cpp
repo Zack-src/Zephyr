@@ -24,7 +24,10 @@
 namespace zephyr {
 
 Node::Node(NodeConfig config) : impl_(std::make_unique<detail::NodeImpl>(std::move(config))) {}
-Node::~Node() = default;
+Node::~Node() {
+    // Destroyed by one of its own callbacks: the network thread is under our feet. It takes the node over.
+    if (impl_ && impl_->orphan()) (void)impl_.release();
+}
 
 void Node::on_peer_connected(PeerCallback callback) { impl_->set_on_connected(std::move(callback)); }
 void Node::on_peer_disconnected(DisconnectCallback callback) { impl_->set_on_disconnected(std::move(callback)); }
@@ -319,7 +322,8 @@ Result<void> NodeImpl::bind_sockets(const Endpoint& requested) {
 
 Result<void> NodeImpl::start() {
     std::lock_guard lifecycle(lifecycle_mutex_);
-    if (running_) return Error::AlreadyRunning;
+    // Also from a callback that just called stop(): the thread cannot join itself.
+    if (running_ || thread_.get_id() == std::this_thread::get_id()) return Error::AlreadyRunning;
     if (thread_.joinable()) thread_.join();
 
     {
@@ -376,8 +380,19 @@ Result<void> NodeImpl::start() {
         running_ = true;
     }
 
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([this] {
+        run();
+        if (orphaned_) delete this;
+    });
     return {};
+}
+
+bool NodeImpl::orphan() {
+    if (thread_.get_id() != std::this_thread::get_id()) return false;
+    orphaned_ = true;  // no callback from here on: what they capture may be gone with the node
+    running_ = false;
+    thread_.detach();
+    return true;
 }
 
 void NodeImpl::stop() {
@@ -493,6 +508,7 @@ void NodeImpl::emit_message(const Peer& peer, Event&& event) {
 }
 
 void NodeImpl::invoke(Event& event, const Callbacks& callbacks) {
+    if (orphaned_) return;
     switch (event.kind) {
         case Event::Kind::Connected:
             if (callbacks.connected) callbacks.connected(event.peer);

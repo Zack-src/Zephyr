@@ -405,6 +405,8 @@ public:
     explicit Node(NodeConfig config = {});
     Node(const Node&) = delete;
     Node& operator=(const Node&) = delete;
+    // May run inside a callback of this node: no further callback is made, and the network thread closes the sessions
+    // and frees the rest after the callback returns. Touch nothing of the node after it.
     ~Node();
 
     void on_peer_connected(PeerCallback callback);
