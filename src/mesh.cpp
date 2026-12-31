@@ -68,9 +68,11 @@ std::optional<Statement> parse_statement(BufferView raw) {
 // What a member signs: the network it speaks of, then the statement without its signature.
 std::vector<Byte> signed_part(const Tag& tag, BufferView statement) {
     static constexpr char kLabel[] = "mesh";
-    std::vector<Byte> out(kLabel, kLabel + 4);
-    out.insert(out.end(), tag.begin(), tag.end());
-    out.insert(out.end(), statement.begin(), statement.end());
+    constexpr std::size_t kLabelSize = sizeof(kLabel) - 1;
+    std::vector<Byte> out(kLabelSize + tag.size() + statement.size());
+    std::memcpy(out.data(), kLabel, kLabelSize);
+    std::memcpy(out.data() + kLabelSize, tag.data(), tag.size());
+    if (!statement.empty()) std::memcpy(out.data() + kLabelSize + tag.size(), statement.data(), statement.size());
     return out;
 }
 
