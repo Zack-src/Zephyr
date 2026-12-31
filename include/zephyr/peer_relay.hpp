@@ -64,6 +64,12 @@ struct PeerRelayConfig {
     std::size_t max_forward_per_second = 5000;
     // Tunnels (sessions through a peer) at most, outgoing and incoming together.
     std::size_t max_tunnels = 64;
+    // Forwarding over several nodes. Asked for every datagram on its way to a node this one has no session with: which peer
+    // is next (none: it is dropped). It must be answered without calling the relay. With it, connect(target) works
+    // without naming a mediator, the path may change under a session without the session noticing, and may_forward is also
+    // asked before a tunnel is accepted. Zephyr's Mesh (zephyr/mesh.hpp) provides it.
+    std::function<std::optional<PeerHandle>(const PublicKey& destination)> next_hop;
+    std::uint8_t max_hops = 16;
 };
 
 struct PeerRelayStats {
@@ -93,13 +99,22 @@ public:
     // (too many tunnels).
     Result<PeerHandle> connect(PeerHandle via, const PublicKey& target, const ConnectOptions& options = {});
 
+    // The same through whatever peers PeerRelayConfig::next_hop names, one hop after the other (InvalidArgument without it).
+    Result<PeerHandle> connect(const PublicKey& target, const ConnectOptions& options = {});
+
+    // Ends the tunnel connect(target) made (its session should be over: call it once the target is gone for good).
+    void forget(const PublicKey& target);
+
+    // Is this the address of one of the relay's tunnels, as the node sees it?
+    bool owns(const Endpoint& endpoint) const;
+
     // The loopback address that stands for `target` through the session with `via` (made on first use). A session that
     // already exists with `target` (a direct one, say) can move onto this path with Node::probe_path(session, endpoint):
     // the same session, same keys, now carried through the mediator; probe_path with the direct address moves it back.
     // The far end needs accept_tunnels (it answers the challenge that arrives from the mediator) and migration on.
     Result<Endpoint> endpoint_for(PeerHandle via, const PublicKey& target);
 
-    // Does this session of the node run through a peer, and through which one?
+    // Does this session of the node run through a peer, and through which one? (An invalid handle when next_hop decides.)
     bool is_tunneled(PeerHandle peer) const;
     std::optional<PeerHandle> via(PeerHandle peer) const;
 

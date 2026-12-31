@@ -17,7 +17,9 @@ namespace {
 constexpr Byte kMagic = 0xE7;
 constexpr Byte kForward = 1;
 constexpr Byte kDeliver = 2;
+constexpr Byte kRoute = 3;  // hops left (1), source key, destination key, payload
 constexpr std::size_t kHeader = 2 + 32;
+constexpr std::size_t kRouteHeader = 3 + 32 + 32;
 constexpr std::size_t kMaxDatagram = 1500;
 
 Endpoint loopback(std::uint16_t port) {
@@ -32,7 +34,7 @@ Endpoint loopback(std::uint16_t port) {
 struct PeerRelay::Impl {
     struct Route {
         PublicKey peer{};  // the far end of the tunnel
-        PeerHandle via;    // the mediator
+        PeerHandle via;    // the mediator; invalid: whatever next_hop says, for each datagram
         net::Socket socket;
         Endpoint local;
     };
@@ -108,9 +110,20 @@ struct PeerRelay::Impl {
         const auto port = net::local_port(route->socket);
         if (!port) return port.error();
         route->local = loopback(port.value());
+        node.set_indirect(route->local);
         routes.push_back(route);
         wake();  // the loop polls the new socket from now on
         return route;
+    }
+
+    // mutex held
+    template <typename Match>
+    void drop(const Match& match) {
+        std::erase_if(routes, [&](const auto& route) {
+            if (!match(*route)) return false;
+            node.set_indirect(route->local, false);
+            return true;
+        });
     }
 
     static std::vector<Byte> frame(Byte kind, const PublicKey& key, const Byte* data, std::size_t size) {
@@ -150,6 +163,10 @@ struct PeerRelay::Impl {
 
     bool handle(PeerHandle from, std::span<const Byte> data) {
         if (data.size() < 2 || data[0] != kMagic) return false;
+        if (data[1] == kRoute) {
+            route(from, data);
+            return true;
+        }
         if (data.size() < kHeader || data.size() > kHeader + kMaxDatagram) {
             count(&PeerRelayStats::dropped);
             return true;
@@ -166,6 +183,48 @@ struct PeerRelay::Impl {
             count(&PeerRelayStats::dropped);
         }
         return true;
+    }
+
+    static std::vector<Byte> route_frame(Byte hops, const PublicKey& source, const PublicKey& destination, const Byte* data,
+                                         std::size_t size) {
+        std::vector<Byte> out(kRouteHeader + size);
+        out[0] = kMagic;
+        out[1] = kRoute;
+        out[2] = hops;
+        std::memcpy(out.data() + 3, source.data(), source.size());
+        std::memcpy(out.data() + 35, destination.data(), destination.size());
+        if (size != 0) std::memcpy(out.data() + kRouteHeader, data, size);
+        return out;
+    }
+
+    // A datagram on its way over several nodes: for this one, or for the next. Its source is what the nodes before say; a
+    // false one leads nowhere, since the session inside is pinned to the key it names.
+    void route(PeerHandle from, std::span<const Byte> data) {
+        if (data.size() <= kRouteHeader || data.size() > kRouteHeader + kMaxDatagram || !config.next_hop) {
+            return count(&PeerRelayStats::dropped);
+        }
+        PublicKey source{};
+        PublicKey destination{};
+        std::memcpy(source.data(), data.data() + 3, source.size());
+        std::memcpy(destination.data(), data.data() + 35, destination.size());
+        if (source == node.public_key() || source == destination ||
+            (config.may_forward && !config.may_forward(source, destination))) {
+            return count(&PeerRelayStats::refused);
+        }
+        const Byte* payload = data.data() + kRouteHeader;
+        const std::size_t size = data.size() - kRouteHeader;
+        if (destination == node.public_key()) return deliver(PeerHandle{}, source, payload, size);
+        if (!config.allow_forwarding || data[2] <= 1 || !within_rate(from)) return count(&PeerRelayStats::refused);
+        const auto next = config.next_hop(destination);
+        if (!next || *next == from) return count(&PeerRelayStats::refused);
+        const auto out = route_frame(static_cast<Byte>(data[2] - 1), source, destination, payload, size);
+        if (node.send_to(*next, out, SendFlags::None, config.channel)) {
+            std::lock_guard lock(mutex);
+            ++counters.forwarded;
+            counters.forwarded_bytes += size;
+        } else {
+            count(&PeerRelayStats::dropped);
+        }
     }
 
     void forward(PeerHandle from, const PublicKey& destination, const Byte* payload, std::size_t size) {
@@ -239,6 +298,13 @@ struct PeerRelay::Impl {
                     const auto got = net::recv_from(route->socket, buffer.data(), buffer.size(), from);
                     if (got.status != net::IoStatus::Ok) break;
                     if (!(from == node_endpoint) || got.bytes == 0 || got.bytes > kMaxDatagram) continue;
+                    if (!route->via.valid()) {
+                        const auto next = config.next_hop ? config.next_hop(route->peer) : std::nullopt;
+                        if (!next) continue;
+                        const auto out = route_frame(config.max_hops, node.public_key(), route->peer, buffer.data(), got.bytes);
+                        if (node.send_to(*next, out, SendFlags::None, config.channel)) count(&PeerRelayStats::sent_through);
+                        continue;
+                    }
                     const auto out = frame(kForward, route->peer, buffer.data(), got.bytes);
                     if (node.send_to(route->via, out, SendFlags::None, config.channel)) count(&PeerRelayStats::sent_through);
                 }
@@ -280,6 +346,37 @@ Result<PeerHandle> PeerRelay::connect(PeerHandle via, const PublicKey& target, c
     return impl_->node.connect(local, through);
 }
 
+Result<PeerHandle> PeerRelay::connect(const PublicKey& target, const ConnectOptions& options) {
+    if (!impl_->running.load()) return Error::NotRunning;
+    if (!impl_->config.next_hop || target == impl_->node.public_key()) return Error::InvalidArgument;
+    Endpoint local;
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto route = impl_->find(target, PeerHandle{});
+        if (!route) {
+            auto made = impl_->make(target, PeerHandle{});
+            if (!made) return made.error();
+            route = made.value();
+        }
+        local = route->local;
+    }
+    ConnectOptions through = options;
+    through.transport = Transport::Udp;
+    through.hole_punch = true;
+    through.expected_key = target;
+    return impl_->node.connect(local, through);
+}
+
+void PeerRelay::forget(const PublicKey& target) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->drop([&](const auto& route) { return !route.via.valid() && route.peer == target; });
+}
+
+bool PeerRelay::owns(const Endpoint& endpoint) const {
+    std::lock_guard lock(impl_->mutex);
+    return std::any_of(impl_->routes.begin(), impl_->routes.end(), [&](const auto& route) { return route->local == endpoint; });
+}
+
 Result<Endpoint> PeerRelay::endpoint_for(PeerHandle via, const PublicKey& target) {
     if (!impl_->running.load()) return Error::NotRunning;
     if (target == impl_->node.public_key()) return Error::InvalidArgument;
@@ -308,7 +405,7 @@ std::optional<PeerHandle> PeerRelay::via(PeerHandle peer) const {
 
 void PeerRelay::peer_gone(PeerHandle peer) {
     std::lock_guard lock(impl_->mutex);
-    std::erase_if(impl_->routes, [&](const auto& route) { return route->via == peer; });
+    impl_->drop([&](const auto& route) { return route.via == peer; });
     impl_->windows.erase(peer);
 }
 
