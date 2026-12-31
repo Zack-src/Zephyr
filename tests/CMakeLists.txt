@@ -1,4 +1,4 @@
-add_executable(zephyr_tests main.cpp test_core.cpp test_node.cpp test_scenario.cpp test_features.cpp test_rekey.cpp test_congestion.cpp test_rendezvous.cpp test_conditioner.cpp test_lanes.cpp test_relay.cpp test_stun_server.cpp test_ipv6.cpp test_migration.cpp test_lan_discovery.cpp test_invitation.cpp test_path_probe.cpp test_relay_move.cpp test_mtu.cpp test_fuzz.cpp test_extras.cpp test_hardening.cpp test_protection.cpp test_peer_relay.cpp test_routing.cpp test_introductions.cpp)
+add_executable(zephyr_tests main.cpp test_core.cpp test_node.cpp test_scenario.cpp test_features.cpp test_rekey.cpp test_congestion.cpp test_rendezvous.cpp test_conditioner.cpp test_lanes.cpp test_relay.cpp test_stun_server.cpp test_ipv6.cpp test_migration.cpp test_lan_discovery.cpp test_invitation.cpp test_path_probe.cpp test_relay_move.cpp test_mtu.cpp test_fuzz.cpp test_extras.cpp test_hardening.cpp test_protection.cpp test_peer_relay.cpp test_routing.cpp test_introductions.cpp test_mesh.cpp)
 target_include_directories(zephyr_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(zephyr_tests PRIVATE Zephyr::Zephyr)
 zephyr_apply_warnings(zephyr_tests)
