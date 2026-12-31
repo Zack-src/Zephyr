@@ -302,6 +302,8 @@ ZTEST(a_mediator_that_alters_the_datagrams_cannot_get_a_session_nor_forge_one) {
         }
     }
     ZCHECK(b_to_c.valid());
+    // B has both sessions before A and C announce them: a late one must not be taken for a session through B.
+    ZCHECK(ztest::wait_until([&] { return a_sessions.load() == 1 && c_sessions.load() == 1; }));
     a_sessions = 0;
     c_sessions = 0;
     const auto to_c = relay_a.connect(ab.value(), c.public_key());
