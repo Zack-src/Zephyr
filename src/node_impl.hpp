@@ -851,6 +851,7 @@ private:
     void reap();
     void announce(Peer& peer);
     void establish(Peer& peer);
+    void adopt_inbound(Peer& peer, const ConnectOptions& options);
     bool is_trusted(const Peer& peer, const PublicKey& key);
     void housekeeping(Clock::time_point now);
     void seed_rtt(Peer& peer, Clock::duration sample);

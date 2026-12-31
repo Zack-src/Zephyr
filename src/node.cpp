@@ -1015,6 +1015,20 @@ void NodeImpl::announce(Peer& peer) {
 }
 
 void NodeImpl::establish(Peer& peer) {
+    // The other end tried several addresses with one ephemeral key (connect_candidates): this path won, and the other
+    // attempts answering it end here.
+    if (peer.transport == Transport::Udp && !peer.initiator && peer.handshake && peer.handshake->has_remote_ephemeral()) {
+        for (const auto& [id, other] : peers_) {
+            if (id == peer.id || other->transport != Transport::Udp || other->initiator ||
+                other->phase != Peer::Phase::Handshaking || !other->handshake ||
+                !other->handshake->has_remote_ephemeral() ||
+                other->handshake->remote_ephemeral() != peer.handshake->remote_ephemeral()) {
+                continue;
+            }
+            other->quiet = true;
+            close_peer(*other, Error::Closed);
+        }
+    }
     if (const auto it = udp_restarts_.find(peer.remote); it != udp_restarts_.end() && it->second == peer.id) {
         udp_restarts_.erase(it);
         if (Peer* previous = find_udp_peer(peer.remote); previous != nullptr && previous != &peer) {
@@ -1198,6 +1212,19 @@ Result<PeerHandle> NodeImpl::connect_candidates(std::span<const Endpoint> given,
             const std::uint32_t group = next_group_++;
             std::optional<PeerHandle> first;
             Result<PeerHandle> failure = Error::ConnectFailed;
+            // The other end got here first on one of these addresses: answer it there and start nothing. It tries the
+            // others itself, and if both ends initiated on some paths each could pick a different winner.
+            if (options.transport == Transport::Udp) {
+                for (const Endpoint& endpoint : candidates) {
+                    Peer* inbound = find_udp_peer(endpoint);
+                    if (inbound == nullptr || inbound->phase == Peer::Phase::Established || inbound->initiator ||
+                        inbound->wanted || !matches_options(*inbound, options)) {
+                        continue;
+                    }
+                    adopt_inbound(*inbound, options);
+                    return PeerHandle{inbound->id};
+                }
+            }
             for (const Endpoint& endpoint : candidates) {
                 if (options.transport == Transport::Tcp) {
                     // One connection per address, all started now; the first whose handshake completes wins.
@@ -1305,14 +1332,7 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
                     }
                     if (!indirect_.contains(endpoint) && !room_for_attempt(options)) return Error::TooManyPeers;
                     if (existing == nullptr) return start_udp(endpoint, options, 0);
-                    existing->wanted = true;
-                    existing->punch = options.hole_punch;
-                    existing->expected_key = options.expected_key;
-                    existing->protection = options.protection;
-                    existing->psk = options.pre_shared_key;
-                    existing->key_policy = key_policy_of(options);
-                    if (options.rekey_interval.count() > 0) existing->rekey_every = options.rekey_interval;
-                    if (options.fresh_keys_interval.count() > 0) existing->fresh_every = options.fresh_keys_interval;
+                    adopt_inbound(*existing, options);
                     return PeerHandle{existing->id};
                 }
                 if (!indirect_.contains(endpoint) && !room_for_attempt(options)) return Error::TooManyPeers;
@@ -1325,6 +1345,18 @@ Result<PeerHandle> NodeImpl::connect(const Endpoint& endpoint, const ConnectOpti
     }
     execute(box);
     return result;
+}
+
+// An attempt the other end started, taken as the one connect() asked for.
+void NodeImpl::adopt_inbound(Peer& peer, const ConnectOptions& options) {
+    peer.wanted = true;
+    peer.punch = options.hole_punch;
+    peer.expected_key = options.expected_key;
+    peer.protection = options.protection;
+    peer.psk = options.pre_shared_key;
+    peer.key_policy = key_policy_of(options);
+    if (options.rekey_interval.count() > 0) peer.rekey_every = options.rekey_interval;
+    if (options.fresh_keys_interval.count() > 0) peer.fresh_every = options.fresh_keys_interval;
 }
 
 void NodeImpl::disconnect(PeerHandle handle) {

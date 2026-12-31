@@ -33,6 +33,13 @@ void NodeImpl::start_handshake(Peer& peer) {
         offer |= Handshake::kTicketFlag;
     }
     peer.handshake.emplace(Handshake::Role::Initiator, identity_, offer, psk, peer.key_policy);
+    if (peer.group != 0 && peer.transport == Transport::Udp) {
+        for (const auto& [id, other] : peers_) {
+            if (id == peer.id || other->group != peer.group || !other->initiator || !other->handshake) continue;
+            peer.handshake->share_ephemeral(*other->handshake);
+            break;
+        }
+    }
     const auto init = peer.handshake->init(peer.cookie);
     send_plain(peer, PacketKind::HandshakeInit, init.data(), init.size());
 }

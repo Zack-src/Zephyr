@@ -740,3 +740,40 @@ ZTEST(a_callback_that_throws_does_not_end_the_program) {
     ZCHECK(strict.connect(to));
     ZCHECK(ztest::wait_until([&] { return refused.load() == 1; }));
 }
+
+// Both ends try two addresses of each other at once, as hole punching does. Each must end up on the same path: a session
+// one end keeps and the other drops carries nothing.
+ZTEST(two_ends_that_try_several_addresses_at_once_agree_on_one) {
+    for (int round = 0; round < 40; ++round) {
+        Node a, b;
+        std::atomic<std::uint64_t> received{0};
+        std::atomic<PeerHandle> to_b{}, to_a{};
+        a.on_peer_connected([&](PeerHandle p) { to_b = p; });
+        b.on_peer_connected([&](PeerHandle p) { to_a = p; });
+        a.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { received += 1; });
+        b.on_message([&](PeerHandle, std::span<const Byte>, MessageInfo) { received += 1000; });
+        ZCHECK(a.start() && b.start());
+        const auto attempt = [](Node& from, Node& to) {
+            // Two addresses that both reach the other node: the whole 127/8 is loopback on Linux and on Windows.
+            std::array<Endpoint, 2> candidates{};
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                candidates[i].address = {127, 0, 0, static_cast<Byte>(1 + i)};
+                candidates[i].port = to.port();
+            }
+            ConnectOptions options;
+            options.transport = Transport::Udp;
+            options.hole_punch = true;
+            options.expected_key = to.public_key();
+            (void)from.connect_candidates(candidates, options);
+        };
+        std::thread other([&] { attempt(a, b); });
+        attempt(b, a);
+        other.join();
+        ZCHECK(ztest::wait_until([&] { return to_a.load() != PeerHandle{} && to_b.load() != PeerHandle{}; }));
+        const std::vector<Byte> message(8, Byte{1});
+        ZCHECK(ztest::wait_until([&] { return static_cast<bool>(a.send_to(to_b.load(), message, SendFlags::Reliable)); },
+                                 std::chrono::seconds(2)));
+        ZCHECK(b.send_to(to_a.load(), message, SendFlags::Reliable));
+        ZCHECK(ztest::wait_until([&] { return received.load() == 1001; }, std::chrono::seconds(3)));
+    }
+}

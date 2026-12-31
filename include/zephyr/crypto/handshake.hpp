@@ -55,6 +55,13 @@ public:
     ~Handshake();
 
     Role role() const noexcept { return role_; }
+    // For the attempts of one connect_candidates group, before init(): they all present the same ephemeral key, so that
+    // a simultaneous open gives an end the same role on every path and one end alone picks the path that wins. Only
+    // one attempt of a group ever becomes a session, and each responder draws its own key: no session key is used twice.
+    void share_ephemeral(const Handshake& first) noexcept {
+        ephemeral_secret_ = first.ephemeral_secret_;
+        ephemeral_public_ = first.ephemeral_public_;
+    }
     const std::array<Byte, 32>& ephemeral_public() const noexcept { return ephemeral_public_; }
     const std::array<Byte, 32>& remote_ephemeral() const noexcept { return remote_ephemeral_; }
     bool has_remote_ephemeral() const noexcept { return has_remote_; }
